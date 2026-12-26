@@ -11,6 +11,7 @@ import io.safelang.parser.ParserException;
 import io.safelang.parser.SAFEParser;
 import io.safelang.parser.generated.SAFEGrammarLexer;
 import io.safelang.runtime.Limits;
+import io.safelang.runtime.Stack;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.*;
@@ -30,6 +31,10 @@ import org.antlr.v4.runtime.Token;
 public class SafeMain {
 
   public static void main(final String[] args) {
+    Stack.run(() -> execute(args));
+  }
+
+  private static void execute(final String[] args) {
     try {
       Limits.environment();
     } catch (final SAFEException invalid) {

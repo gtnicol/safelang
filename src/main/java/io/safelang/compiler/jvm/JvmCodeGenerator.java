@@ -280,6 +280,13 @@ final class JvmCodeGenerator {
   private void program(final ProgramNode program) {
     this.module = null;
     begin(new MethodEmitter(1));
+    final var called = emitter.label();
+    emitter.loadConstant(pool.classDefinition(name));
+    emitter.loadReference(0);
+    runtime("launch", "(Ljava/lang/Class;[Ljava/lang/String;)Z");
+    emitter.ifEqual(called);
+    emitter.returnVoid();
+    emitter.mark(called);
     final var start = emitter.label();
     emitter.mark(start);
     emitter.loadConstant(pool.classDefinition(name));

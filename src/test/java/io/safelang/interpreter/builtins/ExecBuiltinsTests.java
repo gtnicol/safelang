@@ -114,7 +114,7 @@ class ExecBuiltinsTests {
   @Test
   void testBusyBackgroundChild() {
     final var start = System.nanoTime();
-    final var result = exec("sh", "-c", "yes & echo done");
+    final var result = exec("sh", "-c", "while echo y; do sleep 0.01; done & echo done");
     assertTrue(seconds(start) < 6, "should not wait for the background child");
     assertEquals("Ok", result.variant());
   }

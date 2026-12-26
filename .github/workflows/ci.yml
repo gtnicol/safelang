@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -26,9 +26,18 @@ jobs:
       # preinstalled; without it the WASM tests skip via Assumptions.assumeTrue, so install
       # it to exercise the full backend matrix.
       - name: Install wasmtime
+        env:
+          VERSION: v49.0.1
         run: |
-          curl https://wasmtime.dev/install.sh -sSf | bash
-          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+          set -o pipefail
+          name="wasmtime-$VERSION-x86_64-linux"
+          curl -sSfL "https://github.com/bytecodealliance/wasmtime/releases/download/$VERSION/$name.tar.xz" | tar xJ -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/wasmtime" --version
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+
+      # Native programs with the HTTP client need the headers of libcurl.
+      - name: Install libcurl
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
 
       - name: Build and verify (quality gate)
         run: mvn -B -Pquality verify
@@ -43,7 +52,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"

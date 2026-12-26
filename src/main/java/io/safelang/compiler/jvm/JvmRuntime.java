@@ -15,10 +15,12 @@ import io.safelang.runtime.Limits;
 import io.safelang.runtime.Measures;
 import io.safelang.runtime.RangeSemantics;
 import io.safelang.runtime.SAFEValue;
+import io.safelang.runtime.Stack;
 import io.safelang.runtime.Text;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.Writer;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -326,21 +328,38 @@ public final class JvmRuntime {
   }
 
   /**
+   * If nothing has called the {@code main} of {@code entry}, runs it again on a {@link Stack} and
+   * returns true. Then {@code main} has nothing left to do.
+   */
+  public static boolean launch(final Class<?> entry, final String[] arguments) {
+    if (StackWalker.getInstance().walk(Stream::count) != 2) return false;
+    try {
+      Stack.run(() -> main(entry, arguments));
+    } catch (final ExitException exit) {
+      System.exit(exit.code());
+    }
+    return true;
+  }
+
+  private static void main(final Class<?> entry, final String[] arguments) {
+    try {
+      entry.getMethod("main", String[].class).invoke(null, (Object) arguments);
+    } catch (final InvocationTargetException exception) {
+      if (exception.getCause() instanceof Error error) throw error;
+      if (exception.getCause() instanceof RuntimeException error) throw error;
+      throw new IllegalStateException(exception.getCause());
+    } catch (final ReflectiveOperationException exception) {
+      throw new IllegalStateException(exception);
+    }
+  }
+
+  /**
    * Register the generated entry class so closures can dispatch to their lambda methods. Called
    * once from generated {@code main} before any program code runs.
    */
   public static void program(final Class<?> entry) {
     final var self = CURRENT.get();
     self.program = entry;
-    // If nothing has called main, nothing else could end the program after exit().
-    if (StackWalker.getInstance().walk(Stream::count) == 2) {
-      Thread.currentThread()
-          .setUncaughtExceptionHandler(
-              (thread, error) -> {
-                if (error instanceof ExitException exit) System.exit(exit.code());
-                thread.getThreadGroup().uncaughtException(thread, error);
-              });
-    }
     self.methods.clear();
     self.constants.clear();
     self.depth = 0;

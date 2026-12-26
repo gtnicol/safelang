@@ -138,7 +138,7 @@ enum Target {
       }
       case JVM -> {
         output("", java("jvm", file.toString()));
-        yield List.of(JAVA, "-jar", file.resolveSibling("program.jar").toString());
+        yield List.of(JAVA, SMALL, "-jar", file.resolveSibling("program.jar").toString());
       }
       default -> java("run", file.toString());
     };
@@ -162,6 +162,9 @@ enum Target {
     return output.strip() + " " + process.waitFor();
   }
 
+  /** The stack of a normal thread on Linux with x64. Programs must not depend on it. */
+  private static final String SMALL = "-Xss1m";
+
   private static final String JAVA =
       Path.of(System.getProperty("java.home"), "bin/java").toString();
 
@@ -173,7 +176,7 @@ enum Target {
   static List<String> java(final Class<?> main, final String... arguments) {
     final var command =
         new ArrayList<>(
-            List.of(JAVA, "-cp", System.getProperty("java.class.path"), main.getName()));
+            List.of(JAVA, SMALL, "-cp", System.getProperty("java.class.path"), main.getName()));
     command.addAll(List.of(arguments));
     return command;
   }

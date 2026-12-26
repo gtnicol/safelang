@@ -53,6 +53,7 @@ First tagged release. The entries describe what has changed since the source of 
 - C and Wasm: use of freed memory, access outside of lists, and values that changed while an expression still used them.
 - VM: a tail call could avoid the `decreases` check, so a program could run forever. `ensures` could read a wrong value.
 - C: `collections:sort` put numbers in the wrong order. JVM: functions with more than 255 local variables gave wrong results.
+- The interpreter and jars reach the call depth of 1000 on every machine. On Linux, the stack could end before it.
 - HTTP server on C: an error in a handler, a malformed request or a client that disconnects no longer ends it.
 - `system:exec` returns when the command ends, and a timeout also stops its children.
 

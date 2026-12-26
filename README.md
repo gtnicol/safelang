@@ -387,8 +387,8 @@ limits.run(() -> call());                    // anything else on this thread, su
 - `file:sread` counts characters, but `file` counts bytes: text that needs more bytes gives `Err`.
 - An `lsm` store reads at most 1024 bytes, one key or one value at once, so it needs a `file` of at least 1024 and of its largest key or value.
   `btree` and `dbm` read whole pages and need a `size` and a `file` of at least 4096.
-- A large `depth` also needs a large stack. The interpreter reaches the end of a normal stack a little above 1000 calls, and stops with
-  an error. Run it on a thread with a larger stack.
+- `depth` also needs a large enough stack. The command line and jars provide one. Java code that runs programs itself should do so on a
+  thread with a stack of several megabytes: the normal one can end before 1000 calls, for example on Linux, and the program stops with an error.
 
 ## File extensions
 

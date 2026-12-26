@@ -1,5 +1,6 @@
 package io.safelang.runtime;
 
+import io.safelang.ast.UniqueName;
 import io.safelang.interpreter.InterpreterException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -23,11 +24,10 @@ import java.util.Objects;
  * asList}, {@code asTuple}, {@code asSet}, {@code asMap}, {@code asBytes}, and {@code fields} are
  * uniform so callers do not need to remember which accessors clone and which don't.
  *
- * <p>Callers that need a <i>snapshot</i> independent of the source value should call {@link
- * #copy()} (a deep copy) for arbitrary {@code SAFEValue}s, or {@code accessor().clone()} / {@code
- * new ArrayList<>(accessor())} when they only want a shallow snapshot of one collection. The {@link
+ * <p>Values never change after creation: a write goes through {@link #with} or {@link #write} and
+ * produces a new value. Callers must therefore not modify what an accessor returns. The {@link
  * io.safelang.interpreter.builtins.BinaryBuiltins} {@code bset}/{@code bpatch} executors are the
- * canonical example of an explicit clone at the call site.
+ * canonical example of cloning at the call site first.
  */
 public sealed interface SAFEValue
     permits SAFEValue.IntValue,
@@ -46,7 +46,6 @@ public sealed interface SAFEValue
         SAFEValue.ObjectValue {
 
   int MAX_TUPLE_SIZE = 64;
-  int MAX_LIST_SIZE = 10_000_000;
 
   // Upper bound on a `while (cond) bound (N)` loop's declared iteration count. The bound makes a
   // while loop terminating, but an unbounded N (billions/trillions) still lets a guest burn the
@@ -81,6 +80,11 @@ public sealed interface SAFEValue
 
   static SAFEValue ofString(final String value) {
     return new StringValue(value != null ? value : "");
+  }
+
+  /** {@code value} as a string. */
+  static StringValue text(final SAFEValue value) {
+    return value instanceof StringValue string ? string : new StringValue(value.asString());
   }
 
   static SAFEValue ofBoolean(final boolean value) {
@@ -205,6 +209,14 @@ public sealed interface SAFEValue
     throw new InterpreterException("Cannot convert " + type() + " to int");
   }
 
+  /**
+   * This integer as a Java index or size. A value beyond 32 bits clamps, so it stays out of range
+   * instead of wrapping to a valid position.
+   */
+  default int asIndex() {
+    return (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, asInt()));
+  }
+
   default double asFloat() {
     throw new InterpreterException("Cannot convert " + type() + " to float");
   }
@@ -269,38 +281,66 @@ public sealed interface SAFEValue
     throw new InterpreterException("Cannot get enum data from " + type());
   }
 
-  default SAFEValue element(final int index) {
+  default SAFEValue element(final long index) {
     final var list = asList();
     if (index < 0 || index >= list.size()) {
       throw new InterpreterException("List index out of bounds: " + index);
     }
-    return list.get(index);
-  }
-
-  default void setElement(final int index, final SAFEValue value) {
-    throw new InterpreterException("Cannot set element on " + type());
+    return list.get((int) index);
   }
 
   default SAFEValue entry(final SAFEValue key) {
-    final var map = asMap();
-    final var result = map.get(key);
-    return result != null ? result : ofVoid();
+    final var result = asMap().get(key);
+    if (result == null) throw new InterpreterException("Key not found in map");
+    return result;
   }
 
-  default void setEntry(final SAFEValue key, final SAFEValue value) {
-    throw new InterpreterException("Cannot set entry on " + type());
+  /** The element of {@code container} at {@code key}. */
+  static SAFEValue index(final SAFEValue container, final SAFEValue key) {
+    return switch (container) {
+      case ListValue list -> list.element(key.asInt());
+      case TupleValue(List<SAFEValue> elements) -> {
+        final var position = key.asInt();
+        if (position < 0 || position >= elements.size()) {
+          throw new InterpreterException("Tuple index out of bounds: " + position);
+        }
+        yield elements.get((int) position);
+      }
+      case MapValue map -> map.entry(key);
+      case StringValue text -> {
+        final var position = key.asInt();
+        if (position < 0 || position >= text.size()) {
+          throw new InterpreterException("String index out of bounds: " + position);
+        }
+        yield text.part((int) position, (int) position + 1);
+      }
+      default -> throw new InterpreterException("Cannot index into " + container.type());
+    };
   }
 
-  default void setField(final String name, final SAFEValue value) {
-    throw new InterpreterException("Cannot set field on " + type());
+  /**
+   * Returns this value with the part named by {@code key} replaced: an index of a list, a key of a
+   * map, or the name of a struct field. The receiver is unchanged.
+   */
+  default SAFEValue with(final SAFEValue key, final SAFEValue value) {
+    throw new InterpreterException("Cannot index into " + type());
   }
 
-  // ------------------------------------------------------------------
-  // Deep copy — default is identity (immutable); mutable subtypes override.
-  // ------------------------------------------------------------------
-
-  default SAFEValue copy() {
-    return this;
+  /**
+   * Returns {@code root} with the part at {@code path} replaced, rebuilding every level above it.
+   * Each step of the path is a key as described in {@link #with}.
+   */
+  static SAFEValue write(final SAFEValue root, final List<SAFEValue> path, final SAFEValue value) {
+    final var key = path.getFirst();
+    if (path.size() == 1) return root.with(key, value);
+    final var child =
+        switch (root) {
+          case ListValue list -> list.element(key.asInt());
+          case MapValue map -> map.entry(key);
+          case ObjectValue object -> object.field(key.asString());
+          default -> throw new InterpreterException("Cannot index into " + root.type());
+        };
+    return root.with(key, write(child, path.subList(1, path.size()), value));
   }
 
   // ------------------------------------------------------------------
@@ -312,13 +352,17 @@ public sealed interface SAFEValue
     if (left.isBytes() && right.isBytes()) {
       final var a = left.asBytes();
       final var b = right.asBytes();
+      Size.check("bytes", (long) a.length + b.length);
       final var result = new byte[a.length + b.length];
       System.arraycopy(a, 0, result, 0, a.length);
       System.arraycopy(b, 0, result, a.length, b.length);
       return new BytesValue(result);
     }
     if (left.isString() || right.isString()) {
-      return ofString(left.asString() + right.asString());
+      final var first = left.asString();
+      final var second = right.asString();
+      Size.check("string", (long) first.length() + second.length());
+      return text(left).join(text(right), first + second);
     }
     if (left.isFloat() || right.isFloat()) {
       return ofFloat(left.asFloat() + right.asFloat());
@@ -332,7 +376,7 @@ public sealed interface SAFEValue
     }
     if (left.isUint() || right.isUint()) {
       final long result = left.asUint() + right.asUint();
-      if (Long.compareUnsigned(result, left.asUint()) < 0) {
+      if (result < 0) {
         throw new InterpreterException("Unsigned integer overflow");
       }
       return ofUint(result);
@@ -375,7 +419,7 @@ public sealed interface SAFEValue
       final long a = left.asUint();
       final long b = right.asUint();
       final long result = a * b;
-      if (a != 0 && Long.divideUnsigned(result, a) != b) {
+      if (result < 0 || Math.multiplyHigh(a, b) != 0) {
         throw new InterpreterException("Unsigned integer overflow");
       }
       return ofUint(result);
@@ -427,7 +471,8 @@ public sealed interface SAFEValue
       throw new InterpreterException("Comparison requires numeric types");
     }
     if (left.isFloat() || right.isFloat()) {
-      return Double.compare(left.asFloat(), right.asFloat());
+      // Zeros are equal, and NaN equals NaN and is above all others.
+      return Double.compare(left.asFloat() + 0.0, right.asFloat() + 0.0);
     }
     return Long.compare(left.asInt(), right.asInt());
   }
@@ -503,7 +548,7 @@ public sealed interface SAFEValue
 
   private static String join(
       final Iterable<SAFEValue> items, final String open, final String close) {
-    final var builder = new StringBuilder(open);
+    final var builder = new Text().append(open);
     var first = true;
     for (final var item : items) {
       if (!first) builder.append(", ");
@@ -653,7 +698,83 @@ public sealed interface SAFEValue
     }
   }
 
-  record StringValue(String value) implements SAFEValue {
+  /**
+   * A string, whose characters are code points. It is a class because it remembers, once somebody
+   * asks, where its characters are.
+   */
+  final class StringValue implements SAFEValue {
+
+    /** The code points, or null if each {@code char} is one. */
+    private record Points(int[] values) {}
+
+    private static final Points PLAIN = new Points(null);
+
+    private final String value;
+    private Points points;
+
+    StringValue(final String value) {
+      Size.check(value);
+      this.value = value;
+    }
+
+    public String value() {
+      return value;
+    }
+
+    private Points points() {
+      if (points == null) {
+        points =
+            value.codePointCount(0, value.length()) == value.length()
+                ? PLAIN
+                : new Points(value.codePoints().toArray());
+      }
+      return points;
+    }
+
+    /** The number of characters. */
+    public int size() {
+      final var values = points().values();
+      return values == null ? value.length() : values.length;
+    }
+
+    /** The characters from {@code start} up to {@code end}. */
+    public StringValue part(final int start, final int end) {
+      final var values = points().values();
+      return new StringValue(
+          values == null ? value.substring(start, end) : new String(values, start, end - start));
+    }
+
+    public List<SAFEValue> characters() {
+      final var result = new ArrayList<SAFEValue>(value.length());
+      value.codePoints().forEach(point -> result.add(new StringValue(Character.toString(point))));
+      return result;
+    }
+
+    /** The character where {@code part} starts, or -1. */
+    public int find(final String part) {
+      final var found = value.indexOf(part);
+      return found < 0 || points() == PLAIN ? found : value.codePointCount(0, found);
+    }
+
+    /** {@code whole}, which is this string and {@code next}, and as plain as both. */
+    private StringValue join(final StringValue next, final String whole) {
+      final var result = new StringValue(whole);
+      if (points == PLAIN && (next.points == PLAIN || next.value.length() < 32)) {
+        if (next.points() == PLAIN) result.points = PLAIN;
+      }
+      return result;
+    }
+
+    @Override
+    public boolean equals(final Object other) {
+      return other instanceof StringValue string && value.equals(string.value);
+    }
+
+    @Override
+    public int hashCode() {
+      return value.hashCode();
+    }
+
     @Override
     public ValueType type() {
       return ValueType.STRING;
@@ -661,33 +782,45 @@ public sealed interface SAFEValue
 
     @Override
     public long asInt() {
-      try {
-        return Long.parseLong(value);
-      } catch (NumberFormatException e) {
-        throw new InterpreterException("Cannot convert string '" + value + "' to int");
-      }
+      return whole("int");
     }
 
     @Override
     public double asFloat() {
+      final var text = value.trim();
+      // Java also reads "1.5f", "1.5d" and "0x1p3".
+      final var last = text.isEmpty() ? ' ' : text.charAt(text.length() - 1);
+      if ("fFdD".indexOf(last) >= 0 || text.indexOf('x') >= 0 || text.indexOf('X') >= 0) {
+        throw unreadable("float");
+      }
       try {
-        return Double.parseDouble(value);
+        return Double.parseDouble(text);
       } catch (NumberFormatException e) {
-        throw new InterpreterException("Cannot convert string '" + value + "' to float");
+        throw unreadable("float");
       }
     }
 
     @Override
     public long asUint() {
-      try {
-        final long result = Long.parseLong(value);
-        if (result < 0) {
-          throw new InterpreterException("Cannot convert negative number to uint: " + result);
-        }
-        return result;
-      } catch (NumberFormatException e) {
-        throw new InterpreterException("Cannot convert string '" + value + "' to uint");
+      final var result = whole("uint");
+      if (result < 0) {
+        throw new InterpreterException("Cannot convert negative number to uint: " + result);
       }
+      return result;
+    }
+
+    private long whole(final String type) {
+      // Java also reads the digits of other scripts.
+      if (value.chars().anyMatch(letter -> letter > '9')) throw unreadable(type);
+      try {
+        return Long.parseLong(value);
+      } catch (NumberFormatException e) {
+        throw unreadable(type);
+      }
+    }
+
+    private InterpreterException unreadable(final String type) {
+      return new InterpreterException("Cannot convert string '" + value + "' to " + type);
     }
 
     @Override
@@ -768,6 +901,10 @@ public sealed interface SAFEValue
   }
 
   record BytesValue(byte[] value) implements SAFEValue {
+    public BytesValue {
+      Size.check("bytes", value.length);
+    }
+
     @Override
     public ValueType type() {
       return ValueType.BYTES;
@@ -785,16 +922,12 @@ public sealed interface SAFEValue
 
     @Override
     public String asString() {
+      Size.check("string", value.length * 2L);
       final var builder = new StringBuilder(value.length * 2);
       for (final var b : value) {
         builder.append(String.format("%02x", b & 0xFF));
       }
       return builder.toString();
-    }
-
-    @Override
-    public SAFEValue copy() {
-      return new BytesValue(value.clone());
     }
 
     @Override
@@ -835,15 +968,6 @@ public sealed interface SAFEValue
     }
 
     @Override
-    public SAFEValue copy() {
-      final var clone = new ArrayList<SAFEValue>(value.size());
-      for (final var element : value) {
-        clone.add(element != null ? element.copy() : null);
-      }
-      return new TupleValue(clone);
-    }
-
-    @Override
     public String toString() {
       return asString();
     }
@@ -871,15 +995,6 @@ public sealed interface SAFEValue
     }
 
     @Override
-    public SAFEValue copy() {
-      final var clone = new LinkedHashSet<SAFEValue>(value.size());
-      for (final var element : value) {
-        clone.add(element != null ? element.copy() : null);
-      }
-      return new SetValue(clone);
-    }
-
-    @Override
     public String toString() {
       return asString();
     }
@@ -898,7 +1013,7 @@ public sealed interface SAFEValue
 
     @Override
     public String asString() {
-      final var builder = new StringBuilder(enumType).append(".").append(variant);
+      final var builder = new Text().append(UniqueName.show(enumType)).append(".").append(variant);
       if (!data.isEmpty()) {
         builder.append(join(data, "(", ")"));
       }
@@ -908,15 +1023,6 @@ public sealed interface SAFEValue
     @Override
     public List<SAFEValue> data() {
       return new ArrayList<>(data);
-    }
-
-    @Override
-    public SAFEValue copy() {
-      final var clone = new ArrayList<SAFEValue>(data.size());
-      for (final var element : data) {
-        clone.add(element != null ? element.copy() : null);
-      }
-      return new EnumValue(enumType, variant, clone);
     }
 
     @Override
@@ -943,7 +1049,7 @@ public sealed interface SAFEValue
 
     @Override
     public String asString() {
-      return closure.isNamed() ? "fn<" + closure.name() + ">" : "fn<lambda>";
+      return "fn";
     }
 
     @Override
@@ -965,14 +1071,11 @@ public sealed interface SAFEValue
   }
 
   // ------------------------------------------------------------------
-  // Mutable variants
+  // Collections: a write returns a new value that shares structure
   // ------------------------------------------------------------------
 
   final class ListValue implements SAFEValue {
-    // Intentionally not final: setElement replaces with a new PersistentList
-    // to preserve copy-on-write semantics while exposing reference identity
-    // to aliased SAFEValues.
-    private PersistentList<SAFEValue> list;
+    private final PersistentList<SAFEValue> list;
 
     ListValue(final PersistentList<SAFEValue> list) {
       this.list = list;
@@ -1004,28 +1107,20 @@ public sealed interface SAFEValue
     }
 
     @Override
-    public SAFEValue element(final int index) {
+    public SAFEValue element(final long index) {
       if (index < 0 || index >= list.size()) {
         throw new InterpreterException("List index out of bounds: " + index);
       }
-      return list.get(index);
+      return list.get((int) index);
     }
 
     @Override
-    public void setElement(final int index, final SAFEValue value) {
+    public SAFEValue with(final SAFEValue key, final SAFEValue value) {
+      final var index = key.asInt();
       if (index < 0 || index >= list.size()) {
         throw new InterpreterException("List index out of bounds: " + index);
       }
-      this.list = list.update(index, value);
-    }
-
-    @Override
-    public SAFEValue copy() {
-      PersistentList<SAFEValue> clone = PersistentList.empty();
-      for (final var element : list) {
-        clone = clone.append(element != null ? element.copy() : null);
-      }
-      return new ListValue(clone);
+      return new ListValue(list.update((int) index, value));
     }
 
     @Override
@@ -1045,8 +1140,7 @@ public sealed interface SAFEValue
   }
 
   final class MapValue implements SAFEValue {
-    // Non-final: setEntry swaps in a new PersistentMap version (O(log n) structural sharing).
-    private PersistentMap map;
+    private final PersistentMap map;
 
     MapValue(final Map<SAFEValue, SAFEValue> map) {
       this.map = map instanceof PersistentMap persistent ? persistent : PersistentMap.from(map);
@@ -1069,7 +1163,7 @@ public sealed interface SAFEValue
 
     @Override
     public String asString() {
-      final var builder = new StringBuilder("{");
+      final var builder = new Text().append("{");
       var first = true;
       for (final var e : map.entrySet()) {
         if (!first) builder.append(", ");
@@ -1082,23 +1176,13 @@ public sealed interface SAFEValue
     @Override
     public SAFEValue entry(final SAFEValue key) {
       final var result = map.get(key);
-      return result != null ? result : ofVoid();
+      if (result == null) throw new InterpreterException("Key not found in map");
+      return result;
     }
 
     @Override
-    public void setEntry(final SAFEValue key, final SAFEValue value) {
-      this.map = map.with(key, value);
-    }
-
-    @Override
-    public SAFEValue copy() {
-      final var clone = new LinkedHashMap<SAFEValue, SAFEValue>(map.size());
-      for (final var entry : map.entrySet()) {
-        final var k = entry.getKey() != null ? entry.getKey().copy() : null;
-        final var v = entry.getValue() != null ? entry.getValue().copy() : null;
-        clone.put(k, v);
-      }
-      return new MapValue(clone);
+    public SAFEValue with(final SAFEValue key, final SAFEValue value) {
+      return new MapValue(map.with(key, value));
     }
 
     @Override
@@ -1147,7 +1231,7 @@ public sealed interface SAFEValue
 
     @Override
     public String asString() {
-      final var builder = new StringBuilder(typeName).append(" { ");
+      final var builder = new Text().append(UniqueName.show(typeName)).append(" { ");
       var first = true;
       for (final var entry : fields.entrySet()) {
         if (!first) builder.append(", ");
@@ -1157,18 +1241,17 @@ public sealed interface SAFEValue
       return builder.append(" }").toString();
     }
 
-    @Override
-    public void setField(final String name, final SAFEValue value) {
-      fields.put(name, value);
+    private SAFEValue field(final String name) {
+      final var value = fields.get(name);
+      if (value == null) throw new InterpreterException("Field not found: " + name);
+      return value;
     }
 
     @Override
-    public SAFEValue copy() {
-      final var cloned = new LinkedHashMap<String, SAFEValue>(fields.size());
-      for (final var entry : fields.entrySet()) {
-        cloned.put(entry.getKey(), entry.getValue() != null ? entry.getValue().copy() : null);
-      }
-      return new ObjectValue(typeName, cloned);
+    public SAFEValue with(final SAFEValue key, final SAFEValue value) {
+      final var updated = new LinkedHashMap<>(fields);
+      updated.put(key.asString(), value);
+      return new ObjectValue(typeName, updated);
     }
 
     @Override

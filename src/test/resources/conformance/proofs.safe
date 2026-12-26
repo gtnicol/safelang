@@ -1,0 +1,36 @@
+program proofs;
+
+import io;
+
+enum Event { input(int), Quiet }
+
+const int LIMIT = -1;
+const int BASE = 2;
+const int START = first();
+const int GIVEN = call(fn() -> 7);
+
+int first(int n = BASE) { return n * 10; }
+int later() { return GIVEN; }
+int call(fn() -> int later) { return later(); }
+
+// A clause can write to its own variables, also to one that hides a parameter.
+int checked(int n)
+    requires(do { int k = n; k = k + 1; k > 0 })
+    ensures(do { list<int> seen = [0]; seen[0] = result; seen[0] == n })
+{ return n; }
+
+// The local constant is declared before the test and hides the one of the program.
+int halves(int n) {
+    const int LIMIT = 0;
+    return if (n <= LIMIT) then 0 else 1 + halves(n / 2);
+}
+
+Event make(int n) { return input(n); }
+
+io:println(`${START} ${GIVEN} ${LIMIT}`);
+io:println(checked(4));
+io:println(halves(9));
+io:println(make(5));
+io:println(case make(6) of { input(n): n; Quiet: 0; });
+string OS = "own";
+io:println(OS);

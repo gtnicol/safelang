@@ -1,83 +1,119 @@
 package io.safelang.compiler.wasm;
 
 /**
- * Constants for the SAFE Wasm value representation and memory layout.
+ * How values and memory look on the WASM target. {@code safe_wasm_builtins.c} has the same rules.
  *
- * <h2>Value Representation</h2>
- *
- * All SAFE values are represented as i64 "tagged values" on the Wasm stack:
+ * <p>A value is an i64. Its last four bits tell what it is:
  *
  * <ul>
- *   <li>Bits 0-3: type tag (0=int, 1=float, 2=bool, 3=string, 4=void, 5=list, 6=map, 7=set,
- *       8=tuple, 9=enum, 10=object, 11=closure, 12=bytes, 13=uint)
- *   <li>Bits 4-63: payload — either the value itself (ints, bools) or a 32-bit memory pointer
- *       (strings, collections, enums, etc.) left-shifted by 4
+ *   <li>0: an int of 60 bits, in the other bits
+ *   <li>13: a uint of 60 bits
+ *   <li>3, 4, 11 and 12: a float, whose bits are rotated left by four
+ *   <li>1: the address of any other number, or {@link #VOID}
+ *   <li>2: a boolean
+ *   <li>the others: the address of a string, list, struct and so on
  * </ul>
  *
- * <h2>Memory Layout</h2>
- *
- * <pre>
- * 0x0000 - 0x00FF: Reserved (null guard)
- * 0x0100 - 0x01FF: WASI iovec scratch area
- * 0x0200 - 0x02FF: WASI nwritten / temp scratch
- * 0x0300 - 0x03FF: Print buffer (256 bytes for int/float→string conversion)
- * 0x0400 - data_end: Data section (string constants)
- * data_end+: Arena heap (bump-allocated, grows upward)
- * </pre>
+ * A number that fits into a value is never stored elsewhere, so ints with different bits are
+ * different.
  */
 public final class WasmRuntime {
 
-  // === Tag Constants ===
   public static final int TAG_INT = 0;
-  public static final int TAG_FLOAT = 1;
+  public static final int TAG_NUMBER = 1;
   public static final int TAG_BOOL = 2;
-  public static final int TAG_STRING = 3;
-  public static final int TAG_VOID = 4;
+
+  /** Stands for all four tags of floats. */
+  public static final int TAG_FLOAT = 3;
+
   public static final int TAG_LIST = 5;
   public static final int TAG_MAP = 6;
   public static final int TAG_SET = 7;
-  public static final int TAG_TUPLE = 8;
+  public static final int TAG_STRING = 8;
   public static final int TAG_ENUM = 9;
   public static final int TAG_OBJECT = 10;
-  public static final int TAG_CLOSURE = 11;
-  public static final int TAG_BYTES = 12;
   public static final int TAG_UINT = 13;
+  public static final int TAG_CLOSURE = 14;
+  public static final int TAG_BYTES = 15;
   public static final int TAG_BITS = 4;
   public static final long TAG_MASK = 0xFL;
-  // Memory layout constants
-  public static final int IOVEC_BASE = 0x0100;
-  public static final int NWRITTEN_BASE = 0x0200;
-  public static final int PRINT_BUF = 0x0300;
-  public static final int PRINT_BUF_SIZE = 256;
-  public static final int DATA_START = 0x0400;
 
-  /** Header size (in bytes) for an enum variant: type id + variant idx + field count. */
-  public static final int VARIANT_HEADER_SIZE = 12;
+  public static final long VOID = TAG_NUMBER;
+  public static final long FALSE = TAG_BOOL;
+  public static final long TRUE = 1L << TAG_BITS | TAG_BOOL;
 
-  // === Enum / struct heap layout ===
-  //
-  // Enum variants and structs share a common header layout when allocated on
-  // the heap by the WASM backend:
-  //
-  //   offset 0  : i32 — type id (struct id for objects, enum id for variants)
-  //   offset 4  : i32 — variant index (0 for structs)
-  //   offset 8  : i32 — field count
-  //   offset 12 : i64 — first field value
-  //   offset 20 : i64 — second field value
-  //   ...
-  //
-  // Struct objects use a slimmer header without the variant/field-count words.
-  /** Offset of the first field within an enum variant. */
-  public static final int VARIANT_FIELD_OFFSET = 12;
+  /** Bit N is set if a value whose last bits are N refers to counted memory. */
+  static final long COUNTED = 0xC7E2C7E2C7E2C7E2L;
 
-  /** Bytes occupied by a single enum / struct field on the heap. */
-  public static final int FIELD_SLOT_SIZE = 8;
+  // The kinds of blocks, as in safe_refcount.h
+  static final int KIND_OBJECT = 5;
+  static final int KIND_ENUM = 6;
+  static final int KIND_CLOSURE = 7;
+  static final int KIND_STRING = 8;
+  static final int KIND_INT = 11;
+  static final int KIND_UINT = 12;
+  static final int KIND_FLOAT = 13;
 
-  /** Header size (in bytes) for a struct object: just the type-id word + padding. */
-  public static final int STRUCT_HEADER_SIZE = 8;
+  // The memory that the compiled code shares with the runtime, which is SAFEShared there
+  static final int DEPTH = 0x200000;
+  static final int LIMIT = DEPTH + 4;
 
-  /** Offset of the first field within a struct object. */
-  public static final int STRUCT_FIELD_OFFSET = 8;
+  /** Looks like an enum value of a type that no enum has. */
+  static final int NONE = DEPTH + 8;
+
+  private static final int NUMBERS = DEPTH + 16;
+
+  /** Where the texts of the program start. */
+  public static final int DATA_START = DEPTH + 256;
+
+  static final long NAN = number(4);
+
+  /** Offset of the fields of an enum value, after its type, variant and number of fields. */
+  static final int VARIANT_FIELDS = 12;
+
+  /** Offset of the fields of a struct, the captures of a closure and the elements of a list. */
+  static final int FIELDS = 8;
 
   private WasmRuntime() {}
+
+  /** The value of one of the numbers that always exist. */
+  private static long number(final int index) {
+    return address(NUMBERS + index * 16 + 8, TAG_NUMBER);
+  }
+
+  static long address(final int address, final int tag) {
+    return (long) address << TAG_BITS | tag;
+  }
+
+  /** The tag of all values of a type, or -1 if its name does not decide that. */
+  static int tag(final String type) {
+    return switch (type) {
+      case "int" -> TAG_INT;
+      case "uint" -> TAG_UINT;
+      case "float" -> TAG_FLOAT;
+      case "boolean" -> TAG_BOOL;
+      case "string" -> TAG_STRING;
+      case "list", "tuple" -> TAG_LIST;
+      case "map" -> TAG_MAP;
+      case "set" -> TAG_SET;
+      case "bytes" -> TAG_BYTES;
+      default -> -1;
+    };
+  }
+
+  /** The value of an int, or {@link #VOID} if it needs memory. */
+  static long tagged(final long value) {
+    final var word = value << TAG_BITS;
+    return word >> TAG_BITS == value ? word : VOID;
+  }
+
+  /** The value of a float, or {@link #VOID} if it needs memory. */
+  static long tagged(final double value) {
+    final var bits = Double.doubleToRawLongBits(value);
+    final var word = Long.rotateLeft(bits, TAG_BITS);
+    if ((word + 1 & 6) == 4) return word;
+    if (value == 0) return number(bits == 0 ? 0 : 1);
+    if (Double.isNaN(value)) return NAN;
+    return Double.isInfinite(value) ? number(value > 0 ? 2 : 3) : VOID;
+  }
 }

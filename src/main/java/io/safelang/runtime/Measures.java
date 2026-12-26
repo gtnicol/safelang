@@ -3,6 +3,7 @@ package io.safelang.runtime;
 import io.safelang.SAFEException;
 import java.util.Deque;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * Shared {@code decreases} measure discipline for every Java backend (interpreter, bytecode VM, JVM
@@ -36,6 +37,21 @@ public final class Measures {
               + ")");
     }
     stack.push(measure);
+  }
+
+  /** How many measures each function has, for {@link #restore}. */
+  public static Map<String, Integer> sizes(final Map<String, Deque<Long>> stacks) {
+    return stacks.entrySet().stream()
+        .collect(Collectors.toMap(Map.Entry::getKey, entry -> entry.getValue().size()));
+  }
+
+  /** Discard the measures of calls that an error ended. */
+  public static void restore(
+      final Map<String, Deque<Long>> stacks, final Map<String, Integer> sizes) {
+    stacks.forEach(
+        (name, stack) -> {
+          while (stack.size() > sizes.getOrDefault(name, 0)) stack.pop();
+        });
   }
 
   /** Discard {@code name}'s most recent measure as its call returns. */

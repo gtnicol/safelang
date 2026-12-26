@@ -1,0 +1,8 @@
+program sort_text;
+import io;
+import collections;
+
+// Text is ordered by code point on every target.
+for text in collections:sort(["\U0001F600", "\uFFFD", "b", "\uE000x", "a", "\uD7FF", "", "\U0001F600a", "ab"]) {
+    io:println(text);
+}

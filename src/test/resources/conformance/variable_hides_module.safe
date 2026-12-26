@@ -1,0 +1,44 @@
+program variable_hides_module;
+import io;
+import math;
+import settings { SPOT };
+import functional;
+import binary;
+
+type Pair { int x; string PI; }
+type Outer { Pair pair; list<int> items; }
+
+float area(float r) { return math.PI * r; }
+int local(int n) {
+  Pair math = Pair { x: n, PI: "local" };
+  math.x = math.x + math:abs(0 - 1);
+  return math.x;
+}
+int parameter(Pair settings) { return settings.x; }
+
+io:println(math.PI > 3.0);
+io:println(local(2));
+io:println(parameter(Pair { x: 5, PI: "" }));
+io:println(do { Pair math = Pair { x: 6, PI: "inner" }; math.PI + math.x });
+io:println(math.PI > 3.0);
+Pair math = Pair { x: 3, PI: "text" };
+io:println(math.x);
+io:println(math.PI);
+io:println(math:PI > 3.0);
+io:println(math:abs(0 - 2));
+math.x = 7;
+io:println(math.x);
+io:println(math);
+io:println(area(1.0) > 3.0);
+fn(int) -> int add = fn(int n) -> math.x + n;
+io:println(add(1));
+for settings in [Pair { x: 8, PI: "" }] { io:println(settings.x + math.x); }
+Outer functional = Outer { pair: math, items: [1, 2] };
+io:println(functional.pair.x);
+io:println(functional:map([1, 2], fn(int n) -> n + functional.pair.x));
+functional.items[0] = 9;
+io:println(functional.items);
+io:println(functional.items[1] + functional.pair.x);
+functional.pair.x = 4;
+io:println(functional.pair);
+io:println(settings.SPOT.x);

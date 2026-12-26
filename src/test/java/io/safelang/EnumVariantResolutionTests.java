@@ -11,9 +11,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Phase 3 (fourth-round audit) regression tests for module-aware enum variant resolution.
+ * Regression tests for module-aware enum variant resolution.
  *
- * <p>Before this phase:
+ * <p>Before the fix:
  *
  * <ul>
  *   <li>Qualified variant construction {@code mod:Ok(42)} was rejected by the analyzer as

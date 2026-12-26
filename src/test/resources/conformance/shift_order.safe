@@ -1,0 +1,15 @@
+program test;
+import io;
+int a = 2;
+io:println(1 + 1 << 2);
+io:println(1 << 2 + 1);
+io:println(a << 1 == 4);
+io:println(4 != a << 1);
+io:println(a << 1 < 5);
+io:println(5 >= a << 1);
+io:println(64 >> 2 >> 1);
+io:println(1 << 2 << 3);
+io:println(a << 1 in [3, 4]);
+io:println(6 & 1 << 1);
+io:println(-16 >> 2);
+io:println(1..1 << 2);

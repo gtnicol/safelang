@@ -8,10 +8,9 @@ import org.junit.jupiter.api.Test;
 /**
  * Regression tests for {@link io.safelang.runtime.SAFEValue#copy()}.
  *
- * <p>Before Phase 3 of the second-round audit fixes, {@code copy()} was shallow for nested mutable
- * state — assigning a struct that contained a list would let mutations on the copy bleed back into
- * the original. These tests pin down value semantics for every container shape that could
- * legitimately be aliased.
+ * <p>{@code copy()} was once shallow for nested mutable state — assigning a struct that contained a
+ * list would let mutations on the copy bleed back into the original. These tests pin down value
+ * semantics for every container shape that could legitimately be aliased.
  *
  * <p>The tests run end-to-end through the interpreter via {@link TestHelper#run}, so any divergence
  * in the copy semantics across the four backends would also surface in the cross-backend SAFE test
@@ -77,7 +76,7 @@ class SAFEValueCopyTests {
 
     @Test
     void bytesFieldDoesNotAlias() {
-      // bytes was already deep-copied via .clone() before Phase 3, so this
+      // bytes was always deep-copied via .clone(), so this
       // is a regression-prevention test rather than a bug fix.
       assertEquals(
           "ok",

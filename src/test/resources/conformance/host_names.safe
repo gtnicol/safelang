@@ -1,0 +1,24 @@
+program host_names;
+import io;
+
+const int PLATFORM = 6;
+
+int first(int OS) { return OS + 1; }
+
+int second() { const int ARCH = 3; return ARCH; }
+
+int third(list<int> items) {
+    int sum = 0;
+    for OS in items { sum = sum + OS; }
+    return sum;
+}
+
+int fourth(int n) { fn(int) -> int f = fn(int OS_VERSION) -> OS_VERSION + n; return f(1); }
+
+int fifth() { return PLATFORM; }
+
+io:println(first(1));
+io:println(second());
+io:println(third([1, 2]));
+io:println(fourth(5));
+io:println(fifth() + PLATFORM);

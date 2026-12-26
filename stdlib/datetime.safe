@@ -25,20 +25,19 @@ public int day(Timestamp t) {
 }
 
 public int hour(Timestamp t) {
-    return (t.millis / 3600000) % 24;
+    return remainder(quotient(t.millis, 3600000), 24);
 }
 
 public int minute(Timestamp t) {
-    return (t.millis / 60000) % 60;
+    return remainder(quotient(t.millis, 60000), 60);
 }
 
 public int second(Timestamp t) {
-    return (t.millis / 1000) % 60;
+    return remainder(quotient(t.millis, 1000), 60);
 }
 
 public int weekday(Timestamp t) {
-    const int days = t.millis / 86400000;
-    return (days + 3) % 7;
+    return remainder(quotient(t.millis, 86400000) + 3, 7);
 }
 
 public string format(Timestamp t) {
@@ -46,7 +45,10 @@ public string format(Timestamp t) {
 }
 
 public string date(Timestamp t) {
-    return str(year(t)) + "-" + pad(month(t)) + "-" + pad(day(t));
+    const int y = year(t);
+    const int size = if (y < 0) then -y else y;
+    const string digits = pad(size / 100) + pad(size % 100);
+    return (if (y < 0) then "-" else "") + digits + "-" + pad(month(t)) + "-" + pad(day(t));
 }
 
 public Timestamp add(Timestamp t, int days) {
@@ -70,46 +72,38 @@ public int daysinmonth(int y, int m) {
     };
 }
 
-// Days from Unix epoch (1970-01-01) to start of given date
+// Days from Unix epoch (1970-01-01) to a date, before it negative. A year starts in March here, so
+// that a leap day is its last day. 400 years have 146097 days.
 int epoch(int y, int m, int d) {
-    int days = 0;
-    int yr = 1970;
-    while (yr < y) bound (y - 1969) {
-        const int ydays = if (leap(yr)) then 366 else 365;
-        days = days + ydays;
-        yr = yr + 1;
-    }
-    int mo = 1;
-    while (mo < m) bound (12) {
-        days = days + daysinmonth(y, mo);
-        mo = mo + 1;
-    }
-    return days + d - 1;
+    const int months = y * 12 + m - 3;
+    const int yr = quotient(months, 12);
+    const int century = quotient(yr, 400);
+    const int rest = yr - century * 400;
+    const int start = (remainder(months, 12) * 153 + 2) / 5;
+    return century * 146097 + rest * 365 + rest / 4 - rest / 100 + start + d - 719469;
 }
 
 // Extract year(0), month(1), or day(2) from millis
 int component(int millis, int which) {
-    int days = millis / 86400000;
-    int y = 1970;
-    int remaining = days;
-    int ylen = if (leap(y)) then 366 else 365;
-    while (remaining >= ylen) bound (days + 1) {
-        remaining = remaining - ylen;
-        y = y + 1;
-        ylen = if (leap(y)) then 366 else 365;
-    }
-    // ylen used as loop variable above
-    return if (which == 0) then y
-    else do {
-        int m = 1;
-        int mlen = daysinmonth(y, m);
-        while (remaining >= mlen && m < 12) bound (12) {
-            remaining = remaining - mlen;
-            m = m + 1;
-            mlen = daysinmonth(y, m);
-        }
-        if (which == 1) then m else remaining + 1
-    };
+    const int days = quotient(millis, 86400000) + 719468;
+    const int century = quotient(days, 146097);
+    const int left = days - century * 146097;
+    const int rest = (left - left / 1460 + left / 36524 - left / 146096) / 365;
+    const int inside = left - (rest * 365 + rest / 4 - rest / 100);
+    const int march = (inside * 5 + 2) / 153;
+    const int m = if (march < 10) then march + 3 else march - 9;
+    return if (which == 0) then century * 400 + rest + (if (m < 3) then 1 else 0)
+    else if (which == 1) then m
+    else inside - (march * 153 + 2) / 5 + 1;
+}
+
+// Division that rounds down, for times before 1970
+int quotient(int a, int b) {
+    return if (a % b < 0) then a / b - 1 else a / b;
+}
+
+int remainder(int a, int b) {
+    return a - quotient(a, b) * b;
 }
 
 // Zero-pad a number to 2 digits

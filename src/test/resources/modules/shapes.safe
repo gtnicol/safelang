@@ -1,0 +1,9 @@
+module shapes;
+type Hidden = list<string>;
+public type Point { public int x; public float y; }
+public type Points = list<Point>;
+public type Number = int|float;
+public type Text = string;
+public type Tagged { public Hidden names; public Text title; }
+public Hidden names(Tagged t) { return t.names; }
+public Points both(Point a, Point b) { return [a, b]; }

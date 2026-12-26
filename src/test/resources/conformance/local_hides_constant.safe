@@ -1,0 +1,13 @@
+program test;
+import io;
+const int x = 1;
+int f() { int x = 2; x = x + 1; return x; }
+int g(int x) { x = x + 1; return x; }
+int h() { list<int> x = [1]; x[0] = 5; return x[0]; }
+io:println(f());
+io:println(g(5));
+io:println(h());
+io:println(do { int x = 3; x = 4; x });
+fn(int) -> int k = fn(int x) -> do { x = x + 1; x };
+io:println(k(1));
+io:println(x);

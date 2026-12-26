@@ -1,0 +1,28 @@
+program p; import io; import std; import collections; import functional; import strings; import binary;
+enum Opt<T> { None, Has(T) }
+type Box<U> { U v; int n; }
+type P { int x; string s; }
+enum E { A(int), B }
+list<int> grow(Opt<list<int>> o) { return case o of { Has(l): do { l[0] = 5; l = collections:append(l, 7); l }; None: [0]; }; }
+int bump(Opt<int> o) { return case o of { Has(v): do { v = v + 1; v = v * 2; v }; None: 0; }; }
+string text(Opt<string> o) { return case o of { Has(s): do { s = s + "!"; s = s + s; s }; None: ""; }; }
+int inner(Opt<P> o) { return case o of { Has(p) if p.x > 3: p.x * 2 + std:len(p.s); Has(p): 0 - p.x; None: 0; }; }
+int each(Opt<list<P>> o) { int t = 0; list<P> l = case o of { Has(l): l; None: []; }; for p in l { t = t + p.x; } return t; }
+int loop(Opt<list<int>> o) { return case o of { Has(l): do { int t = 0; for i in l { t = t + i; } t }; None: 0; }; }
+fn(int) -> int adder(Opt<int> o) { return case o of { Has(v): fn(int a) -> a + v; None: fn(int a) -> a; }; }
+int deep(Opt<Opt<E>> o) { return case o of { Has(i): case i of { Has(e): case e of { A(n): n; B: 1; }; None: 2; }; None: 3; }; }
+Opt<list<int>> keep = Has([1, 2]);
+io:println(grow(keep)); io:println(keep); io:println(bump(Has(4))); io:println(text(Has("a")));
+io:println(inner(Has(P { x: 5, s: "ab" }))); io:println(inner(Has(P { x: 2, s: "" }))); io:println(each(Has([P { x: 1, s: "" }, P { x: 2, s: "" }])));
+io:println(loop(keep)); fn(int) -> int ad = adder(Has(10)); io:println(ad(1));
+io:println(deep(Has(Has(A(9))))); io:println(deep(Has(None))); io:println(deep(None));
+Box<string> b = Box { v: "x", n: 0 }; b.v = b.v + "y"; b.v = b.v + b.v; io:println(b.v); io:println(std:len(b.v)); io:println(b.v[1]);
+Box<float> f = Box { v: 1.5, n: 1 }; f.v = f.v * 2.0; io:println(f.v); io:println(f.v > 2.0); io:println(`v ${f.v} ${b.v}`);
+Box<map<string, list<int>>> m = Box { v: {"a": [1]}, n: 1 }; m.v["a"][0] = 3; m.v["b"] = [4]; io:println(m); io:println(collections:contains(m.v, "b")); io:println(collections:keys(m.v));
+Box<boolean> t = Box { v: true, n: 1 }; io:println(if (t.v && b.n == 0) then "yes" else "no");
+uint seven = 7u; Box<uint> u = Box { v: seven, n: 1 }; io:println(u.v);
+Box<P> q = Box { v: P { x: 1, s: "s" }, n: 2 }; Box<P> r = q; P w = q.v; w.x = 8; q.v = w; io:println(q == r); io:println(r.v.x); io:println(q.v.x + q.n); io:println(q.v.s + "t");
+list<Box<P>> qs = [q, r]; io:println(qs[0].v.x); io:println(qs[1].v.s); for i in qs { io:println(i.v.x); }
+Box<bytes> y = Box { v: binary:pack(1, 2), n: 0 }; io:println(std:len(y.v));
+Box<set<int>> z = Box { v: #{1, 2}, n: 0 }; io:println(2 in z.v);
+Box<fn(int) -> int> g = Box { v: fn(int a) -> a * 3, n: 0 }; fn(int) -> int h = g.v; io:println(h(2));

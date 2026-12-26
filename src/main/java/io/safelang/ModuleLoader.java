@@ -29,7 +29,12 @@ import java.util.*;
  */
 public class ModuleLoader {
 
+  /** The modules whose types the builtins create by name. */
+  private static final Set<String> FIXED = Set.of("file", "http", "system");
+
   private final Map<String, ProgramNode> cache = new LinkedHashMap<>();
+  private final Map<String, String> sources = new HashMap<>();
+  private final Map<String, Map<String, String>> unique = new HashMap<>(); // see separate
   private final Set<String> loading = new HashSet<>();
   private final List<Path> search;
 
@@ -82,6 +87,108 @@ public class ModuleLoader {
     // The bundled classpath stdlib (`/stdlib/` resource) is the authoritative
     // fallback — handled inside {@link #classpath(String)} when disk
     // resolution misses, so it does not need an entry in {@code search}.
+  }
+
+  /**
+   * Finish {@code program}, whose imports are loaded: no two types of it and of all modules have
+   * the same name afterwards.
+   */
+  ProgramNode link(final ProgramNode program, final String source) {
+    separate(program);
+    if (!unique.isEmpty()) {
+      // A module comes after its imports.
+      for (final var name : List.copyOf(cache.keySet())) {
+        cache.put(name, complete(cache.get(name), sources.get(name), names(name)));
+      }
+    }
+    return complete(program, source, names(""));
+  }
+
+  /**
+   * Find the types that have the same name in several modules. {@link #unique} gets a map for each
+   * module that declares one, from the name to a name that no other type has. The program, whose
+   * module is "", comes before all but the fixed modules, so its names change least.
+   */
+  private void separate(final ProgramNode program) {
+    final var modules = new LinkedHashMap<String, ProgramNode>();
+    for (final var name : cache.keySet()) {
+      if (FIXED.contains(name)) modules.put(name, cache.get(name));
+    }
+    modules.put("", program);
+    cache.forEach(modules::putIfAbsent);
+
+    final var owners = new HashMap<String, String>();
+    modules.forEach(
+        (module, content) -> {
+          for (final var declaration : content.declarations()) {
+            final var name = name(declaration);
+            if (name == null) continue;
+            final var owner = owners.putIfAbsent(name, module);
+            if (owner == null || owner.equals(module)) continue;
+            names(owner).putIfAbsent(name, name);
+            names(module).put(name, UniqueName.of(name, module));
+          }
+        });
+  }
+
+  private static String name(final ASTNode declaration) {
+    return switch (declaration) {
+      case TypeDeclarationNode type -> type.name();
+      case EnumDeclarationNode enumeration -> enumeration.name();
+      default -> null;
+    };
+  }
+
+  private Map<String, String> names(final String module) {
+    return unique.computeIfAbsent(module, ignored -> new HashMap<>());
+  }
+
+  /**
+   * Parse {@code source} again if {@code program} was read without names of types that it needs.
+   */
+  private ProgramNode complete(
+      final ProgramNode program, final String source, final Map<String, String> own) {
+    final var imported = new HashMap<String, TypeNode>();
+    final var names = new HashMap<>(own);
+    for (final var node : program.imports()) {
+      final var module = node.module();
+      for (final var declaration : cache.get(module).declarations()) {
+        if (!(declaration instanceof TypeAliasNode alias) || !alias.isPublic()) continue;
+        replace(node, alias.name(), alias.target(), imported);
+      }
+      unique
+          .getOrDefault(module, Map.of())
+          .forEach(
+              (name, other) -> {
+                if (!isPublic(module, other)) return;
+                names.put(module + "." + name, other);
+                replace(node, name, new TypeNode(0, 0, other), imported);
+              });
+    }
+    return imported.isEmpty() && names.isEmpty()
+        ? program
+        : SAFEParser.parse(source, imported, names);
+  }
+
+  private static void replace(
+      final ImportNode node,
+      final String name,
+      final TypeNode type,
+      final Map<String, TypeNode> imported) {
+    imported.put(node.module() + "." + name, type);
+    if (!node.isSelective() || node.symbols().contains(name)) imported.put(name, type);
+  }
+
+  private boolean isPublic(final String module, final String name) {
+    return cache.get(module).declarations().stream()
+        .anyMatch(
+            declaration ->
+                declaration instanceof TypeDeclarationNode type
+                        && type.isPublic()
+                        && type.name().equals(name)
+                    || declaration instanceof EnumDeclarationNode enumeration
+                        && enumeration.isPublic()
+                        && enumeration.name().equals(name));
   }
 
   /**
@@ -143,8 +250,10 @@ public class ModuleLoader {
         load(imported.module(), file);
       }
 
-      cache.put(name, program);
-      return program;
+      final var result = complete(program, source, Map.of());
+      sources.put(name, source);
+      cache.put(name, result);
+      return result;
     } catch (IOException exception) {
       throw new ModuleException(
           "Cannot read module file: " + file + " — " + exception.getMessage(), exception);
@@ -207,8 +316,10 @@ public class ModuleLoader {
       for (final var imported : program.imports()) {
         load(imported.module());
       }
-      cache.put(name, program);
-      return program;
+      final var result = complete(program, source, Map.of());
+      sources.put(name, source);
+      cache.put(name, result);
+      return result;
     } finally {
       loading.remove(name);
     }

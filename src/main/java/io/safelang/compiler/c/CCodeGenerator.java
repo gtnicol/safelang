@@ -3,9 +3,16 @@ package io.safelang.compiler.c;
 import io.safelang.ModuleRegistry;
 import io.safelang.analyzer.ImportResolver;
 import io.safelang.ast.*;
+import io.safelang.compiler.CompilerException;
+import io.safelang.runtime.BuiltinRegistry;
+import io.safelang.runtime.Capability;
+import io.safelang.runtime.Limits;
 import io.safelang.runtime.SAFEValue;
 import io.safelang.runtime.StringEscapes;
 import java.util.*;
+import java.util.Locale;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
@@ -28,6 +35,8 @@ public class CCodeGenerator implements ASTVisitor<String> {
   private final CIndexCompiler indexing;
   private final CCallCompiler calls;
   private final CBoxing boxing;
+  private final COwnership ownership;
+  private final CGenerics generics;
   private final Set<String> emitted;
   private final Set<String> declared;
   private final Map<String, TypeDeclarationNode> structs;
@@ -35,6 +44,15 @@ public class CCodeGenerator implements ASTVisitor<String> {
   private final Set<String> imported = new HashSet<>();
   private final Set<String> modules;
   private final List<String> initializers;
+  // The runtime function that returns each host value.
+  private static final Map<String, String> HOST =
+      new TreeMap<>(
+          Map.of(
+              "OS", "safe_os",
+              "ARCH", "safe_arch",
+              "OS_VERSION", "safe_osversion",
+              "PLATFORM", "safe_platform"));
+
   private final List<String> definitions;
   private final List<String> wrappers;
   private final Map<LambdaNode, String> closures;
@@ -47,42 +65,22 @@ public class CCodeGenerator implements ASTVisitor<String> {
   private final Map<String, String> stringifiers = new HashMap<>();
   private final List<String> stringifierDecls = new ArrayList<>();
   private final List<String> stringifierDefs = new ArrayList<>();
+  private final Map<String, String> texts = new LinkedHashMap<>();
   private StringBuilder output;
   private int indent;
   private ModuleRegistry registry;
   private int counter;
-  private Map<String, String> aliases;
 
-  // Builtin-arg ownership convention (see gatedResolve). A FRESH heap value passed straight to a
-  // borrowing builtin (`sort(keys(m))`) leaks the throwaway, because builtins are C functions
-  // outside the Step-5 param discipline. We auto-release such an arg after the call — but only in a
-  // provably-safe double-gated case: the arg's PRODUCER returns an *untyped* list (structure-only
-  // disposal; elements are arena copies or owned elsewhere, never freed by the release) AND the
-  // CONSUMER only borrows the arg (never stores/consumes it). Both sets are deliberately small; an
-  // arg that fails either gate is left as-is (a leak, never a use-after-free). `values` is excluded
-  // (its `_ptr` variant returns a typed, retaining list — releasing it can dangle a borrowed
-  // alias).
-  private static final Set<String> DISPOSABLE_PRODUCERS =
-      Set.of("keys", "sort", "slice", "reverse");
-  private static final Set<String> BORROW_CONSUMERS =
-      Set.of(
-          "sort",
-          "size",
-          "contains",
-          "reverse",
-          "slice",
-          "unique",
-          "count",
-          "any",
-          "all",
-          "sum",
-          "join",
-          "minimum",
-          "maximum");
+  // Builtins that accept a value of any type.
+  private static final Set<String> READERS = Set.of("println", "print", "str");
+
   private final Map<ASTNode, String> emitOverrides = new IdentityHashMap<>();
-  // AOT capability set, fixed at build time. Default grants everything (trusted local build); a
-  // restricted build (--deny/--allow) refuses to emit a builtin whose capability is not granted.
-  private io.safelang.runtime.Capabilities capabilities = io.safelang.runtime.Capabilities.all();
+  private final Map<ASTNode, String> typeOverrides = new IdentityHashMap<>();
+  private final Map<ASTNode, String> checks = new IdentityHashMap<>(); // the function that checks
+  private final Map<ParameterNode, String> parameters = new IdentityHashMap<>();
+  // AOT capability set, fixed at build time. Default permits nothing; a build refuses to emit a
+  // builtin whose capability it was not given.
+  private io.safelang.runtime.Capabilities capabilities = io.safelang.runtime.Capabilities.none();
 
   public CCodeGenerator() {
     this.output = new StringBuilder();
@@ -101,18 +99,19 @@ public class CCodeGenerator implements ASTVisitor<String> {
     this.captures = new IdentityHashMap<>();
     this.enumerations = new HashMap<>();
     this.recursive = new HashSet<>();
-    this.rc = new io.safelang.compiler.refcount.RefcountPolicy(recursive, structs);
+    this.rc = new io.safelang.compiler.refcount.RefcountPolicy(recursive);
     this.mapper = new CTypeMapper(recursive, enumerations);
-    this.aliases = Map.of();
     this.inferer = new CTypeInferer(new InferAdapter());
-    this.enums = new CEnumGenerator(new EnumAdapter());
     this.builtins = new CBuiltinResolver(new BuiltinAdapter());
-    this.collections = new CCollectionEmitter(new CollectionAdapter());
-    this.loops = new CForCompiler(new ForAdapter());
-    this.cases = new CCaseCompiler(new CaseAdapter());
-    this.indexing = new CIndexCompiler(new IndexAdapter());
-    this.calls = new CCallCompiler(new CallAdapter());
-    this.boxing = new CBoxing(new BoxingAdapter());
+    this.ownership = new COwnership(new OwnershipAdapter());
+    this.generics = new CGenerics(new GenericAdapter(), ownership);
+    this.enums = new CEnumGenerator(new EnumAdapter(), ownership);
+    this.collections = new CCollectionEmitter(new CollectionAdapter(), ownership);
+    this.loops = new CForCompiler(new ForAdapter(), ownership);
+    this.cases = new CCaseCompiler(new CaseAdapter(), ownership);
+    this.indexing = new CIndexCompiler(new IndexAdapter(), ownership);
+    this.calls = new CCallCompiler(new CallAdapter(), ownership);
+    this.boxing = new CBoxing(new BoxingAdapter(), ownership);
   }
 
   private boolean scoped() {
@@ -153,76 +152,182 @@ public class CCodeGenerator implements ASTVisitor<String> {
   }
 
   /** Refuse, at compile time, to emit a builtin whose host capability the build did not grant. */
+  /** True if the program calls the server that needs OpenSSL. */
+  private boolean tls;
+
   private String gatedResolve(final String name, final List<ASTNode> arguments) {
-    final var capability = io.safelang.runtime.BuiltinRegistry.capability(name);
-    if (capability != null && !capabilities.granted(capability)) {
+    for (final var capability : BuiltinRegistry.capabilities(name)) {
+      if (capabilities.granted(capability)) continue;
       throw new io.safelang.SAFEException(
           "builtin '"
               + name
               + "' requires capability "
               + capability
               + ", which this build did not grant; rebuild with --allow "
-              + capability.name().toLowerCase());
+              + capability.name().toLowerCase(Locale.ROOT));
     }
-    if (!io.safelang.runtime.BuiltinRegistry.isBuiltin(name) || !BORROW_CONSUMERS.contains(name)) {
+    if ("http_serve_tls".equals(name)) tls = true;
+    if ("typeof".equals(name)) return generics.builtin(name, arguments, null);
+    if (READERS.contains(name) && !arguments.isEmpty()) {
+      final var argument = arguments.getFirst();
+      final var declared = declared(argument);
+      if (declared != null) {
+        typeOverrides.put(argument, declared);
+        try {
+          return generics.builtin(name, arguments, declared);
+        } finally {
+          typeOverrides.remove(argument);
+        }
+      }
+    }
+    if (BuiltinRegistry.isBuiltin(name) && !"append".equals(name)) {
+      if (arguments.stream().map(this::infer).anyMatch(ownership::isManaged)
+          || general(name, arguments)) {
+        final var code = generics.builtin(name, arguments, infer(arguments.getFirst()));
+        return code != null ? code : specific(name, arguments);
+      }
+    }
+    if (!BuiltinRegistry.isBuiltin(name) || "append".equals(name) || READERS.contains(name)) {
       return builtins.resolve(name, arguments);
     }
-    return resolveReleasing(name, arguments);
+    return read(name, arguments);
   }
 
-  /**
-   * Resolve a borrow-only builtin call, releasing any FRESH untyped-list argument after the call so
-   * the throwaway does not leak. Each disposable arg is bound to a temp (the builtin call is
-   * rewritten to reference the temp via {@link #emitOverrides}); the whole call becomes a GCC
-   * statement expression that evaluates the builtin once, releases the temps, and yields the
-   * result.
-   */
-  private String resolveReleasing(final String name, final List<ASTNode> arguments) {
-    final var releasable = new ArrayList<ASTNode>();
-    for (final var arg : arguments) {
-      if (disposableListArg(arg)) releasable.add(arg);
-    }
-    if (releasable.isEmpty()) return builtins.resolve(name, arguments);
-
+  /** Call a builtin through its module, which stops the program if an argument is NaN. */
+  private String library(final String name, final List<ASTNode> arguments) {
+    final var label = BuiltinRegistry.module(name) + ":" + name;
+    final var checked = new ArrayList<ASTNode>();
     final var inits = new StringBuilder();
-    final var temps = new ArrayList<String>();
-    for (final var arg : releasable) {
-      final var code = arg.accept(this); // emit BEFORE the override so it is the real expression
-      final var temp = "__ba_" + counter++ + "__";
-      temps.add(temp);
-      inits.append("SAFEList* ").append(temp).append(" = ").append(code).append("; ");
-      emitOverrides.put(arg, temp);
-    }
-    final String call;
-    try {
-      call = builtins.resolve(name, arguments); // re-emits each releasable arg as its temp
-    } finally {
-      for (final var arg : releasable) emitOverrides.remove(arg);
-    }
-    if (call == null) return null; // arg types declined the builtin — fall through, temps discarded
     final var releases = new StringBuilder();
-    for (final var temp : temps) releases.append("safe_release(").append(temp).append("); ");
-    return "({ "
-        + inits
-        + "__typeof__("
-        + call
-        + ") __bret__ = ("
-        + call
-        + "); "
-        + releases
-        + "__bret__; })";
+    for (final var argument : arguments) {
+      final var type = infer(argument);
+      if (!"float".equals(type) && !CTypes.variable(type)) continue;
+      checked.add(argument);
+      if (CTypes.variable(type) && ownership.branches(argument)) {
+        // The parts of this value are emitted on their own, so it needs a variable to check.
+        final var temp = "__ba_" + counter++ + "__";
+        inits.append("SAFEGeneric ").append(temp).append(" = ");
+        inits.append(ownership.own(argument, type)).append("; ");
+        inits
+            .append("safe_generic_reject(")
+            .append(temp)
+            .append(", \"")
+            .append(label)
+            .append("\"); ");
+        releases.append(ownership.release(temp, type));
+        emitOverrides.put(argument, temp);
+      } else {
+        checks.put(argument, label);
+      }
+    }
+    try {
+      final var call = gatedResolve(name, arguments);
+      if (call == null || inits.isEmpty()) return call;
+      if ("void".equals(BuiltinRegistry.returns(name))) {
+        return "({ " + inits + call + "; " + releases + "})";
+      }
+      return "({ " + inits + "__auto_type __bret__ = (" + call + "); " + releases + "__bret__; })";
+    } finally {
+      checked.forEach(checks::remove);
+      checked.forEach(emitOverrides::remove);
+    }
   }
 
   /**
-   * True when {@code arg} is a call to a builtin that produces a fresh UNTYPED list (structure-only
-   * disposal) — safe to release after a borrowing consumer. A user function cannot reach here: a
-   * name that {@code isBuiltin} always resolves to the builtin (builtins take call priority).
+   * The declared result type of a call if it contains type variables, or null. A caller that can
+   * read a value of any type uses the result as it is, whatever the arguments say about its type.
    */
-  private boolean disposableListArg(final ASTNode arg) {
-    if (!(arg instanceof FunctionCallNode call)) return false;
-    if (!DISPOSABLE_PRODUCERS.contains(call.name())) return false;
-    final var type = infer(arg);
-    return type != null && type.startsWith("list<");
+  private String declared(final ASTNode node) {
+    final var function = node instanceof FunctionCallNode call ? callee(call) : null;
+    final var type = function != null ? CTypes.text(function.returns()) : null;
+    return CTypes.open(type) ? type : null;
+  }
+
+  /** Call a builtin with arguments of type {@code ?T} converted to the types it declares. */
+  private String specific(final String name, final List<ASTNode> arguments) {
+    final var expected = BuiltinRegistry.signature(name).parameters();
+    final var inits = new StringBuilder();
+    final var releases = new StringBuilder();
+    for (int i = 0; i < arguments.size() && i < expected.size(); i++) {
+      final var argument = arguments.get(i);
+      final var type = CTypes.text(expected.get(i).type());
+      if (!CTypes.variable(infer(argument)) || CTypes.variable(type)) continue;
+      final var temp = "__ba_" + counter++ + "__";
+      inits.append(translate(type)).append(" ").append(temp).append(" = ");
+      inits.append(ownership.own(argument, type)).append("; ");
+      releases.append(ownership.release(temp, type));
+      emitOverrides.put(argument, temp);
+      typeOverrides.put(argument, type);
+    }
+    try {
+      final var call = read(name, arguments);
+      if (call == null || inits.isEmpty()) return call;
+      if (releases.isEmpty()) return "({ " + inits + call + "; })";
+      return "({ " + inits + "__auto_type __bret__ = (" + call + "); " + releases + "__bret__; })";
+    } finally {
+      arguments.forEach(typeOverrides::remove);
+      arguments.forEach(emitOverrides::remove);
+    }
+  }
+
+  /** Call a builtin that reads its arguments, and release those that nothing else holds. */
+  private String read(final String name, final List<ASTNode> arguments) {
+    return ownership.reading(
+        arguments,
+        () -> builtins.resolve(name, arguments),
+        !"void".equals(BuiltinRegistry.returns(name)));
+  }
+
+  /** True for a builtin that compares elements for which the runtime has no function of its own. */
+  private boolean general(final String name, final List<ASTNode> arguments) {
+    final var type = arguments.isEmpty() ? null : infer(arguments.getFirst());
+    if (type == null) return false;
+    return switch (name) {
+      case "contains" ->
+          !type.contains("<") && CTypes.unknown(type)
+              || ownership.isCompound(infer(arguments.getLast()));
+      case "sort" -> type.startsWith("list<") && ownership.isCompound(inner(type));
+      default -> false;
+    };
+  }
+
+  /** The text of the value of {@code node}, as a string that the receiver owns. */
+  private String render(final ASTNode node) {
+    if (node instanceof IfExpressionNode choice && !choice.hasOtherwise()) {
+      final var condition = ownership.value(choice.condition(), "boolean");
+      return "((" + condition + ") ? " + render(choice.then()) + " : " + text("void") + ")";
+    }
+    final var type = infer(node);
+    if ("string".equals(type)) return ownership.own(node, type);
+    if (CTypes.open(type) || ownership.isManaged(type) || declared(node) != null) {
+      return gatedResolve("str", List.of(node));
+    }
+    return ownership.reading(List.of(node), () -> stringify(emit(node), type), true);
+  }
+
+  /** The name of a function in messages. */
+  private String label(final FunctionDeclarationNode function) {
+    final var owner = currentModule();
+    return owner != null ? owner + ":" + function.name() : function.name();
+  }
+
+  /** The end of the test of a contract, which stops the program if the condition is false. */
+  private String failure(final String contract, final FunctionDeclarationNode function) {
+    return ")) safe_fail(\""
+        + contract
+        + " contract failed for function: "
+        + label(function)
+        + "\");\n";
+  }
+
+  /** The code for {@code node}, or the C variable that holds its value already. */
+  private String emit(final ASTNode node) {
+    final var name = emitOverrides.get(node);
+    if (name != null) return name;
+    final var function = checks.get(node);
+    if (function == null) return node.accept(this);
+    final var check = "float".equals(infer(node)) ? "safe_float_accept(" : "safe_generic_accept(";
+    return check + node.accept(this) + ", \"" + function + "\")";
   }
 
   private String mangle(final String module, final String name) {
@@ -233,13 +338,13 @@ public class CCodeGenerator implements ASTVisitor<String> {
     return new CLambdaCompiler(
         new CLambdaContext() {
           @Override
-          public String user(final String name) {
-            return mangler.user(name);
+          public boolean closure(final FunctionCallNode call) {
+            return CCodeGenerator.this.closure(call);
           }
 
           @Override
-          public String retainStructFields(final String lvalue, final String type) {
-            return CCodeGenerator.this.retainStructFields(lvalue, type);
+          public String user(final String name) {
+            return mangler.user(name);
           }
 
           @Override
@@ -283,16 +388,6 @@ public class CCodeGenerator implements ASTVisitor<String> {
           }
 
           @Override
-          public boolean struct(final String type) {
-            return structs.containsKey(type);
-          }
-
-          @Override
-          public boolean enumeration(final String type) {
-            return enumerations.containsKey(type);
-          }
-
-          @Override
           public boolean isHeapRc(final String type) {
             return CCodeGenerator.this.isHeapRc(type);
           }
@@ -300,6 +395,16 @@ public class CCodeGenerator implements ASTVisitor<String> {
           @Override
           public String infer(final ASTNode node) {
             return CCodeGenerator.this.infer(node);
+          }
+
+          @Override
+          public String type(final ParameterNode parameter) {
+            return inferer.parameter(parameter, "int");
+          }
+
+          @Override
+          public String result(final LambdaNode node) {
+            return inferer.result(node);
           }
 
           @Override
@@ -313,11 +418,9 @@ public class CCodeGenerator implements ASTVisitor<String> {
                     currentModule()));
             try {
               for (final var param : node.parameters()) {
-                if (param.type() != null) {
-                  variables().put(param.name(), param.type().fullName());
-                }
+                variables().put(param.name(), type(param));
               }
-              return node.body().accept(CCodeGenerator.this);
+              return ownership.own(node.body(), infer(node.body()));
             } finally {
               frames.pop();
             }
@@ -339,12 +442,18 @@ public class CCodeGenerator implements ASTVisitor<String> {
           public void pad(final StringBuilder builder) {
             CCodeGenerator.this.indent(builder);
           }
-        });
+        },
+        ownership);
   }
 
   private CFormatResolver formatResolver() {
     return new CFormatResolver(
         new CFormatContext() {
+          @Override
+          public boolean closure(final FunctionCallNode call) {
+            return CCodeGenerator.this.closure(call);
+          }
+
           @Override
           public String infer(final ASTNode node) {
             return CCodeGenerator.this.infer(node);
@@ -379,58 +488,55 @@ public class CCodeGenerator implements ASTVisitor<String> {
     counter = 0;
     definitions.clear();
     wrappers.clear();
+    texts.clear();
     closures.clear();
     captures.clear();
     enumerations.clear();
     recursive.clear();
     modules.clear();
     imported.clear();
-    aliases = Map.of();
     frames.clear();
     frames.push(new Frame(false, null, null, new HashMap<>(), null));
 
     // Collect type, enum, and function declarations for mapping
-    for (final ASTNode declaration : program.declarations()) {
+    final var declarations = new ArrayList<ASTNode>();
+    if (registry != null) {
+      for (final var name : registry.modules()) {
+        declarations.addAll(registry.program(name).declarations());
+      }
+    }
+    declarations.addAll(program.declarations());
+    final var layout = new CLayout(declarations);
+    recursive.addAll(layout.recursive());
+    for (final var declaration : layout.order()) {
       switch (declaration) {
         case TypeDeclarationNode struct -> structs.put(struct.name(), struct);
         case EnumDeclarationNode definition -> enumerations.put(definition.name(), definition);
-        case FunctionDeclarationNode function -> functions.put(function.name(), function);
         default -> {}
       }
     }
+    for (final var declaration : program.declarations()) {
+      if (declaration instanceof FunctionDeclarationNode function) {
+        functions.put(function.name(), function);
+      }
+    }
+    final var bodies = new StringBuilder(); // functions of modules, emitted after the lambdas
 
     // Generate include for runtime header. The feature placeholder is replaced at the end with
     // #define markers (SAFE_ENABLE_HTTP / SAFE_ENABLE_TLS) gating the optional libcurl/OpenSSL
     // sections of safe_runtime.h, derived from a scan of the emitted body.
     line(FEATURE_DEFINES_MARKER);
     line("#include \"safe_runtime.h\"");
-    line("");
-
-    // Narrow warning suppressions for generated code. These are the two
-    // categories the codegen currently produces intentionally:
-    //   -Wint-conversion / -Wincompatible-pointer-types — lambda bodies and
-    //   Option/Result variant constructors pass heap-boxed scalars through a
-    //   generic void* shape. Fixing at the source requires a tagged lambda
-    //   ABI and parameterised variant constructors (tracked as codegen debt,
-    //   not blocking).
-    // Emitted as a pragma block here rather than a CLI flag so any C
-    // compiler invoked on these outputs (incl. third-party inspection) sees
-    // the justification and the scope stays local to generated code.
-    line("#if defined(__clang__)");
-    line("#pragma clang diagnostic ignored \"-Wint-conversion\"");
-    line("#pragma clang diagnostic ignored \"-Wincompatible-pointer-types\"");
-    line("#elif defined(__GNUC__)");
-    line("#pragma GCC diagnostic ignored \"-Wint-conversion\"");
-    line("#pragma GCC diagnostic ignored \"-Wincompatible-pointer-types\"");
-    line("#endif");
+    line(TEXTS_MARKER);
     line("");
 
     // System globals (matching BuiltinRegistry.variables). VERSION is a language constant;
-    // MAX_* are fixed compile-time limits. OS/ARCH/OS_VERSION/PLATFORM are host state — emit
-    // macros that expand to runtime helpers defined in safe_runtime.h so a binary reflects the
-    // machine it runs on, matching interpreter/bytecode behavior.
-    line("const char* VERSION = \"1.0\";");
-    line("const int64_t MAX_LIST_SIZE = " + SAFEValue.MAX_LIST_SIZE + ";");
+    // MAX_TUPLE_SIZE is a fixed limit, and main sets MAX_LIST_SIZE to the limit of the run.
+    // OS/ARCH/OS_VERSION/PLATFORM are host state, so main
+    // sets them when the program starts and a binary reflects the machine it runs on. They are
+    // variables, so that a parameter or local variable of the same name hides them.
+    line("char* VERSION = " + text("1.0") + ";");
+    line("int64_t MAX_LIST_SIZE = " + Limits.defaults().list() + ";");
     line("const int64_t MAX_TUPLE_SIZE = " + SAFEValue.MAX_TUPLE_SIZE + ";");
     variables().put("VERSION", "string");
     variables().put("MAX_LIST_SIZE", "int");
@@ -438,45 +544,33 @@ public class CCodeGenerator implements ASTVisitor<String> {
     // Host-dependent globals require ENVIRONMENT — only emit them when granted, so a restricted
     // build refuses to expose host state (a reference then fails to compile, matching the AOT
     // builtin gate). VERSION/MAX_* are deterministic constants and stay ungated.
-    if (capabilities.granted(io.safelang.runtime.Capability.ENVIRONMENT)) {
-      line("#define OS safe_os()");
-      line("#define ARCH safe_arch()");
-      line("#define OS_VERSION safe_osversion()");
-      line("#define PLATFORM safe_platform()");
-      variables().put("PLATFORM", "string");
-      variables().put("OS", "string");
-      variables().put("ARCH", "string");
-      variables().put("OS_VERSION", "string");
+    if (capabilities.granted(Capability.ENVIRONMENT)) {
+      for (final var name : HOST.keySet()) {
+        // A constant of the program with this name replaces the host value.
+        if (declares(program, name)) continue;
+        line("static char* " + name + ";");
+        variables().put(name, "string");
+      }
     }
     line("");
+
+    // The types of the modules and of the program
+    for (final var name : recursive) line("typedef struct " + name + "_s " + name + ";");
+    for (final var declaration : layout.order()) {
+      line(declaration.accept(this));
+      line("");
+    }
 
     // Phase 0: Flatten imported modules
     if (registry != null) {
       // Build selective import filter: module name -> set of allowed symbols (null means import
       // all). Non-selective imports grant full access; selective imports compose additively.
-      final var selective = ImportResolver.fold(program.imports());
+      final var selective = ImportResolver.needed(program.imports(), registry);
 
       for (final var name : registry.modules()) {
         modules.add(name);
         final var module = registry.program(name);
         final var allowed = selective.get(name);
-
-        // Register module types and enums
-        for (final var declaration : module.declarations()) {
-          if (declaration instanceof TypeDeclarationNode type) {
-            if (type.isPublic()) {
-              // Always compile struct types — they may be needed by builtin return values
-              structs.put(type.name(), type);
-              line(declaration.accept(this));
-              line("");
-            }
-          } else if (declaration instanceof EnumDeclarationNode definition) {
-            // Always compile enum types (public + private) — needed by module internals
-            enumerations.put(definition.name(), definition);
-            line(declaration.accept(this));
-            line("");
-          }
-        }
 
         // Forward declare all module functions
         // Private helpers always pass through — only filter public functions
@@ -493,15 +587,16 @@ public class CCodeGenerator implements ASTVisitor<String> {
         }
 
         // Pre-register and declare module constants before function bodies
+        frames.peek().module = name;
         for (final var declaration : module.declarations()) {
           if (declaration instanceof VariableDeclarationNode variable) {
             if (allowed != null && !allowed.contains(variable.name())) continue;
             final var mangled = mangle(name, variable.name());
-            variables().put(mangled, variable.type().fullName());
-            final var type = translate(variable.type().fullName());
+            variables().put(mangled, CTypes.text(variable.type()));
+            final var type = translate(CTypes.text(variable.type()));
             line(type + " " + mangled + ";");
             if (variable.hasInitializer()) {
-              initializers.add(mangled + " = " + variable.initializer().accept(this) + ";");
+              initializers.add(mangled + " = " + owned(variable) + ";");
             }
           }
         }
@@ -509,14 +604,14 @@ public class CCodeGenerator implements ASTVisitor<String> {
           if (statement instanceof VariableDeclarationNode variable) {
             if (allowed != null && !allowed.contains(variable.name())) continue;
             final var mangled = mangle(name, variable.name());
-            variables().put(mangled, variable.type().fullName());
-            final var type = translate(variable.type().fullName());
+            variables().put(mangled, CTypes.text(variable.type()));
+            final var type = translate(CTypes.text(variable.type()));
             line(type + " " + mangled + ";");
             if (variable.isConstant() && variable.hasInitializer()) {
-              initializers.add(mangled + " = " + variable.initializer().accept(this) + ";");
+              initializers.add(mangled + " = " + owned(variable) + ";");
             } else if (!variable.isConstant()) {
               if (variable.hasInitializer()) {
-                initializers.add(mangled + " = " + variable.initializer().accept(this) + ";");
+                initializers.add(mangled + " = " + owned(variable) + ";");
               }
             }
           }
@@ -534,7 +629,7 @@ public class CCodeGenerator implements ASTVisitor<String> {
         }
 
         // Compile module function bodies
-        frames.peek().module = name;
+        final var start = output.length();
         imported.clear();
         for (final var declaration : module.declarations()) {
           if (declaration instanceof EnumDeclarationNode definition) {
@@ -552,21 +647,12 @@ public class CCodeGenerator implements ASTVisitor<String> {
         }
         frames.peek().module = null;
         imported.clear();
+        bodies.append(output, start, output.length());
+        output.setLength(start);
 
         // (module constants already emitted above, before function bodies)
       }
       if (!modules.isEmpty()) {
-        line("");
-      }
-    }
-
-    // User-defined type and enum definitions (before forward declarations so types are known)
-    for (final ASTNode declaration : program.declarations()) {
-      if (declaration instanceof TypeDeclarationNode) {
-        line(declaration.accept(this));
-        line("");
-      } else if (declaration instanceof EnumDeclarationNode) {
-        line(declaration.accept(this));
         line("");
       }
     }
@@ -578,13 +664,13 @@ public class CCodeGenerator implements ASTVisitor<String> {
     final var initializations = new ArrayList<String>();
     for (final ASTNode declaration : program.declarations()) {
       if (declaration instanceof VariableDeclarationNode variable) {
-        final var type = translate(variable.type() != null ? variable.type().fullName() : "int");
+        final var type = translate(variable.type() != null ? CTypes.text(variable.type()) : "int");
         final var name = variable.name();
         final var mangled = mangle(name);
-        variables().put(name, variable.type() != null ? variable.type().fullName() : "int");
+        variables().put(name, variable.type() != null ? CTypes.text(variable.type()) : "int");
         line(type + " " + mangled + ";");
         if (variable.hasInitializer()) {
-          initializations.add(mangled + " = " + variable.initializer().accept(this) + ";");
+          initializations.add(mangled + " = " + owned(variable) + ";");
         }
       }
     }
@@ -595,8 +681,9 @@ public class CCodeGenerator implements ASTVisitor<String> {
 
     // Function definitions
     for (final ASTNode declaration : program.declarations()) {
-      if (declaration instanceof FunctionDeclarationNode) {
+      if (declaration instanceof FunctionDeclarationNode function) {
         line(declaration.accept(this));
+        partials(function, mangleFunction(function.name()));
         line("");
       }
     }
@@ -610,6 +697,13 @@ public class CCodeGenerator implements ASTVisitor<String> {
       indent++;
       line("safe_init_args(argc, argv);");
       line("safe_init_policy_from_env();");
+      if (!declares(program, "MAX_LIST_SIZE")) line("MAX_LIST_SIZE = safe_policy.limits.list;");
+      if (capabilities.granted(Capability.ENVIRONMENT)) {
+        HOST.forEach(
+            (name, value) -> {
+              if (!declares(program, name)) line(name + " = " + value + "();");
+            });
+      }
 
       // Module initialization code (const vars from modules)
       for (final var init : initializers) {
@@ -628,11 +722,12 @@ public class CCodeGenerator implements ASTVisitor<String> {
         }
       }
       line("safe_collect_cycles();");
-      line("safe_arena_free();");
       line("return 0;");
       indent--;
       line("}");
     }
+
+    raw(bodies.toString());
 
     // Splice lambda, wrapper, and stringifier definitions at the marker. Stringifier forward
     // declarations come first so the generated helpers may reference one another (and recurse).
@@ -657,66 +752,160 @@ public class CCodeGenerator implements ASTVisitor<String> {
     if (spliced.contains("safe_http_request(")) {
       features.append("#define SAFE_ENABLE_HTTP\n");
     }
-    // Conservative: if either TLS serve trampoline is emitted, enable the OpenSSL section. Programs
-    // wanting a libcurl-only / plaintext-only native build can import http selectively.
-    if (spliced.contains("safe__http_serve_tls")
-        || spliced.contains("safe__http_serve_until_tls")) {
+    if (tls) {
       features.append("#define SAFE_ENABLE_TLS\n");
     }
-    return spliced.replace(FEATURE_DEFINES_MARKER + "\n", features.toString());
+    if (spliced.contains(", .counted=0") || spliced.contains("__box__->counted")) {
+      features.append("#define SAFE_MAX_TUPLE_SIZE ").append(SAFEValue.MAX_TUPLE_SIZE).append("\n");
+    }
+    final var blocks = new StringBuilder();
+    texts.forEach(
+        (value, name) ->
+            blocks
+                .append("SAFE_TEXT_BLOCK(")
+                .append(name)
+                .append(", \"")
+                .append(escape(value))
+                .append("\");\n"));
+    return spliced
+        .replace(FEATURE_DEFINES_MARKER + "\n", features.toString())
+        .replace(TEXTS_MARKER + "\n", blocks.toString());
   }
+
+  /** The string {@code value} as a value of the program. Equal texts share one block. */
+  private String text(final String value) {
+    return "((char*)"
+        + texts.computeIfAbsent(value, key -> "__text" + texts.size() + "__")
+        + ".text)";
+  }
+
+  private static final String TEXTS_MARKER = "/*__SAFE_TEXTS__*/";
 
   private static final String FEATURE_DEFINES_MARKER = "/*__SAFE_FEATURE_DEFINES__*/";
 
   private void forward(final FunctionDeclarationNode function, final String name) {
-    final var returns = translate(function.returns().fullName());
-    final var builder = new StringBuilder();
-    builder.append(returns).append(" ").append(name).append("(");
-
-    final var params = function.parameters();
-    for (int i = 0; i < params.size(); i++) {
-      if (i > 0) builder.append(", ");
-      final var param = params.get(i);
-      builder.append(translate(param.type().fullName())).append(" ").append(mangle(param.name()));
+    final var count = function.parameters().size();
+    line(signature(function, name, count) + ";");
+    for (int given = 0; given < count; given++) {
+      if (!function.parameters().get(given).hasDefault()) continue;
+      line("static " + signature(function, CCallCompiler.partial(name, given), given) + ";");
     }
-    builder.append(");");
-    line(builder.toString());
+  }
+
+  /** The head of a C function that takes the first {@code count} parameters. */
+  private String signature(
+      final FunctionDeclarationNode function, final String name, final int count) {
+    return translate(CTypes.text(function.returns()))
+        + " "
+        + name
+        + function.parameters().stream()
+            .limit(count)
+            .map(this::visitParameter)
+            .collect(Collectors.joining(", ", "(", ")"));
   }
 
   private void definition(final FunctionDeclarationNode function, final String name) {
     line(body(function, name));
+    partials(function, name);
+  }
+
+  /**
+   * For each number of arguments that a call can give, a function that calculates the default
+   * values of the others and calls the real one. It takes over its arguments and passes them on.
+   */
+  private void partials(final FunctionDeclarationNode function, final String name) {
+    final var params = function.parameters();
+    for (int given = 0; given < params.size(); given++) {
+      if (!params.get(given).hasDefault()) continue;
+      final var partial = CCallCompiler.partial(name, given);
+      final var builder = new StringBuilder("static inline ");
+      builder.append(signature(function, partial, given)).append(" {\n");
+      indent++;
+      frames.push(new Frame(true, function, partial, new HashMap<>(variables()), currentModule()));
+      try {
+        for (final var param : params.subList(0, given)) {
+          variables().put(param.name(), CTypes.text(param.type()));
+        }
+        // The default values belong to the call, which counts again when it starts.
+        indent(builder);
+        builder.append("safe_check_recursion(\"").append(label(function)).append("\");\n");
+        indent(builder);
+        builder.append("{\n");
+        for (final var param : params.subList(given, params.size())) {
+          final var variable =
+              new VariableDeclarationNode(
+                  param.line(), param.column(), param.type(), param.name(), param.initial());
+          indent(builder);
+          builder.append(variable.accept(this)).append("\n");
+        }
+        indent(builder);
+        builder.append("__safe_recursion_depth--;\n");
+        indent(builder);
+        if (!"void".equals(CTypes.text(function.returns()))) builder.append("return ");
+        builder
+            .append(name)
+            .append(
+                params.stream()
+                    .map(param -> mangle(param.name()))
+                    .collect(Collectors.joining(", ", "(", ");\n")));
+        indent(builder);
+        builder.append("}\n");
+      } finally {
+        frames.pop();
+        indent--;
+      }
+      line(builder.append("}").toString());
+    }
   }
 
   private String body(final FunctionDeclarationNode function, final String name) {
     final var builder = new StringBuilder();
-    final var returns = translate(function.returns().fullName());
-    builder.append(returns).append(" ").append(name).append("(");
-
+    final var returns = translate(CTypes.text(function.returns()));
     final var params = function.parameters();
-    for (int i = 0; i < params.size(); i++) {
-      if (i > 0) builder.append(", ");
-      final var param = params.get(i);
-      builder.append(translate(param.type().fullName())).append(" ").append(mangle(param.name()));
-    }
-    builder.append(") {\n");
+    builder.append(signature(function, name, params.size())).append(" {\n");
 
     indent++;
     frames.push(new Frame(true, function, name, new HashMap<>(variables()), currentModule()));
     try {
       // Track parameter types
       for (final var param : params) {
-        variables().put(param.name(), param.type().fullName());
+        variables().put(param.name(), CTypes.text(param.type()));
       }
 
       // Recursion depth guard
       indent(builder);
-      builder.append("safe_check_recursion(\"").append(name).append("\");\n");
+      builder.append("safe_check_recursion(\"").append(label(function)).append("\");\n");
+
+      // NaN guard for float parameters (matches interpreter rejectNaN behavior)
+      for (final var param : params) {
+        final var type = CTypes.text(param.type());
+        if ("float".equals(type)) {
+          indent(builder);
+          builder
+              .append("if (isnan((double)")
+              .append(mangle(param.name()))
+              .append(")) safe_fail(\"NaN is not allowed as an argument to function '")
+              .append(label(function))
+              .append("'\");\n");
+        }
+      }
+
+      for (final var param : params) {
+        if (!CTypes.variable(CTypes.text(param.type()))) continue;
+        indent(builder);
+        builder
+            .append("safe_generic_reject(")
+            .append(mangle(param.name()))
+            .append(", \"")
+            .append(label(function))
+            .append("\");\n");
+      }
 
       if (function.hasRequires()) {
         indent(builder);
         builder.append("if (!(");
         builder.append(function.requires().accept(this));
-        builder.append(")) { fprintf(stderr, \"Precondition failed\\n\"); exit(1); }\n");
+        builder.append(failure("Requires", function));
       }
 
       // Decreases clause runtime check (stack-based for reentrant safety)
@@ -728,9 +917,9 @@ public class CCodeGenerator implements ASTVisitor<String> {
         indent(builder);
         builder
             .append(
-                "if (__decreases_curr < 0) { fprintf(stderr, \"Decreases measure must be non-negative for: ")
-            .append(name)
-            .append("\\n\"); exit(1); }\n");
+                "if (__decreases_curr < 0) safe_fail(\"Decreases measure must be non-negative for: ")
+            .append(label(function))
+            .append("\");\n");
         indent(builder);
         builder
             .append("if (__decreases_stack_")
@@ -739,9 +928,14 @@ public class CCodeGenerator implements ASTVisitor<String> {
             .append(name)
             .append(".values[__decreases_stack_")
             .append(name)
-            .append(".sp - 1]) { fprintf(stderr, \"Decreases clause not satisfied for: ")
+            .append(".sp - 1]) safe_fail(\"Decreases clause not satisfied for: ")
+            .append(label(function))
+            .append(
+                " (measure %lld >= previous %lld)\", (long long)__decreases_curr, (long long)__decreases_stack_")
             .append(name)
-            .append("\\n\"); exit(1); }\n");
+            .append(".values[__decreases_stack_")
+            .append(name)
+            .append(".sp - 1]);\n");
         indent(builder);
         builder
             .append("safe_check_decreases_push(&__decreases_stack_")
@@ -751,82 +945,79 @@ public class CCodeGenerator implements ASTVisitor<String> {
             .append("\");\n");
       }
 
-      // NaN guard for float parameters (matches interpreter rejectNaN behavior)
-      for (final var param : params) {
-        final var type = param.type().fullName();
-        if ("float".equals(type)
-            || (param.type().isUnion()
-                && param.type().members() != null
-                && param.type().members().stream().anyMatch(m -> "float".equals(m.name())))) {
-          indent(builder);
-          builder
-              .append("if (isnan((double)")
-              .append(mangle(param.name()))
-              .append(")) { fprintf(stderr, \"NaN is not allowed as an argument to function '")
-              .append(name)
-              .append("'\\n\"); exit(1); }\n");
-        }
+      final var type = CTypes.text(function.returns());
+      final var last = function.body().isEmpty() ? null : function.body().getLast();
+      final var exit = last instanceof ReturnNode node && node.hasExpression() ? node : null;
+      if (exit != null) {
+        indent(builder);
+        builder.append(returns).append(" __result__;\n");
       }
 
-      // Declare result variable for ensures contract
-      if (function.hasEnsures()) {
-        if (!"void".equals(function.returns().fullName())) {
-          indent(builder);
-          builder.append(translate(function.returns().fullName())).append(" result;\n");
-          variables().put("result", function.returns().fullName());
-        } else {
-          // Void functions: declare a sentinel so ensures referencing result compiles
-          indent(builder);
-          builder.append("int64_t result = 0;\n");
-          variables().put("result", "int");
-        }
-      }
-
+      // The body is a block of its own, so its variables can hide parameters, and the ensures
+      // clause does not see them. A return is always its last statement.
+      final var outer = new HashMap<>(variables());
+      indent(builder);
+      builder.append("{\n");
+      indent++;
       for (final ASTNode statement : function.body()) {
+        if (statement instanceof ReturnNode) continue;
         final var code = statement.accept(this);
         if (!code.trim().isEmpty()) {
           indent(builder);
           builder.append(code).append("\n");
         }
       }
-
-      // Phase 7b-5: release heap-RC locals declared at function body top
-      // level, before the fall-through return path. Locals declared
-      // inside nested for/while loops are already released by those
-      // scope-exit emitters.
-      for (final var stmt : function.body()) {
-        if (stmt instanceof VariableDeclarationNode decl) {
-          final var dtype = decl.type().fullName();
-          if (isHeapRc(dtype)) {
-            indent(builder);
-            builder.append("safe_release(").append(mangle(decl.name())).append(");\n");
-          } else {
-            releaseTupleElements(builder, mangle(decl.name()), dtype);
-          }
-        }
+      if (exit != null) {
+        indent(builder);
+        builder.append("__result__ = ").append(returned(exit)).append(";\n");
       }
+      // A returned variable hands its reference over to the caller.
+      final var returned = exit == null ? null : returnedVariableName(exit);
+      for (final var statement : function.body()) {
+        if (statement instanceof VariableDeclarationNode variable
+            && !variable.name().equals(returned)) {
+          releases(builder, variable.name(), CTypes.text(variable.type()));
+        }
+        parts(builder, statement, returned);
+      }
+      indent--;
+      indent(builder);
+      builder.append("}\n");
+      variables().clear();
+      variables().putAll(outer);
 
-      // Phase 7b-1: release heap fields of struct parameters at function
-      // exit (fall-through path). Paired with caller-side retain at the
-      // call site — balances C's implicit struct-copy on arg pass.
-      emitParamStructFieldReleases(builder, params);
-
-      // Decrement recursion depth on fallthrough
       indent(builder);
       builder.append("__safe_recursion_depth--;\n");
 
       if (function.hasEnsures()) {
+        // A void function has a result too, so that a clause that names it compiles.
+        final var nothing = "void".equals(type);
+        variables().put("result", nothing ? "int" : type);
         indent(builder);
-        builder.append("if (!(");
-        builder.append(function.ensures().accept(this));
-        builder.append(")) { fprintf(stderr, \"Postcondition failed\\n\"); exit(1); }\n");
+        builder
+            .append("{ ")
+            .append(nothing ? "int64_t" : returns)
+            .append(" ")
+            .append(mangle("result"))
+            .append(" = ")
+            .append(exit == null ? "0" : "__result__")
+            .append("; if (!(")
+            .append(function.ensures().accept(this))
+            .append(failure("Ensures", function).stripTrailing())
+            .append(" }\n");
+        variables().remove("result");
       }
 
-      // Pop decreases stack after ensures (no explicit return), keeping the measure
-      // active through the postcondition exactly as the interpreter does.
+      // The measure stays active through the ensures clause, as in the interpreter.
       if (function.hasDecreases()) {
         indent(builder);
         builder.append("__decreases_stack_").append(name).append(".sp--;\n");
+      }
+
+      emitParamReleases(builder, params, declares(function.body(), returned) ? null : returned);
+      if (exit != null) {
+        indent(builder);
+        builder.append("return __result__;\n");
       }
     } finally {
       frames.pop();
@@ -848,11 +1039,11 @@ public class CCodeGenerator implements ASTVisitor<String> {
 
   /**
    * Is the SAFE type one of the heap-allocated, refcounted value kinds that carries a SAFEHeader?
-   * Scalars, strings (no header yet), and user struct/enum value types return false. Phase 3 uses
-   * this to decide where retain/release calls need to be emitted.
+   * Scalars, strings (no header yet), and user struct/enum value types return false. This decides
+   * where retain/release calls need to be emitted.
    */
   boolean isHeapRc(final String type) {
-    return rc.isHeap(type);
+    return rc.isHeap(CTypes.filled(type));
   }
 
   /**
@@ -861,215 +1052,79 @@ public class CCodeGenerator implements ASTVisitor<String> {
    * constructors so the runtime can retain-on-insert and release-on-dispose.
    */
   String safeKindOf(final String type) {
-    return rc.kindOf(type);
+    return rc.kindOf(CTypes.filled(type));
   }
 
-  /**
-   * Emit release statements for a scope-ending local of the given name/type. Handles: - heap-RC
-   * types: single safe_release on the body pointer. - user struct types with heap-RC fields:
-   * per-field safe_release. Safe when paired with retain-on-struct-pass (callers retain struct
-   * arg's heap fields before calling; function-exit releases params).
-   */
-  String releaseForLocal(final String localName, final String type) {
-    if (type == null) return "";
-    final var mangled = mangle(localName);
-    if (isHeapRc(type)) {
-      return "safe_release(" + mangled + ");\n";
+  /** Emit the statements that release what a variable holds, if anything. */
+  private void releases(final StringBuilder builder, final String name, final String type) {
+    final var release = ownership.release(mangle(name), type);
+    if (release.isEmpty()) return;
+    indent(builder);
+    builder.append(release).append("\n");
+  }
+
+  /** Release the names that a statement takes a tuple apart into, except {@code skipName}. */
+  private void parts(final StringBuilder builder, final ASTNode statement, final String skipName) {
+    if (!(statement instanceof DestructureNode node)) return;
+    for (final var name : node.names()) {
+      final var type = variables().get(name);
+      if (type != null && !name.equals(skipName)) releases(builder, name, type);
     }
-    final var struct = structs.get(type);
-    if (struct == null) return "";
-    final var out = new StringBuilder();
-    for (final var field : struct.fields()) {
-      if (isHeapRc(field.type().fullName())) {
-        out.append("safe_release(")
-            .append(mangled)
-            .append(".")
-            .append(mangle(field.name()))
-            .append(");\n");
-      }
-    }
-    return out.toString();
   }
 
   /**
-   * Return a C expression that evaluates to the same value as {@code argCode} but, when the arg is
-   * an aliased (variable-reference) struct with heap fields, retains each heap field before the
-   * call. Uses a GCC statement expression to thread a temporary for the retain. Fresh args
-   * (function call results, struct literals) pass through unchanged — ownership of their fresh refs
-   * transfers into the callee's parameter.
-   */
-  /**
-   * Emit release statements for heap-RC fields of struct-typed parameters. Called at function body
-   * exit (fall-through) and before each return, mirroring the caller-side retain from {@link
-   * #wrapStructArgForCall}.
-   */
-  private void emitParamStructFieldReleases(
-      final StringBuilder builder, final List<ParameterNode> params) {
-    emitParamReleases(builder, params, null);
-  }
-
-  /**
-   * Release every heap parameter at a function exit (Step 5): heap FIELDS of struct params and the
-   * whole pointer of non-struct heap params (bytes/list/map/set/fn). Skips {@code skipName} — the
-   * variable being returned — so an identity passthrough (`return p;`) does not free the value it
-   * yields. Paired with the caller-side retain of BORROWED heap args in {@link
-   * #wrapStructArgForCall}.
+   * Release every parameter at a function exit. The caller passed each one with a reference of its
+   * own. Skips {@code skipName}, the variable being returned, whose reference goes to the caller.
    */
   private void emitParamReleases(
       final StringBuilder builder, final List<ParameterNode> params, final String skipName) {
     for (final var param : params) {
-      if (skipName != null && skipName.equals(param.name())) continue;
-      final var type = param.type().fullName();
-      final var struct = structs.get(type);
-      if (struct != null) {
-        for (final var field : struct.fields()) {
-          if (isHeapRc(field.type().fullName())) {
-            indent(builder);
-            builder
-                .append("safe_release(")
-                .append(mangle(param.name()))
-                .append(".")
-                .append(mangle(field.name()))
-                .append(");\n");
-          }
-        }
-      } else if (isHeapRc(type)) {
-        indent(builder);
-        builder.append("safe_release(").append(mangle(param.name())).append(");\n");
-      }
+      if (param.name().equals(skipName)) continue;
+      releases(builder, param.name(), CTypes.text(param.type()));
     }
+  }
+
+  /** The initial value of a variable, owned by the variable. */
+  private String owned(final VariableDeclarationNode node) {
+    return node.type() != null
+        ? ownership.own(node.initializer(), CTypes.text(node.type()))
+        : ownership.own(node.initializer());
+  }
+
+  /** The returned value, owned by the caller. A returned local or parameter hands over its own. */
+  private String returned(final ReturnNode node) {
+    final var name = returnedVariableName(node);
+    final var type = CTypes.text(Objects.requireNonNull(currentFunction()).returns());
+    if (name != null && isLocal(name)) {
+      return generics.convert(node.expression().accept(this), infer(node.expression()), type);
+    }
+    return ownership.own(node.expression(), type);
   }
 
   /**
-   * Emit release statements for heap-RC body-level locals declared directly in the current
-   * function's body (skipping any matching the returned variable name, which is being transferred
-   * to the caller).
+   * True for a parameter of the current function or a variable of its body. Variables of blocks
+   * inside it are gone when it returns.
    */
-  private void emitCurrentFunctionBodyLocalReleases(
-      final StringBuilder builder, final String skipName) {
-    if (currentFunction() == null) return;
-    for (final var stmt : currentFunction().body()) {
-      if (stmt instanceof VariableDeclarationNode decl) {
-        if (skipName != null && skipName.equals(decl.name())) continue;
-        final var dtype = decl.type().fullName();
-        if (isHeapRc(dtype)) {
-          indent(builder);
-          builder.append("safe_release(").append(mangle(decl.name())).append(");\n");
-        } else {
-          releaseTupleElements(builder, mangle(decl.name()), dtype);
-        }
-      }
-    }
+  private boolean isLocal(final String name) {
+    final var function = currentFunction();
+    if (function == null) return false;
+    if (function.parameters().stream().anyMatch(param -> param.name().equals(name))) return true;
+    return declares(function.body(), name);
   }
 
-  /**
-   * A tuple is an inline value struct ({@link SAFETuple}); release its heap-RC elements at scope
-   * exit (mirroring {@code safe_dispose_tuple}). This balances the {@code safe_retain} a function
-   * emits when packing heap elements into a returned tuple — without it a tuple local (e.g. {@code
-   * (bytes, list<...>) loaded = f()}) leaks its element references. No-op for non-tuple types.
-   */
-  private void releaseTupleElements(
-      final StringBuilder builder, final String mangled, final String type) {
-    if (type == null || !type.startsWith("tuple<") || !type.endsWith(">")) return;
-    final var elements = split(type.substring(6, type.length() - 1));
-    for (int i = 0; i < elements.size(); i++) {
-      if (isHeapRc(elements.get(i).trim())) {
-        indent(builder);
-        builder
-            .append("safe_release(")
-            .append(mangled)
-            .append(".elements[")
-            .append(i)
-            .append("].ptr_val);\n");
-      }
-    }
+  /** True if a statement of {@code body} itself declares {@code name}. */
+  private static boolean declares(final List<ASTNode> body, final String name) {
+    return body.stream()
+        .anyMatch(
+            statement ->
+                statement instanceof VariableDeclarationNode variable
+                        && variable.name().equals(name)
+                    || statement instanceof DestructureNode tuple && tuple.names().contains(name));
   }
 
-  /**
-   * Emit {@code safe_retain(lvalue.fieldN); } for each heap-RC field of the struct. Returns empty
-   * string if {@code type} isn't a struct or has no heap-RC fields.
-   */
-  String retainStructFields(final String lvalue, final String type) {
-    if (type == null) return "";
-    final var struct = structs.get(type);
-    if (struct == null) return "";
-    final var out = new StringBuilder();
-    for (final var field : struct.fields()) {
-      if (isHeapRc(field.type().fullName())) {
-        out.append("safe_retain(")
-            .append(lvalue)
-            .append(".")
-            .append(mangle(field.name()))
-            .append("); ");
-      }
-    }
-    return out.toString();
-  }
-
-  String wrapStructArgForCall(final String argCode, final ASTNode argNode) {
-    if (argNode == null) return argCode;
-    final var type = infer(argNode);
-    if (type == null) return argCode;
-    final var struct = structs.get(type);
-    if (struct == null) {
-      // Step 5 — non-struct heap arg (bytes/list/map/set/fn). The callee releases every heap param
-      // at
-      // exit, so BORROWED (aliased) args must be retained here to stay balanced; a FRESH producer
-      // TRANSFERS its +1 into that release (no retain). The returned-param skip keeps an escaping
-      // arg
-      // alive, and a stored arg's own store-retain survives the param-release.
-      if (isHeapRc(type) && !isFreshRhs(argNode)) {
-        return "({ "
-            + translate(type)
-            + " __rc_arg__ = "
-            + argCode
-            + "; safe_retain(__rc_arg__); __rc_arg__; })";
-      }
-      return argCode;
-    }
-    final var retains = new StringBuilder();
-    for (final var field : struct.fields()) {
-      if (isHeapRc(field.type().fullName())) {
-        retains.append("safe_retain(__rc_arg__.").append(mangle(field.name())).append("); ");
-      }
-    }
-    if (retains.length() == 0) return argCode;
-    // A struct LITERAL whose heap fields are all ALIASED (`flush(LSM { memtable: table, .. })`)
-    // already
-    // retained each field in visitObjectCreation (`.f = safe_retain(x)`), so the literal owns a
-    // counted
-    // ref the callee's param-release consumes. Wrapping it again here is a second, unbalanced
-    // retain
-    // that leaks the field — for lsm this pins the whole memtable every flush. Skip the wrap for
-    // that
-    // case: the field-init retain balances the callee release, and refs>=2 during the call still
-    // forces
-    // any append fast path onto the copy path, so there is no in-place-share use-after-free.
-    //
-    // The over-retain is KEPT for every other struct arg: an aliased struct VARIABLE (the retain
-    // balances the callee release; the variable keeps its own ref) and — critically — a FRESH
-    // FunctionCallNode struct (Phase 5.3: `enqueue(queue:create())`, where a refs==1 list field
-    // mutated
-    // in place by the append fast path would be freed by the callee's param-release, dangling the
-    // returned struct) and a literal with any FRESH heap field.
-    if (argNode instanceof ObjectCreationNode literal && allHeapFieldsAliased(literal)) {
-      return argCode;
-    }
-    return "({ " + type + " __rc_arg__ = " + argCode + "; " + retains + "__rc_arg__; })";
-  }
-
-  /**
-   * True if every heap-RC field initializer of a struct literal is ALIASED (borrowed), so
-   * visitObjectCreation retained it and the literal already owns a counted ref. A FRESH heap field
-   * (refs==1, transferred not retained) returns false — wrapping such a literal is still needed.
-   */
-  private boolean allHeapFieldsAliased(final ObjectCreationNode literal) {
-    for (final var assignment : literal.fields()) {
-      if (isHeapRc(infer(assignment.value())) && isFreshRhs(assignment.value())) {
-        return false;
-      }
-    }
-    return true;
+  /** True if {@code program} has a constant with this name, which hides a system value. */
+  private static boolean declares(final ProgramNode program, final String name) {
+    return declares(program.declarations(), name);
   }
 
   private void forwards(final ProgramNode program) {
@@ -1086,8 +1141,33 @@ public class CCodeGenerator implements ASTVisitor<String> {
     }
   }
 
+  /** The function written in SAFE that a call runs, or null for builtins and other calls. */
+  private FunctionDeclarationNode callee(final FunctionCallNode call) {
+    final var name = call.name();
+    if (call.hasPrefix()) {
+      return call.prefix().equals(BuiltinRegistry.module(name))
+          ? null
+          : functions.get(call.prefix() + ":" + name);
+    }
+    if (closure(call) || isVariant(name)) return null;
+    if (currentModule() == null) return functions.get(name);
+    if (BuiltinRegistry.isBuiltin(name)) return null;
+    final var local = functions.get(currentModule() + ":" + name);
+    return local != null ? local : functions.get(name);
+  }
+
+  private boolean isVariant(final String name) {
+    return enumerations.values().stream()
+        .flatMap(declaration -> declaration.variants().stream())
+        .anyMatch(variant -> variant.name().equals(name));
+  }
+
   private String translate(final String type) {
     return mapper.translate(type);
+  }
+
+  private boolean closure(final FunctionCallNode call) {
+    return registry != null && registry.isClosure(call);
   }
 
   @Override
@@ -1104,7 +1184,7 @@ public class CCodeGenerator implements ASTVisitor<String> {
 
   @Override
   public String visitType(final TypeNode node) {
-    return translate(node.fullName());
+    return translate(CTypes.text(node));
   }
 
   @Override
@@ -1116,7 +1196,7 @@ public class CCodeGenerator implements ASTVisitor<String> {
     for (final FieldDeclarationNode field : node.fields()) {
       indent(builder);
       builder
-          .append(translate(field.type().fullName()))
+          .append(translate(CTypes.text(field.type())))
           .append(" ")
           .append(mangle(field.name()))
           .append(";\n");
@@ -1125,6 +1205,31 @@ public class CCodeGenerator implements ASTVisitor<String> {
 
     builder.append("} ").append(node.name()).append(";");
     declared.add(node.name());
+    final var references = ownership.references("(*v)", node.name());
+    if (!references.isEmpty()) {
+      final var name = node.name();
+      builder
+          .append("\nstatic void ")
+          .append(name)
+          .append("_visit(void* body, void (*visit)(void*)) {\n    ")
+          .append(name)
+          .append("* v = (")
+          .append(name)
+          .append("*)body;\n");
+      for (final var reference : references) {
+        builder.append("    visit(").append(reference).append(");\n");
+      }
+      builder
+          .append("}\nstatic int ")
+          .append(name)
+          .append("_type_id = 0;\n__attribute__((constructor))\nstatic void ")
+          .append(name)
+          .append("_register(void) { ")
+          .append(name)
+          .append("_type_id = safe_register_enum(")
+          .append(name)
+          .append("_visit); }");
+    }
     return builder.toString();
   }
 
@@ -1156,10 +1261,18 @@ public class CCodeGenerator implements ASTVisitor<String> {
     final var builder = new StringBuilder();
 
     // Evaluate the initializer into a temp tuple variable
-    builder.append("SAFETuple __tup__ = ").append(node.initializer().accept(this)).append(";\n");
+    final var wanted = node.type() != null ? CTypes.text(node.type()) : null;
+    final var differs = CTypes.differ(infer(node.initializer()), wanted);
+    final var temporary = differs || ownership.isTemporary(node.initializer());
+    final var initializer =
+        differs
+            ? ownership.own(node.initializer(), wanted)
+            : temporary ? ownership.own(node.initializer()) : node.initializer().accept(this);
+    final var tuple = "__tup" + counter++ + "__";
+    builder.append("SAFETuple ").append(tuple).append(" = ").append(initializer).append(";\n");
 
     // Extract element types from the tuple type (explicit or inferred)
-    var full = node.type() != null ? node.type().fullName() : null;
+    var full = node.type() != null ? CTypes.text(node.type()) : null;
     if (full == null) {
       full = infer(node.initializer());
     }
@@ -1178,17 +1291,17 @@ public class CCodeGenerator implements ASTVisitor<String> {
       // Track variable type for later inference
       variables().put(name, element);
 
-      if (node.isConstant()) {
-        builder.append("const ");
-      }
       builder
-          .append(mapped)
+          .append(declare(mapped, node.isConstant()))
           .append(" ")
           .append(mangle(name))
           .append(" = ")
-          .append(unwrap("__tup__.elements[" + i + "]", element))
+          .append(unwrap(tuple + ".elements[" + i + "]", element))
           .append(";\n");
+      // Each name has its own reference, which is released at the end of the block.
+      builder.append(ownership.retain(mangle(name), element)).append("\n");
     }
+    if (temporary) builder.append(ownership.release(tuple, full));
 
     // Remove trailing newline — caller adds semicolon/newline
     final var result = builder.toString();
@@ -1199,13 +1312,36 @@ public class CCodeGenerator implements ASTVisitor<String> {
   public String visitDoExpression(final DoExpressionNode node) {
     // Use GCC statement expression: ({ stmts; expr; })
     final var builder = new StringBuilder("({\n");
+    final var snapshot = new HashMap<>(variables());
     indent++;
     for (final var statement : node.statements()) {
       indent(builder);
       builder.append(statement.accept(this)).append("\n");
     }
     indent(builder);
-    builder.append(node.expression().accept(this)).append(";\n");
+    final var result = ownership.arm(node, node.expression());
+    final var type = infer(node.expression());
+    final var releases = new StringBuilder();
+    if (type != null && (ownership.isOwned(node) || ownership.references("", type).isEmpty())) {
+      for (final var statement : node.statements()) {
+        if (statement instanceof VariableDeclarationNode local) {
+          releases.append(ownership.release(mangle(local.name()), CTypes.text(local.type())));
+        } else if (statement instanceof DestructureNode tuple) {
+          for (final var name : tuple.names()) {
+            releases.append(ownership.release(mangle(name), variables().get(name)));
+          }
+        }
+      }
+    }
+    if (releases.isEmpty()) {
+      builder.append(result).append(";\n");
+    } else if ("void".equals(type) && !ownership.isOwned(node)) {
+      builder.append(result).append("; ").append(releases).append("\n");
+    } else {
+      builder.append("__auto_type __result__ = ").append(result).append("; ");
+      builder.append(releases).append("__result__;\n");
+    }
+    variables().putAll(snapshot);
     indent--;
     indent(builder);
     builder.append("})");
@@ -1214,11 +1350,17 @@ public class CCodeGenerator implements ASTVisitor<String> {
 
   @Override
   public String visitRange(final RangeNode node) {
-    final var start = node.start().accept(this);
-    final var end = node.end().accept(this);
+    final var nodes = new ArrayList<>(List.of(node.start(), node.end()));
+    if (node.hasStep()) nodes.add(node.step());
+    return ownership.reading(nodes, () -> range(node), true);
+  }
+
+  private String range(final RangeNode node) {
+    final var start = ownership.value(node.start(), "int");
+    final var end = ownership.value(node.end(), "int");
 
     if (node.hasStep()) {
-      final var step = node.step().accept(this);
+      final var step = ownership.value(node.step(), "int");
       return "safe_range_step(" + start + ", " + end + ", " + step + ")";
     }
 
@@ -1227,12 +1369,12 @@ public class CCodeGenerator implements ASTVisitor<String> {
 
   @Override
   public String visitTypeAlias(final TypeAliasNode node) {
-    return "typedef " + translate(node.target().fullName()) + " " + node.name() + ";";
+    return "typedef " + translate(CTypes.text(node.target())) + " " + node.name() + ";";
   }
 
   @Override
   public String visitFieldDeclaration(final FieldDeclarationNode node) {
-    return translate(node.type().fullName()) + " " + mangle(node.name());
+    return translate(CTypes.text(node.type())) + " " + mangle(node.name());
   }
 
   @Override
@@ -1246,77 +1388,38 @@ public class CCodeGenerator implements ASTVisitor<String> {
 
   @Override
   public String visitParameter(final ParameterNode node) {
-    return translate(node.type().fullName()) + " " + mangle(node.name());
+    return translate(CTypes.text(node.type())) + " " + mangle(node.name());
+  }
+
+  /**
+   * The C type of a variable. For a constant pointer, the pointer is constant and not its target.
+   */
+  private static String declare(final String type, final boolean constant) {
+    if (!constant) return type;
+    return type.endsWith("*") ? type + " const" : "const " + type;
   }
 
   @Override
   public String visitVariableDeclaration(final VariableDeclarationNode node) {
     final var builder = new StringBuilder();
-    final var full = node.type().fullName();
+    final var full = CTypes.text(node.type());
     final var type = translate(full);
 
-    // Track variable type for later use (map/list access)
+    // The initial value still sees an outer variable of the same name, which C would hide.
+    var initial = node.hasInitializer() ? owned(node) : null;
+    if (initial != null
+        && FreeVariables.of(List.of(), List.of(node.initializer())).contains(node.name())) {
+      final var temporary = "__initial" + counter++ + "__";
+      builder.append(type).append(" ").append(temporary).append(" = ").append(initial);
+      builder.append("; ");
+      initial = temporary;
+    }
     variables().put(node.name(), full);
 
-    if (node.isConstant()) {
-      builder.append("const ");
-    }
+    builder.append(declare(type, node.isConstant())).append(" ").append(mangle(node.name()));
 
-    builder.append(type).append(" ").append(mangle(node.name()));
-
-    if (node.hasInitializer()) {
-      // Phase 6: if the initializer is an empty container literal and the
-      // declared type is known, skip the literal's untyped emission and
-      // construct a typed container directly — otherwise retain-on-insert
-      // can't fire for later appends.
-      final var init = node.initializer();
-      if (init instanceof MapLiteralNode mapLit
-          && mapLit.entries().isEmpty()
-          && full.startsWith("map<")) {
-        final var kkind = safeKindOf(keyed(full));
-        final var vkind = safeKindOf(valued(full));
-        builder.append(" = ");
-        if ("0".equals(kkind) && "0".equals(vkind)) {
-          builder.append("safe_map_new()");
-        } else {
-          builder
-              .append("safe_map_new_typed(")
-              .append(kkind)
-              .append(", ")
-              .append(vkind)
-              .append(")");
-        }
-      } else if (init instanceof ListLiteralNode listLit
-          && listLit.elements().isEmpty()
-          && full.startsWith("list<")) {
-        final var ekind = safeKindOf(inner(full));
-        builder.append(" = ");
-        if ("0".equals(ekind)) {
-          builder.append("safe_list_new()");
-        } else {
-          builder.append("safe_list_new_typed(").append(ekind).append(")");
-        }
-      } else if (init instanceof SetLiteralNode setLit
-          && setLit.elements().isEmpty()
-          && full.startsWith("set<")) {
-        final var ekind = safeKindOf(inner(full));
-        builder.append(" = ");
-        if ("0".equals(ekind)) {
-          builder.append("safe_set_new()");
-        } else {
-          builder.append("safe_set_new_typed(").append(ekind).append(")");
-        }
-      } else {
-        // Phase 7b-5: heap-RC declaration with aliased RHS retains, paired
-        // with function/loop scope-release. For fresh RHS (function call /
-        // literal), ownership transfers (refs=1 from allocation).
-        final var code = init.accept(this);
-        if (isHeapRc(full) && !isFreshRhs(init)) {
-          builder.append(" = (").append(type).append(")safe_retain(").append(code).append(")");
-        } else {
-          builder.append(" = ").append(code);
-        }
-      }
+    if (initial != null) {
+      builder.append(" = ").append(initial);
     } else {
       builder.append(" = ");
       switch (full) {
@@ -1328,43 +1431,19 @@ public class CCodeGenerator implements ASTVisitor<String> {
           builder.append("0.0");
           break;
         case "string":
-          builder.append("\"\"");
+          builder.append(text(""));
           break;
         case "boolean":
           builder.append("false");
           break;
         default:
-          if (full.startsWith("map<")) {
-            // Phase 6: type-directed typed-map for empty defaults so
-            // retain-on-insert fires from the start.
-            final var kkind = safeKindOf(keyed(full));
-            final var vkind = safeKindOf(valued(full));
-            if ("0".equals(kkind) && "0".equals(vkind)) {
-              builder.append("safe_map_new()");
-            } else {
-              builder
-                  .append("safe_map_new_typed(")
-                  .append(kkind)
-                  .append(", ")
-                  .append(vkind)
-                  .append(")");
-            }
-          } else if (full.startsWith("list<")) {
-            final var ekind = safeKindOf(inner(full));
-            if ("0".equals(ekind)) {
-              builder.append("safe_list_new()");
-            } else {
-              builder.append("safe_list_new_typed(").append(ekind).append(")");
-            }
+          final var empty = empty(full);
+          if (CTypes.variable(full)) {
+            builder.append("safe_generic_void()");
+          } else if (empty != null) {
+            builder.append(empty);
           } else if (full.startsWith("tuple")) {
             builder.append("(SAFETuple){.count=0}");
-          } else if (full.startsWith("set")) {
-            final var ekind = safeKindOf(inner(full));
-            if ("0".equals(ekind)) {
-              builder.append("safe_set_new()");
-            } else {
-              builder.append("safe_set_new_typed(").append(ekind).append(")");
-            }
           } else if (full.startsWith("fn")) {
             // Closures are always boxed — NULL is the uninitialized value.
             builder.append("NULL");
@@ -1380,228 +1459,27 @@ public class CCodeGenerator implements ASTVisitor<String> {
   @Override
   public String visitAssignment(final AssignmentNode node) {
     final var builder = new StringBuilder();
-    final var target = new StringBuilder();
-    for (int i = 0; i < node.parts().size(); i++) {
-      if (i > 0) target.append(".");
-      target.append(mangle(node.parts().get(i)));
+    final var target = place(node.parts());
+
+    final var type = path(node.parts());
+    if (!ownership.references("", type).isEmpty()) {
+      return target + " = " + ownership.replace(node.value(), node.parts(), target, type) + ";";
     }
 
-    // Phase 3/7: refcount-correct reassignment of a heap-typed LOCAL.
-    //   Fresh RHS (function call / fresh ternary): transfer ownership —
-    //     evaluate into tmp, release old (if != tmp), assign tmp.
-    //   Aliased RHS (variable reference, etc.): retain rhs, release old,
-    //     assign — so scope-release at either end doesn't leave dangling.
-    //   User-struct LHS (e.g. Page) with heap fields: release each old
-    //     field before overwriting; the new struct's fields are fresh/
-    //     already-retained from the constructor.
-    if (node.parts().size() == 1) {
-      final var name = node.parts().getFirst();
-      final var type = variables().get(name);
-      // Phase 7b-3: struct LHS with heap fields. Release old LHS heap
-      // fields before overwrite, with per-field pointer guard so a
-      // self-assign (e.g. `fresh = fresh` produced by a ternary that
-      // sometimes returns the existing value) doesn't free data the RHS
-      // still points at.
-      if (type != null && !isHeapRc(type) && structs.containsKey(type)) {
-        // When the RHS provably CONSTRUCTS its struct (owns its fields — e.g. `db = lsm:put(db,..)`
-        // returning a fresh Lsm), the old field's ref MUST be released unconditionally: the new
-        // struct
-        // carries the same field pointer *retained*, so the `!=` guard would skip the drop and leak
-        // the
-        // old ref every reassignment (the container never disposes). For a passthrough that may
-        // return
-        // a BORROWED field, keep the pointer guard so shared data is never freed while still live.
-        final var owns = reassignOwnsFields(node.value());
-        final var release = new StringBuilder();
-        final var struct = structs.get(type);
-        for (final var field : struct.fields()) {
-          if (isHeapRc(field.type().fullName())) {
-            final var f = mangle(field.name());
-            if (owns) {
-              release.append("safe_release(").append(target).append(".").append(f).append("); ");
-            } else {
-              release
-                  .append("if (__rc_new__.")
-                  .append(f)
-                  .append(" != ")
-                  .append(target)
-                  .append(".")
-                  .append(f)
-                  .append(") safe_release(")
-                  .append(target)
-                  .append(".")
-                  .append(f)
-                  .append("); ");
-            }
-          }
-        }
-        if (release.length() > 0) {
-          return "{ "
-              + type
-              + " __rc_new__ = "
-              + node.value().accept(this)
-              + "; "
-              + release
-              + target
-              + " = __rc_new__; }";
-        }
-      }
-      if (type != null && isHeapRc(type)) {
-        final var ctype = translate(type);
-        if (isFreshRhs(node.value())) {
-          return "{ "
-              + ctype
-              + " __rc_new__ = "
-              + node.value().accept(this)
-              + "; if (__rc_new__ != "
-              + target
-              + ") safe_release("
-              + target
-              + "); "
-              + target
-              + " = __rc_new__; }";
-        }
-        // Aliased path: retain rhs (may equal lhs) → release old lhs →
-        // assign. No pointer guard: when rhs == lhs the retain+release
-        // cancel, leaving refcount unchanged. With a guard, the retain
-        // wouldn't be matched by a release → silent leak per assignment.
-        return "{ "
-            + ctype
-            + " __rc_new__ = ("
-            + ctype
-            + ")safe_retain("
-            + node.value().accept(this)
-            + "); safe_release("
-            + target
-            + "); "
-            + target
-            + " = __rc_new__; }";
-      }
-    }
-
-    builder.append(target).append(" = ").append(node.value().accept(this)).append(";");
+    builder.append(target).append(" = ").append(ownership.own(node.value(), type)).append(";");
     return builder.toString();
   }
 
-  /**
-   * Is the expression a "fresh owning" producer — one whose result is a refs==1 allocation that the
-   * caller takes ownership of without a retain? Covers direct function calls and ternaries whose
-   * arms are all fresh. Variable references are NOT fresh (aliasing requires a retain).
-   */
-  private boolean isFreshRhs(final ASTNode node) {
-    // A MAP index read (`m[k]`) is an OWNED producer: safe_map_get_ptr retains its result
-    // (mirroring
-    // retain-on-insert), so binding it must NOT add a second retain — otherwise the value sits at
-    // refs>=2 and never frees. A LIST/tuple/string index read returns a BORROWED slot, so it stays
-    // non-fresh (needs the codegen retain to own). Container type is resolved as in CIndexCompiler.
-    if (node instanceof IndexAccessNode access) {
-      final String containerType;
-      if (access.container() instanceof VariableReferenceNode ref && ref.parts().size() == 1) {
-        containerType = variables().get(ref.parts().getFirst());
-      } else {
-        containerType = infer(access.container());
-      }
-      return containerType != null && containerType.startsWith("map<");
-    }
-    return rc.isFreshProducer(node);
+  /** The C variable or field that {@code parts} name. */
+  private String place(final List<String> parts) {
+    return parts.stream().map(this::mangle).collect(Collectors.joining("."));
   }
 
-  /**
-   * Whether reassigning {@code x = value} yields a struct whose heap fields are OWNED — so
-   * releasing the old LHS field is both safe and necessary. True when the RHS CONSTRUCTS its result
-   * (a struct literal, or a call whose every return constructs — transitively), so the new struct
-   * holds its own +1 on each field and the old field's ref can be dropped. False for an
-   * identity-passthrough that returns a BORROWED field (the callee's param-release already consumed
-   * the caller's wrap-retain); there the pointer guard must stay or the shared field is freed while
-   * still live. Conservative: anything not provably constructing returns false (a leak, never a
-   * use-after-free).
-   */
-  private boolean reassignOwnsFields(final ASTNode value) {
-    return constructsStruct(value, null, new java.util.HashSet<>());
-  }
-
-  private boolean constructsStruct(
-      final ASTNode expr, final String module, final java.util.Set<String> visiting) {
-    if (expr instanceof ObjectCreationNode) {
-      return true;
-    }
-    if (expr instanceof IfExpressionNode cond) {
-      return constructsStruct(cond.then(), module, visiting)
-          && cond.otherwise() != null
-          && constructsStruct(cond.otherwise(), module, visiting);
-    }
-    if (expr instanceof FunctionCallNode call) {
-      // An intra-module call is UNPREFIXED in the AST (`flush(..)` inside the lsm module), but
-      // module
-      // functions are registered as `lsm:flush`; carry the enclosing module so the lookup resolves.
-      final var prefix = call.hasPrefix() ? call.prefix() : module;
-      final var key = prefix != null ? prefix + ":" + call.name() : call.name();
-      if (!visiting.add(key)) {
-        return false; // recursion cycle — conservative
-      }
-      var declaration = functions.get(key);
-      if (declaration == null) {
-        declaration = functions.get(call.name());
-      }
-      final var owns =
-          declaration != null && allReturnsConstruct(declaration.body(), prefix, visiting);
-      visiting.remove(key);
-      return owns;
-    }
-    return false; // variable / field / index / literal-scalar — borrowed or not a struct
-    // constructor
-  }
-
-  private boolean allReturnsConstruct(
-      final java.util.List<ASTNode> body,
-      final String module,
-      final java.util.Set<String> visiting) {
-    final var returns = new java.util.ArrayList<ReturnNode>();
-    collectReturns(body, returns);
-    if (returns.isEmpty()) {
-      return false; // no explicit return we can prove — conservative
-    }
-    for (final var statement : returns) {
-      if (!statement.hasExpression()
-          || !constructsStruct(statement.expression(), module, visiting)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  private void collectReturns(
-      final java.util.List<ASTNode> nodes, final java.util.List<ReturnNode> out) {
-    for (final var node : nodes) {
-      collectReturns(node, out);
-    }
-  }
-
-  private void collectReturns(final ASTNode node, final java.util.List<ReturnNode> out) {
-    if (node instanceof ReturnNode statement) {
-      out.add(statement);
-    } else if (node instanceof ForStatementNode loop) {
-      collectReturns(loop.body(), out);
-    } else if (node instanceof WhileStatementNode loop) {
-      collectReturns(loop.body(), out);
-    } else if (node instanceof DoExpressionNode block) {
-      collectReturns(block.statements(), out);
-      collectReturns(block.expression(), out);
-    } else if (node instanceof ExpressionStatementNode statement) {
-      collectReturns(statement.expression(), out);
-    } else if (node instanceof IfExpressionNode cond) {
-      collectReturns(cond.then(), out);
-      if (cond.otherwise() != null) {
-        collectReturns(cond.otherwise(), out);
-      }
-    } else if (node instanceof CaseExpressionNode cases) {
-      for (final var branch : cases.branches()) {
-        collectReturns(branch.result(), out);
-      }
-      if (cases.fallback() != null) {
-        collectReturns(cases.fallback(), out);
-      }
-    }
+  /** The type of a variable, or of the field that a dotted path leads to. */
+  private String path(final List<String> parts) {
+    var type = variables().get(parts.getFirst());
+    for (final var field : parts.subList(1, parts.size())) type = structFieldType(type, field);
+    return type;
   }
 
   @Override
@@ -1612,8 +1490,8 @@ public class CCodeGenerator implements ASTVisitor<String> {
   @Override
   public String visitWhileStatement(final WhileStatementNode node) {
     final var builder = new StringBuilder();
-    final var limit = node.bound().accept(this);
-    final var condition = node.condition().accept(this);
+    final var limit = ownership.value(node.bound(), "int");
+    final var condition = ownership.value(node.condition(), "boolean");
 
     builder.append("{\n");
     indent++;
@@ -1621,14 +1499,14 @@ public class CCodeGenerator implements ASTVisitor<String> {
     builder.append("int64_t __bound__ = ").append(limit).append(";\n");
     indent(builder);
     builder.append(
-        "if (__bound__ < 0) { fprintf(stderr, \"While bound must be non-negative, got %lld\\n\", __bound__); exit(1); }\n");
+        "if (__bound__ < 0) safe_fail(\"While loop bound must be non-negative, got %lld\", (long long)__bound__);\n");
     indent(builder);
     builder.append(
         "if (__bound__ > "
             + SAFEValue.MAX_WHILE_BOUND
-            + "LL) { fprintf(stderr, \"While loop bound %lld exceeds the maximum of "
+            + "LL) safe_fail(\"While loop bound %lld exceeds the maximum of "
             + SAFEValue.MAX_WHILE_BOUND
-            + "\\n\", __bound__); exit(1); }\n");
+            + "\", (long long)__bound__);\n");
     indent(builder);
     builder
         .append("for (int64_t __i__ = 0; __i__ < __bound__ && (")
@@ -1636,15 +1514,17 @@ public class CCodeGenerator implements ASTVisitor<String> {
         .append("); __i__++) {\n");
     indent++;
 
-    // Phase 7: track heap-typed locals declared directly in the while body
+    // Track heap-typed locals declared directly in the while body
     // and release them at end of each iteration (same discipline as for-loop).
     final var bodyDecls = new ArrayList<String>();
     for (final var stmt : node.body()) {
       if (stmt instanceof VariableDeclarationNode decl) {
         bodyDecls.add(decl.name());
+      } else if (stmt instanceof DestructureNode tuple) {
+        bodyDecls.addAll(tuple.names());
       }
     }
-    final var snapshot = new HashSet<>(variables().keySet());
+    final var snapshot = new HashMap<>(variables());
     for (final var statement : node.body()) {
       final var code = statement.accept(this);
       if (!code.trim().isEmpty()) {
@@ -1653,18 +1533,12 @@ public class CCodeGenerator implements ASTVisitor<String> {
       }
     }
     for (final String name : bodyDecls) {
-      if (snapshot.contains(name)) continue;
       final String type = variables().get(name);
       if (type == null) continue;
-      final var release = releaseForLocal(name, type);
-      if (release.isEmpty()) continue;
-      for (final var rline : release.split("\n")) {
-        if (rline.isEmpty()) continue;
-        indent(builder);
-        builder.append(rline).append("\n");
-      }
+      releases(builder, name, type);
     }
-    variables().keySet().removeIf(k -> !snapshot.contains(k));
+    variables().keySet().removeIf(k -> !snapshot.containsKey(k));
+    variables().putAll(snapshot); // a name of the body can hide one with another type
 
     indent--;
     indent(builder);
@@ -1676,108 +1550,10 @@ public class CCodeGenerator implements ASTVisitor<String> {
     return builder.toString();
   }
 
+  /** {@link #body} emits the return, which is the last statement of a function. */
   @Override
   public String visitReturn(final ReturnNode node) {
-    final var builder = new StringBuilder();
-    final var decreasing =
-        currentFunction() != null && Objects.requireNonNull(currentFunction()).hasDecreases();
-    final var ensuring =
-        currentFunction() != null && Objects.requireNonNull(currentFunction()).hasEnsures();
-    final var tracked = currentFunctionCName() != null;
-
-    final var returnedVar = returnedVariableName(node);
-    if (ensuring) {
-      if (!"void".equals(Objects.requireNonNull(currentFunction()).returns().fullName())) {
-        builder.append("result = ");
-        if (node.hasExpression()) {
-          builder.append(node.expression().accept(this));
-        }
-        builder.append(";\n");
-        if (tracked) {
-          indent(builder);
-          builder.append("__safe_recursion_depth--;\n");
-        }
-        indent(builder);
-        builder.append("if (!(");
-        builder.append(Objects.requireNonNull(currentFunction()).ensures().accept(this));
-        builder.append(")) { fprintf(stderr, \"Postcondition failed\\n\"); exit(1); }\n");
-        if (decreasing) {
-          indent(builder);
-          builder.append("__decreases_stack_").append(currentFunctionCName()).append(".sp--;\n");
-        }
-        emitCurrentFunctionBodyLocalReleases(builder, returnedVar);
-        emitParamReleases(builder, currentFunction().parameters(), returnedVar);
-        indent(builder);
-        builder.append("return result;");
-        return builder.toString();
-      }
-
-      if (tracked) {
-        indent(builder);
-        builder.append("__safe_recursion_depth--;\n");
-      }
-      indent(builder);
-      builder.append("if (!(");
-      builder.append(Objects.requireNonNull(currentFunction()).ensures().accept(this));
-      builder.append(")) { fprintf(stderr, \"Postcondition failed\\n\"); exit(1); }\n");
-      if (decreasing) {
-        indent(builder);
-        builder.append("__decreases_stack_").append(currentFunctionCName()).append(".sp--;\n");
-      }
-      emitCurrentFunctionBodyLocalReleases(builder, returnedVar);
-      emitParamReleases(builder, currentFunction().parameters(), returnedVar);
-      indent(builder);
-      builder.append("return;");
-      return builder.toString();
-    }
-
-    if (decreasing || tracked) {
-      if (node.hasExpression()) {
-        final var type = translate(Objects.requireNonNull(currentFunction()).returns().fullName());
-        builder
-            .append(type)
-            .append(" __result__ = ")
-            .append(node.expression().accept(this))
-            .append(";\n");
-        if (decreasing) {
-          indent(builder);
-          builder.append("__decreases_stack_").append(currentFunctionCName()).append(".sp--;\n");
-        }
-        if (tracked) {
-          indent(builder);
-          builder.append("__safe_recursion_depth--;\n");
-        }
-        emitCurrentFunctionBodyLocalReleases(builder, returnedVar);
-        emitParamReleases(builder, currentFunction().parameters(), returnedVar);
-        indent(builder);
-        builder.append("return __result__;");
-        return builder.toString();
-      }
-      if (decreasing) {
-        builder.append("__decreases_stack_").append(currentFunctionCName()).append(".sp--;\n");
-        indent(builder);
-      }
-      if (tracked) {
-        builder.append("__safe_recursion_depth--;\n");
-        indent(builder);
-      }
-      emitCurrentFunctionBodyLocalReleases(builder, returnedVar);
-      emitParamReleases(builder, currentFunction().parameters(), returnedVar);
-      builder.append("return;");
-      return builder.toString();
-    }
-
-    if (currentFunction() != null) {
-      emitCurrentFunctionBodyLocalReleases(builder, returnedVar);
-      emitParamReleases(builder, currentFunction().parameters(), returnedVar);
-      indent(builder);
-    }
-    builder.append("return");
-    if (node.hasExpression()) {
-      builder.append(" ").append(node.expression().accept(this));
-    }
-    builder.append(";");
-    return builder.toString();
+    throw new CompilerException("Return outside the end of a function");
   }
 
   /**
@@ -1796,29 +1572,44 @@ public class CCodeGenerator implements ASTVisitor<String> {
 
   @Override
   public String visitExpressionStatement(final ExpressionStatementNode node) {
-    return node.expression().accept(this) + ";";
+    return ownership.discard(node.expression());
   }
 
   @Override
   public String visitBinaryExpression(final BinaryExpressionNode node) {
-    final var left = node.left().accept(this);
-    final var right = node.right().accept(this);
     final var op = node.operator();
+    if (generic(node)) return operate(node);
+    if ("&&".equals(op) || "||".equals(op)) {
+      final var left = ownership.value(node.left(), "boolean");
+      return "(" + left + " " + op + " " + ownership.value(node.right(), "boolean") + ")";
+    }
+    final var operands = List.of(node.left(), node.right());
+    if ("+".equals(op) && (isStringLike(node.left()) || isStringLike(node.right()))) {
+      final Supplier<String> joined =
+          () -> "safe_string_take(" + render(node.left()) + ", " + render(node.right()) + ")";
+      return operands.stream().anyMatch(ownership::acts)
+          ? ownership.reading(operands, joined, true)
+          : joined.get();
+    }
+    return ownership.reading(operands, () -> combine(node), true);
+  }
+
+  private String combine(final BinaryExpressionNode node) {
+    final var op = node.operator();
+    final var left = emit(node.left());
+    final var right = emit(node.right());
 
     switch (op) {
-      case "+" -> {
-        if (isStringLike(node.left()) || isStringLike(node.right())) {
-          return "safe_string_concat(" + left + ", " + right + ")";
-        }
-      }
       case "in" -> {
+        // An empty literal has nothing in it, and no type.
+        if (COwnership.isEmptyLiteral(node.right())) return differ(left, right, "==");
         // Determine RHS type
         final var rhs = infer(node.right());
-        if (rhs != null && rhs.startsWith("set<")) {
+        if (CTypes.is("set", rhs)) {
           final var element = infer(node.left());
           return "safe_set_contains(" + right + ", " + wrap(left, element) + ")";
         }
-        if (rhs != null && rhs.startsWith("map<")) {
+        if (CTypes.is("map", rhs)) {
           final var key = keyed(rhs);
           if (isIntegerKeyed(key)) {
             return "(safe_map_find_ikey(" + right + ", " + left + ") != NULL)";
@@ -1829,7 +1620,7 @@ public class CCodeGenerator implements ASTVisitor<String> {
           return "(safe_map_find(" + right + ", " + left + ") != NULL)";
         }
         if ("string".equals(rhs)) {
-          return "(strstr(" + right + ", " + left + ") != NULL)";
+          return "(safe_string_find(" + right + ", " + left + ", 0) >= 0)";
         }
         // List: dispatch based on element type
         final var element = infer(node.left());
@@ -1844,9 +1635,9 @@ public class CCodeGenerator implements ASTVisitor<String> {
       case "==", "!=" -> {
         if (isStringLike(node.left()) || isStringLike(node.right())) {
           if (op.equals("==")) {
-            return "(strcmp(" + left + ", " + right + ") == 0)";
+            return "safe_string_same(" + left + ", " + right + ")";
           } else {
-            return "(strcmp(" + left + ", " + right + ") != 0)";
+            return "(!safe_string_same(" + left + ", " + right + "))";
           }
         }
       }
@@ -1855,51 +1646,108 @@ public class CCodeGenerator implements ASTVisitor<String> {
       }
     }
 
-    // Uint checked subtraction — match interpreter/VM semantics (reject negative result)
-    if ("-".equals(op)) {
-      if ("uint".equals(infer(node.left())) || "uint".equals(infer(node.right()))) {
-        return "safe_uint_sub(" + left + ", " + right + ")";
-      }
+    if ("bytes".equals(infer(node.left())) && List.of("<", "<=", ">", ">=").contains(op)) {
+      return "(safe_bytes_compare(" + left + ", " + right + ") " + op + " 0)";
     }
 
-    // Checked division and modulo
-    if ("/".equals(op) || "%".equals(op)) {
-      final var lhs = infer(node.left());
-      final var rhs = infer(node.right());
-      if ("float".equals(lhs) || "float".equals(rhs)) {
-        return "/".equals(op)
-            ? "safe_float_div(" + left + ", " + right + ")"
-            : "safe_float_mod(" + left + ", " + right + ")";
-      } else if ("uint".equals(lhs) || "uint".equals(rhs)) {
-        return "/".equals(op)
-            ? "safe_uint_div(" + left + ", " + right + ")"
-            : "safe_uint_mod(" + left + ", " + right + ")";
-      } else {
-        return "/".equals(op)
-            ? "safe_int_div(" + left + ", " + right + ")"
-            : "safe_int_mod(" + left + ", " + right + ")";
-      }
+    final var lhs = infer(node.left());
+    final var rhs = infer(node.right());
+    if ("float".equals(lhs) || "float".equals(rhs)) {
+      return switch (op) {
+        case "/" -> "safe_float_div(" + left + ", " + right + ")";
+        case "+", "-", "*" -> "(" + left + " " + op + " " + right + ")";
+          // Numbers of different types are never equal.
+        case "==", "!=" ->
+            "float".equals(lhs) && "float".equals(rhs)
+                ? "(safe_float_order(" + left + ", " + right + ") " + op + " 0)"
+                : differ(left, right, op);
+        default -> "(safe_float_order(" + left + ", " + right + ") " + op + " 0)";
+      };
     }
-
-    // Bitwise operators — cast to int64_t to match SAFE int semantics
+    final var natural = "uint".equals(lhs) || "uint".equals(rhs);
+    if (natural && !lhs.equals(rhs) && List.of("==", "!=").contains(op)) {
+      return differ(left, right, op);
+    }
+    final var first = natural && !"uint".equals(lhs) ? "safe_uint_check(" + left + ")" : left;
+    final var second = natural && !"uint".equals(rhs) ? "safe_uint_check(" + right + ")" : right;
+    final var prefix = natural ? "safe_uint_" : "safe_int_";
     return switch (op) {
-      case "&" -> "((int64_t)(" + left + " & " + right + "))";
-      case "|" -> "((int64_t)(" + left + " | " + right + "))";
-      case "^" -> "((int64_t)(" + left + " ^ " + right + "))";
-      case "<<" -> "((int64_t)(" + left + " << " + right + "))";
-      case ">>" -> "((int64_t)(" + left + " >> " + right + "))";
-      default -> "(" + left + " " + op + " " + right + ")";
+      case "+" -> prefix + "add(" + first + ", " + second + ")";
+      case "-" -> prefix + "sub(" + first + ", " + second + ")";
+      case "*" -> prefix + "mul(" + first + ", " + second + ")";
+      case "/" -> prefix + "div(" + first + ", " + second + ")";
+      case "%" -> prefix + "mod(" + first + ", " + second + ")";
+      case "<<" -> prefix + "shl(" + first + ", " + right + ")";
+      case ">>" -> prefix + "shr(" + first + ", " + right + ")";
+      case "&", "|", "^" -> "(" + first + " " + op + " " + second + ")";
+      default -> "((int64_t)" + left + " " + op + " (int64_t)" + right + ")";
     };
+  }
+
+  private static String differ(final String left, final String right, final String operator) {
+    return "((void)" + left + ", (void)" + right + ", " + "!=".equals(operator) + ")";
+  }
+
+  /** True if the operands have to be compared or combined as generic values. */
+  private boolean generic(final BinaryExpressionNode node) {
+    final var left = infer(node.left());
+    final var right = infer(node.right());
+    return switch (node.operator()) {
+      case "&&", "||" -> false;
+      case "==", "!=" ->
+          CTypes.variable(left)
+              || CTypes.variable(right)
+              || ownership.isCompound(left)
+              || ownership.isCompound(right);
+      case "in" ->
+          CTypes.variable(left) || ownership.isManaged(right) || ownership.isCompound(left);
+      default -> CTypes.variable(left) || CTypes.variable(right);
+    };
+  }
+
+  private String operate(final BinaryExpressionNode node) {
+    final var op = node.operator();
+    final var text = "string".equals(infer(node));
+    return ownership.inspect(
+        List.of(node.left(), node.right()),
+        views -> {
+          final var operands = views.getFirst() + ", " + views.getLast() + ")";
+          return switch (op) {
+            case "==" -> "safe_generic_equals(" + operands;
+            case "!=" -> "!safe_generic_equals(" + operands;
+            case "<", ">", "<=", ">=" -> "(safe_generic_compare(" + operands + " " + op + " 0)";
+            case "in" -> "safe_generic_in(" + operands;
+            case "<<" -> "safe_generic_operate('l', " + operands;
+            case ">>" -> "safe_generic_operate('r', " + operands;
+            default ->
+                text
+                    ? "(char*)safe_generic_operate('+', " + operands + ".slot"
+                    : "safe_generic_operate('" + op + "', " + operands;
+          };
+        });
   }
 
   @Override
   public String visitUnaryExpression(final UnaryExpressionNode node) {
-    final var operand = node.operand().accept(this);
     final var op = node.operator();
+    if ("-".equals(op) && CTypes.variable(infer(node.operand()))) {
+      return "safe_generic_negate(" + node.operand().accept(this) + ")";
+    }
+    if ("~".equals(op) && CTypes.variable(infer(node.operand()))) {
+      return "safe_generic_complement(" + node.operand().accept(this) + ")";
+    }
+    final var operand = ownership.value(node.operand(), "boolean");
 
     // Bitwise NOT — cast to int64_t to match SAFE int semantics
     if ("~".equals(op)) {
-      return "((int64_t)(~" + operand + "))";
+      final var complement = "(~(int64_t)" + operand + ")";
+      return "uint".equals(infer(node.operand())) ? "(" + complement + " & INT64_MAX)" : complement;
+    }
+    if ("-".equals(op) && "int".equals(infer(node.operand()))) {
+      return "safe_int_sub(0, " + operand + ")";
+    }
+    if ("-".equals(op) && "uint".equals(infer(node.operand()))) {
+      return "safe_uint_negate(" + operand + ")";
     }
 
     return "(" + op + operand + ")";
@@ -1907,28 +1755,13 @@ public class CCodeGenerator implements ASTVisitor<String> {
 
   @Override
   public String visitIfExpression(final IfExpressionNode node) {
-    final var condition = node.condition().accept(this);
-    final var then = node.then().accept(this);
-
+    final var condition = ownership.value(node.condition(), "boolean");
     if (node.hasOtherwise()) {
-      final var otherwise = node.otherwise().accept(this);
+      final var then = ownership.arm(node, node.then());
+      final var otherwise = ownership.arm(node, node.otherwise());
       return "((" + condition + ") ? (" + then + ") : (" + otherwise + "))";
     }
-    final var stringified = stringify(node.then(), then);
-    return "((" + condition + ") ? (" + stringified + ") : (\"void\"))";
-  }
-
-  private String stringify(final ASTNode node, final String code) {
-    final var type = infer(node);
-    if ("string".equals(type)) return code;
-    if ("float".equals(type)) return "safe_string_val_float(" + code + ")";
-    if ("boolean".equals(type)) return "safe_string_val_bool(" + code + ")";
-    if ("int".equals(type) || "uint".equals(type)) return "safe_string_val(" + code + ")";
-    if ("void".equals(type)) return "\"void\"";
-    if (type != null && (isPointerType(type) || enumerations.containsKey(type))) {
-      return "({ (void)(" + code + "); \"void\"; })";
-    }
-    return "safe_string_val(" + code + ")";
+    return render(node);
   }
 
   @Override
@@ -1943,7 +1776,12 @@ public class CCodeGenerator implements ASTVisitor<String> {
 
   @Override
   public String visitFunctionCall(final FunctionCallNode node) {
-    return calls.compile(node);
+    // The arguments determine the types of the parameters of lambdas, so this comes first.
+    final var type = infer(node);
+    final var code = calls.compile(node);
+    final var function = callee(node);
+    if (function == null || type == null) return code;
+    return generics.convert(code, CTypes.text(function.returns()), type);
   }
 
   private String resolve(final String name, final List<ASTNode> arguments) {
@@ -1952,27 +1790,45 @@ public class CCodeGenerator implements ASTVisitor<String> {
 
   @Override
   public String visitVariableReference(final VariableReferenceNode node) {
+    final var enumeration = registry != null ? registry.owner(node) : null;
+    if (enumeration != null) {
+      return enumeration.name() + "_" + node.parts().getFirst() + "_new()";
+    }
+
     // Module variable reference via prefix (colon syntax): mod:var
     if (node.hasPrefix() && modules.contains(node.prefix())) {
-      return mangle(node.prefix(), node.parts().getFirst());
+      final var name = node.parts().getFirst();
+      final var mangled = mangle(node.prefix(), name);
+      final var function = registry.function(node.prefix(), name);
+      if (function != null && !variables().containsKey(mangled)) {
+        return reference(mangled, mangled, function);
+      }
+      final var owner = registry.variant(node.prefix(), name);
+      if (owner != null && !variables().containsKey(mangled)) {
+        return owner.name() + "_" + name + "_new()";
+      }
+      return fields(mangled, node, 1);
     }
 
     final var parts = node.parts();
 
     // Module variable reference via dot syntax: math.PI -> safe__math_PI
-    if (parts.size() >= 2 && modules.contains(parts.getFirst())) {
-      final var builder = new StringBuilder(mangle(parts.getFirst(), parts.get(1)));
-      for (int i = 2; i < parts.size(); i++) {
-        builder.append(".").append(mangle(parts.get(i)));
-      }
-      return builder.toString();
+    // A variable hides a module of the same name.
+    if (registry != null && registry.isQualified(node)) {
+      return fields(mangle(parts.getFirst(), parts.get(1)), node, 2);
     }
 
     // Function reference: name used as value, not called
     if (parts.size() == 1) {
       final var name = parts.getFirst();
-      if (functions.containsKey(name) && !variables().containsKey(name)) {
-        return reference(name, functions.get(name));
+      if (!variables().containsKey(name)) {
+        final var mangled = currentModule() != null ? mangle(currentModule(), name) : null;
+        if (functions.containsKey(mangled)) {
+          return reference(mangled, mangled, functions.get(mangled));
+        }
+        if (functions.containsKey(name)) {
+          return reference(name, mangleFunction(name), functions.get(name));
+        }
       }
       // No-arg enum variant reference (e.g., None, Red)
       if (!variables().containsKey(name)) {
@@ -1994,62 +1850,68 @@ public class CCodeGenerator implements ASTVisitor<String> {
       }
     }
 
-    // Resolve cross-parameter default references to temp variable names
-    if (parts.size() == 1 && aliases.containsKey(parts.getFirst())) {
-      return aliases.get(parts.getFirst());
-    }
+    return fields(mangle(parts.getFirst()), node, 1);
+  }
 
-    final var builder = new StringBuilder();
-    for (int i = 0; i < parts.size(); i++) {
-      if (i > 0) builder.append(".");
-      builder.append(mangle(parts.get(i)));
+  /**
+   * The value of {@code reference}, whose parts before {@code start} are the variable {@code root}.
+   */
+  private String fields(final String root, final VariableReferenceNode reference, final int start) {
+    final var parts = reference.parts();
+    final var types = registry != null ? registry.read(reference) : null;
+    var code = root;
+    if (types != null && start == 1 && !reference.hasPrefix()) {
+      final var declared = variables().get(parts.getFirst());
+      code = ownership.field(code, declared, CTypes.text(types.getFirst()));
     }
+    for (int i = start; i < parts.size(); i++) {
+      code = code + "." + mangle(parts.get(i));
+      if (types == null) continue;
+      final var declared = structFieldType(CTypes.text(types.get(i - 1)), parts.get(i));
+      code = ownership.field(code, declared, CTypes.text(types.get(i)));
+    }
+    return code;
+  }
 
-    return builder.toString();
+  /** True if {@code node} reads a field and converts it to a new value of another type. */
+  private boolean isConverted(final ASTNode node) {
+    final var types = registry != null ? registry.read(node) : null;
+    return types != null && COwnership.isConverted(source(node), CTypes.text(types.getLast()));
+  }
+
+  /** The declared type of the field or variable that {@code node} reads, or null. */
+  private String source(final ASTNode node) {
+    if (node instanceof FieldAccessNode access) {
+      return structFieldType(infer(access.receiver()), access.field());
+    }
+    if (!(node instanceof VariableReferenceNode reference)) return null;
+    final var parts = reference.parts();
+    if (parts.size() == 1) return variables().get(parts.getFirst());
+    final var owner = registry.read(node).get(parts.size() - 2);
+    return structFieldType(CTypes.text(owner), parts.getLast());
   }
 
   @Override
   public String visitObjectCreation(final ObjectCreationNode node) {
-    final var builder = new StringBuilder();
-    builder.append("(").append(node.type()).append("){\n");
-
-    indent++;
     final var assignments = node.fields();
-    for (int i = 0; i < assignments.size(); i++) {
-      if (i > 0) builder.append(",\n");
-      final var assign = assignments.get(i);
-      indent(builder);
-      // An empty map/list literal in a field carries NO element-kind of its own, so emitting it via
-      // the generic path yields an UNTYPED container (`safe_map_new()`) that neither retains on
-      // insert
-      // nor releases on dispose — a value stored into it then over-releases at the callee's param
-      // exit
-      // (Step 5). Type it from the FIELD's declared type instead, and treat it as fresh (owned, no
-      // retain) — mirroring the typed-empty-collection handling in visitVariableDeclaration.
-      final var declared = structFieldType(node.type(), assign.field());
-      final var typedEmpty = typedEmptyCollection(assign.value(), declared);
-      // Phase 7b-2: when a struct literal populates a heap-RC field with an
-      // aliased expression (not a fresh function call / allocation), the
-      // constructed struct is "owning" a reference that was previously held
-      // elsewhere. Retain so the new struct has its own counted reference.
-      final var fieldType = declared != null ? declared : infer(assign.value());
-      final var fresh = typedEmpty != null || isFreshRhs(assign.value());
-      final var code = typedEmpty != null ? typedEmpty : assign.value().accept(this);
-      final var wrapped =
-          isHeapRc(fieldType) && !fresh
-              ? "(" + translate(fieldType) + ")safe_retain(" + code + ")"
-              : code;
-      builder.append(".").append(mangle(assign.field())).append(" = ").append(wrapped);
+    final var values = new ArrayList<String>();
+    for (final var assignment : assignments) {
+      final var declared = structFieldType(node.type(), assignment.field());
+      values.add(
+          declared != null
+              ? ownership.own(assignment.value(), declared)
+              : ownership.own(assignment.value()));
     }
-    if (!assignments.isEmpty()) {
-      builder.append("\n");
-    }
-    indent--;
-
-    indent(builder);
-    builder.append("}");
-
-    return builder.toString();
+    return ownership.ordered(
+        assignments.stream().map(FieldAssignmentNode::value).toList(),
+        values,
+        parts -> {
+          final var fields = new StringJoiner(", ", "(" + node.type() + "){", "}");
+          for (int i = 0; i < parts.size(); i++) {
+            fields.add("." + mangle(assignments.get(i).field()) + " = " + parts.get(i));
+          }
+          return fields.toString();
+        });
   }
 
   @Override
@@ -2062,33 +1924,33 @@ public class CCodeGenerator implements ASTVisitor<String> {
     final var struct = structs.get(structType);
     if (struct == null) return null;
     for (final var declared : struct.fields()) {
-      if (declared.name().equals(field)) return declared.type().fullName();
+      if (declared.name().equals(field)) return CTypes.text(declared.type());
     }
     return null;
   }
 
-  /**
-   * If {@code value} is an EMPTY map/list literal and {@code declared} is the matching container
-   * type, return a TYPED constructor (so the container retains on insert / releases on dispose);
-   * else null. An empty literal has no element-kind of its own, so only the declared type carries
-   * the kinds.
-   */
-  private String typedEmptyCollection(final ASTNode value, final String declared) {
-    if (declared == null) return null;
-    if (value instanceof MapLiteralNode map
-        && map.entries().isEmpty()
-        && declared.startsWith("map<")) {
-      final var kkind = safeKindOf(keyed(declared));
-      final var vkind = safeKindOf(valued(declared));
-      return ("0".equals(kkind) && "0".equals(vkind))
-          ? "safe_map_new()"
-          : "safe_map_new_typed(" + kkind + ", " + vkind + ")";
+  /** A constructor for an empty collection that knows what its elements are, or null. */
+  private String empty(final String type) {
+    if (type == null) return null;
+    if (ownership.isManaged(type)) {
+      if (type.startsWith("list<")) return "safe_list_new()";
+      if (type.startsWith("map<")) return "safe_map_new()";
+      return type.startsWith("set<") ? "safe_set_new()" : null;
     }
-    if (value instanceof ListLiteralNode list
-        && list.elements().isEmpty()
-        && declared.startsWith("list<")) {
-      final var ekind = safeKindOf(inner(declared));
-      return "0".equals(ekind) ? "safe_list_new()" : "safe_list_new_typed(" + ekind + ")";
+    if (type.startsWith("map<")) {
+      final var key = safeKindOf(keyed(type));
+      final var value = ownership.kind(valued(type));
+      return "0".equals(key) && "0".equals(value)
+          ? "safe_map_new()"
+          : "safe_map_new_typed(" + key + ", " + value + ")";
+    }
+    if (type.startsWith("list<")) {
+      final var kind = ownership.kind(inner(type));
+      return "0".equals(kind) ? "safe_list_new()" : "safe_list_new_typed(" + kind + ")";
+    }
+    if (type.startsWith("set<")) {
+      final var kind = safeKindOf(type.substring(4, type.length() - 1).trim());
+      return "0".equals(kind) ? "safe_set_new()" : "safe_set_new_typed(" + kind + ")";
     }
     return null;
   }
@@ -2100,7 +1962,7 @@ public class CCodeGenerator implements ASTVisitor<String> {
       case LiteralNode.UintLiteral u -> Long.toString(u.value());
       case LiteralNode.FloatLiteral f -> Double.toString(f.value());
       case LiteralNode.BoolLiteral b -> b.value() ? "true" : "false";
-      case LiteralNode.StringLiteral s -> "\"" + escape(s.value()) + "\"";
+      case LiteralNode.StringLiteral s -> text(s.value());
     };
   }
 
@@ -2122,16 +1984,16 @@ public class CCodeGenerator implements ASTVisitor<String> {
   @Override
   public String visitAssert(final AssertNode node) {
     final var builder = new StringBuilder();
-    builder.append("if (!(").append(node.condition().accept(this)).append(")) { ");
+    builder.append("if (!(").append(ownership.value(node.condition(), "boolean")).append(")) { ");
 
     if (node.hasMessage()) {
-      builder.append("const char* __msg__ = ").append(node.message().accept(this)).append("; ");
-      builder.append("fprintf(stderr, \"Assertion failed: %s\\n\", __msg__); ");
+      builder.append("const char* __msg__ = ").append(render(node.message())).append("; ");
+      builder.append("safe_fail_text(\"\", __msg__, \"%s\", \"\"); ");
     } else {
-      builder.append("fprintf(stderr, \"Assertion failed\\n\"); ");
+      builder.append("safe_fail(\"Assertion failed\"); ");
     }
 
-    builder.append("exit(1); }");
+    builder.append("}");
     return builder.toString();
   }
 
@@ -2244,13 +2106,20 @@ public class CCodeGenerator implements ASTVisitor<String> {
 
   // ---- Recursive value stringification (matches the interpreter's SAFEValue.asString) ----
 
-  /** True for compound types that need a generated recursive stringifier. */
+  private static boolean isFunction(final String type) {
+    return type.startsWith("fn<") || "fn".equals(type);
+  }
+
+  /** True for types whose text C cannot print directly. */
   private boolean stringifiable(final String type) {
     if (type == null) return false;
-    return type.startsWith("list<")
+    return CTypes.variable(type)
+        || type.startsWith("list<")
         || type.startsWith("tuple<")
         || "tuple".equals(type)
         || type.startsWith("map<")
+        || type.startsWith("set<")
+        || isFunction(type)
         || enumerations.containsKey(type)
         || structs.containsKey(type);
   }
@@ -2260,8 +2129,13 @@ public class CCodeGenerator implements ASTVisitor<String> {
    * exactly as the interpreter's {@code SAFEValue.asString}. Compound types delegate to a recursive
    * helper function generated once and spliced into the output.
    */
-  private String stringify(final String expr, final String type) {
-    if (type == null) return "safe_string_val(" + expr + ")";
+  private String stringify(final String expr, final String known) {
+    final var type = CTypes.filled(known);
+    if ("bytes".equals(type)) return "safe_bytes_hex(" + expr + ")";
+    if (type == null) return "({ (void)(" + expr + "); " + text("void") + "; })";
+    if (ownership.isManaged(type) && !type.startsWith("tuple<")) {
+      return "safe_generic_text(" + generics.view(expr, type) + ")";
+    }
     switch (type) {
       case "int":
         return "safe_string_val(" + expr + ")";
@@ -2272,9 +2146,9 @@ public class CCodeGenerator implements ASTVisitor<String> {
       case "boolean":
         return "safe_string_val_bool(" + expr + ")";
       case "string":
-        return expr;
+        return "(char*)safe_retain(" + expr + ")";
       case "void":
-        return "\"void\"";
+        return "({ (void)(" + expr + "); " + text("void") + "; })";
       default:
         break;
     }
@@ -2282,6 +2156,8 @@ public class CCodeGenerator implements ASTVisitor<String> {
     if (type.startsWith("tuple<") || "tuple".equals(type))
       return ensureTupleStr(type) + "(" + expr + ")";
     if (type.startsWith("map<")) return ensureMapStr(type) + "(" + expr + ")";
+    if (type.startsWith("set<")) return ensureSetStr(type) + "(" + expr + ")";
+    if (isFunction(type)) return "((void)(" + expr + "), " + text("fn") + ")";
     if (enumerations.containsKey(type)) return ensureEnumStr(type) + "(" + expr + ")";
     if (structs.containsKey(type)) return ensureStructStr(type) + "(" + expr + ")";
     return "safe_string_val(" + expr + ")";
@@ -2302,113 +2178,122 @@ public class CCodeGenerator implements ASTVisitor<String> {
    * t}.
    */
   private String readElement(final String container, final String index, final String t) {
-    final var slot = "((void**)" + container + "->data)[" + index + "]";
-    if ("string".equals(t)) return "(char*)" + slot;
-    if ("float".equals(t)) return "*((double*)" + slot + ")";
-    if ("uint".equals(t)) return "*((uint64_t*)" + slot + ")";
-    if ("int".equals(t) || "boolean".equals(t)) return "*((int64_t*)" + slot + ")";
-    if (t.startsWith("list<") || t.startsWith("map<") || t.startsWith("set<")) {
-      return "(" + translate(t) + ")" + slot;
-    }
-    if (t.startsWith("tuple<") || "tuple".equals(t)) return "(*((SAFETuple*)" + slot + "))";
-    if (enumerations.containsKey(t)) {
-      return recursive.contains(t) ? "((" + t + "*)" + slot + ")" : "(*((" + t + "*)" + slot + "))";
-    }
-    if (structs.containsKey(t)) return "(*((" + t + "*)" + slot + "))";
-    return "*((int64_t*)" + slot + ")";
+    return ownership.unpack("((void**)" + container + "->data)[" + index + "]", t);
   }
 
   private String ensureListStr(final String type) {
+    final var elem = inner(type);
+    return stringifier(
+        type,
+        "SAFEList* xs",
+        body -> {
+          body.append("  safe_builder_add(&__b, \"[\");\n");
+          body.append("  for (int64_t __i = 0; __i < safe_list_len(xs); __i++) {\n");
+          body.append("    if (__i > 0) safe_builder_add(&__b, \", \");\n");
+          body.append("    ")
+              .append(translate(elem))
+              .append(" __e = ")
+              .append(readElement("xs", "__i", elem))
+              .append(";\n");
+          part(body, "__e", elem);
+          body.append("  }\n");
+          body.append("  safe_builder_add(&__b, \"]\");\n");
+        });
+  }
+
+  /**
+   * The name of the function that creates the text of a value of {@code type}. {@code body} emits
+   * the calls that add the parts to the builder {@code __b}.
+   */
+  private String stringifier(
+      final String type, final String parameter, final Consumer<StringBuilder> body) {
     final var existing = stringifiers.get(type);
     if (existing != null) return existing;
     final var name = "safe_str__" + typeId(type);
     stringifiers.put(type, name);
-    stringifierDecls.add("static char* " + name + "(SAFEList* xs);");
-    final var elem = inner(type);
-    final var body = new StringBuilder();
-    body.append("static char* ").append(name).append("(SAFEList* xs) {\n");
-    body.append("  if (!xs || xs->length == 0) return safe_arena_strdup(\"[]\");\n");
-    body.append("  int64_t __n = xs->length;\n");
-    body.append("  const char** __p = (const char**)malloc((size_t)__n * sizeof(char*));\n");
-    body.append("  for (int64_t __i = 0; __i < __n; __i++) {\n");
-    body.append("    ")
-        .append(translate(elem))
-        .append(" __e = ")
-        .append(readElement("xs", "__i", elem))
-        .append(";\n");
-    body.append("    __p[__i] = ").append(stringify("__e", elem)).append(";\n");
-    body.append("  }\n");
-    body.append("  char* __r = safe_join(__p, (int)__n, \"[\", \", \", \"]\");\n");
-    body.append("  free(__p);\n");
-    body.append("  return __r;\n");
-    body.append("}");
-    stringifierDefs.add(body.toString());
+    final var signature = "static char* " + name + "(" + parameter + ")";
+    stringifierDecls.add(signature + ";");
+    final var builder = new StringBuilder(signature);
+    builder.append(" {\n  SAFEBuilder __b = safe_builder_new();\n");
+    body.accept(builder);
+    builder.append("  return safe_builder_finish(&__b);\n}");
+    stringifierDefs.add(builder.toString());
     return name;
   }
 
+  /** Add the text of the value {@code code} of {@code type} to the builder of a stringifier. */
+  private void part(final StringBuilder body, final String code, final String type) {
+    body.append("  safe_builder_take(&__b, ").append(stringify(code, type)).append(");\n");
+  }
+
+  /** Add {@code text} to the builder of a stringifier. */
+  private static void label(final StringBuilder body, final String text) {
+    body.append("  safe_builder_add(&__b, \"").append(text).append("\");\n");
+  }
+
   private String ensureTupleStr(final String type) {
-    final var existing = stringifiers.get(type);
-    if (existing != null) return existing;
-    final var name = "safe_str__" + typeId(type);
-    stringifiers.put(type, name);
-    stringifierDecls.add("static char* " + name + "(SAFETuple t);");
     final var elements =
         type.startsWith("tuple<")
             ? split(type.substring(6, type.length() - 1))
             : new ArrayList<String>();
-    final var body = new StringBuilder();
-    body.append("static char* ").append(name).append("(SAFETuple t) {\n");
-    body.append("  const char* __p[").append(Math.max(elements.size(), 1)).append("];\n");
-    for (int i = 0; i < elements.size(); i++) {
-      final var etype = elements.get(i).trim();
-      body.append("  __p[")
-          .append(i)
-          .append("] = ")
-          .append(stringify(unwrap("t.elements[" + i + "]", etype), etype))
-          .append(";\n");
-    }
-    body.append("  return safe_join(__p, ")
-        .append(elements.size())
-        .append(", \"(\", \", \", \")\");\n");
-    body.append("}");
-    stringifierDefs.add(body.toString());
-    return name;
+    return stringifier(
+        type,
+        "SAFETuple t",
+        body -> {
+          label(body, "(");
+          for (int i = 0; i < elements.size(); i++) {
+            final var element = elements.get(i).trim();
+            if (i > 0) label(body, ", ");
+            part(body, unwrap("t.elements[" + i + "]", element), element);
+          }
+          label(body, ")");
+        });
   }
 
   private String ensureMapStr(final String type) {
-    final var existing = stringifiers.get(type);
-    if (existing != null) return existing;
-    final var name = "safe_str__" + typeId(type);
-    stringifiers.put(type, name);
-    stringifierDecls.add("static char* " + name + "(SAFEMap* m);");
-    final var keyType = keyed(type);
-    final var valueType = valued(type);
-    final var body = new StringBuilder();
-    body.append("static char* ").append(name).append("(SAFEMap* m) {\n");
-    body.append("  if (!m || m->length == 0) return safe_arena_strdup(\"{}\");\n");
-    body.append("  int64_t __n = m->length;\n");
-    body.append("  const char** __p = (const char**)malloc((size_t)__n * sizeof(char*));\n");
-    body.append("  int64_t __i = 0;\n");
-    body.append("  for (SAFEMapEntry* __e = m->head; __e; __e = __e->order_next) {\n");
-    body.append("    const char* __kv[3];\n");
-    body.append("    __kv[0] = ").append(stringify(mapKey(keyType), keyType)).append(";\n");
-    body.append("    __kv[1] = \": \";\n");
-    body.append("    __kv[2] = ").append(stringify(mapValue(valueType), valueType)).append(";\n");
-    body.append("    __p[__i++] = safe_concat(__kv, 3);\n");
-    body.append("  }\n");
-    body.append("  char* __r = safe_join(__p, (int)__n, \"{\", \", \", \"}\");\n");
-    body.append("  free(__p);\n");
-    body.append("  return __r;\n");
-    body.append("}");
-    stringifierDefs.add(body.toString());
-    return name;
+    return stringifier(
+        type,
+        "SAFEMap* m",
+        body -> {
+          label(body, "{");
+          body.append(
+              "  for (SAFEMapEntry* __e = m ? m->head : NULL; __e; __e = __e->order_next) {\n");
+          body.append("    if (__e != m->head) safe_builder_add(&__b, \", \");\n");
+          part(body, mapKey(keyed(type)), keyed(type));
+          label(body, ": ");
+          part(body, mapValue(valued(type)), valued(type));
+          body.append("  }\n");
+          label(body, "}");
+        });
+  }
+
+  private String ensureSetStr(final String type) {
+    final var element = type.substring(4, type.length() - 1).trim();
+    final var value =
+        switch (element) {
+          case "float" -> "set->data[__i].float_val";
+          case "string" -> "set->data[__i].string_val";
+          case "boolean" -> "set->data[__i].bool_val";
+          case "uint" -> "set->data[__i].uint_val";
+          default -> "set->data[__i].int_val";
+        };
+    return stringifier(
+        type,
+        "SAFESet* set",
+        body -> {
+          label(body, "#{");
+          body.append("  for (int64_t __i = 0; __i < safe_set_len(set); __i++) {\n");
+          body.append("    if (__i > 0) safe_builder_add(&__b, \", \");\n");
+          part(body, value, element);
+          body.append("  }\n");
+          label(body, "}");
+        });
   }
 
   private String mapKey(final String keyType) {
     return switch (keyType) {
       case "string" -> "__e->key.string_key";
       case "float" -> "__e->key.float_key";
-      case "boolean" -> "__e->key.bool_key";
       case "uint" -> "(uint64_t)__e->key.int_key";
       default -> "__e->key.int_key";
     };
@@ -2434,89 +2319,50 @@ public class CCodeGenerator implements ASTVisitor<String> {
         || valueType.startsWith("set<")) {
       return "(" + translate(valueType) + ")__e->value.ptr_val";
     }
-    if (enumerations.containsKey(valueType)) {
-      return recursive.contains(valueType)
-          ? "(" + valueType + "*)__e->value.ptr_val"
-          : "(*(" + valueType + "*)__e->value.ptr_val)";
+    if (ownership.isBoxed(valueType) || isHeapRc(valueType)) {
+      return ownership.unpack("__e->value.ptr_val", valueType);
     }
     return "__e->value.int_val";
   }
 
   private String ensureStructStr(final String type) {
-    final var existing = stringifiers.get(type);
-    if (existing != null) return existing;
-    final var name = "safe_str__" + typeId(type);
-    stringifiers.put(type, name);
-    final var ctype = translate(type);
     final var self = recursive.contains(type) ? "v->" : "v.";
-    stringifierDecls.add("static char* " + name + "(" + ctype + " v);");
     final var fields = structs.get(type).fields();
-    final var body = new StringBuilder();
-    body.append("static char* ").append(name).append("(").append(ctype).append(" v) {\n");
-    body.append("  const char* __p[").append(fields.size() * 2 + 2).append("];\n");
-    body.append("  int __n = 0;\n");
-    body.append("  __p[__n++] = \"").append(type).append(" { \";\n");
-    for (int i = 0; i < fields.size(); i++) {
-      final var field = fields.get(i);
-      final var ftype = field.type().fullName();
-      final var label = (i == 0 ? "" : ", ") + field.name() + ": ";
-      body.append("  __p[__n++] = \"").append(label).append("\";\n");
-      body.append("  __p[__n++] = ")
-          .append(stringify(self + mangle(field.name()), ftype))
-          .append(";\n");
-    }
-    body.append("  __p[__n++] = \" }\";\n");
-    body.append("  return safe_concat(__p, __n);\n");
-    body.append("}");
-    stringifierDefs.add(body.toString());
-    return name;
+    return stringifier(
+        type,
+        translate(type) + " v",
+        body -> {
+          label(body, UniqueName.show(type) + " { ");
+          for (int i = 0; i < fields.size(); i++) {
+            final var field = fields.get(i);
+            label(body, (i == 0 ? "" : ", ") + field.name() + ": ");
+            part(body, self + mangle(field.name()), CTypes.text(field.type()));
+          }
+          label(body, " }");
+        });
   }
 
   private String ensureEnumStr(final String type) {
-    final var existing = stringifiers.get(type);
-    if (existing != null) return existing;
-    final var name = "safe_str__" + typeId(type);
-    stringifiers.put(type, name);
-    final var ctype = translate(type);
     final var self = recursive.contains(type) ? "v->" : "v.";
-    stringifierDecls.add("static char* " + name + "(" + ctype + " v);");
-    final var body = new StringBuilder();
-    body.append("static char* ").append(name).append("(").append(ctype).append(" v) {\n");
-    body.append("  switch (").append(self).append("tag) {\n");
-    for (final var variant : enumerations.get(type).variants()) {
-      body.append("    case ").append(type).append("_").append(variant.name()).append(": {\n");
-      if (!variant.hasFields()) {
-        body.append("      return safe_arena_strdup(\"")
-            .append(type)
-            .append(".")
-            .append(variant.name())
-            .append("\");\n");
-      } else {
-        final var fields = variant.fields();
-        body.append("      const char* __p[").append(fields.size() * 2 + 2).append("];\n");
-        body.append("      int __n = 0;\n");
-        body.append("      __p[__n++] = \"")
-            .append(type)
-            .append(".")
-            .append(variant.name())
-            .append("(\";\n");
-        for (int i = 0; i < fields.size(); i++) {
-          final var ftype = fields.get(i).fullName();
-          if (i > 0) body.append("      __p[__n++] = \", \";\n");
-          body.append("      __p[__n++] = ")
-              .append(stringify(self + "data." + variant.name() + "._" + i, ftype))
-              .append(";\n");
-        }
-        body.append("      __p[__n++] = \")\";\n");
-        body.append("      return safe_concat(__p, __n);\n");
-      }
-      body.append("    }\n");
-    }
-    body.append("  }\n");
-    body.append("  return safe_arena_strdup(\"?\");\n");
-    body.append("}");
-    stringifierDefs.add(body.toString());
-    return name;
+    return stringifier(
+        type,
+        translate(type) + " v",
+        body -> {
+          body.append("  switch (").append(self).append("tag) {\n");
+          for (final var variant : enumerations.get(type).variants()) {
+            final var fields = variant.fields();
+            body.append("  case ").append(type).append("_").append(variant.name()).append(":\n");
+            label(
+                body, UniqueName.show(type) + "." + variant.name() + (fields.isEmpty() ? "" : "("));
+            for (int i = 0; i < fields.size(); i++) {
+              if (i > 0) label(body, ", ");
+              part(body, self + "data." + variant.name() + "._" + i, CTypes.text(fields.get(i)));
+            }
+            if (!fields.isEmpty()) label(body, ")");
+            body.append("  break;\n");
+          }
+          body.append("  }\n");
+        });
   }
 
   private boolean isPointerType(final String type) {
@@ -2528,17 +2374,13 @@ public class CCodeGenerator implements ASTVisitor<String> {
             || "bytes".equals(type));
   }
 
-  private boolean isFunctionType(final String type) {
-    return type != null && (type.startsWith("fn<") || "fn".equals(type));
-  }
-
-  private boolean isGenericType(final String type) {
-    return type != null && type.startsWith("?");
-  }
-
   @Override
   public String visitFieldAccess(final FieldAccessNode node) {
-    return node.receiver().accept(this) + "." + node.field();
+    final var type = structFieldType(infer(node.receiver()), node.field());
+    return ownership.part(
+        node.receiver(),
+        node,
+        receiver -> ownership.field(receiver + "." + mangle(node.field()), type, infer(node)));
   }
 
   @Override
@@ -2563,55 +2405,20 @@ public class CCodeGenerator implements ASTVisitor<String> {
     indent++;
 
     indent(builder);
-    builder.append("char __interp_buf__[65536];\n");
-    indent(builder);
-    builder.append("int __interp_offset__ = 0;\n");
+    builder.append("SAFEBuilder __interp__ = safe_builder_new();\n");
 
     for (final ASTNode part : node.parts()) {
       indent(builder);
-      if (part instanceof LiteralNode.StringLiteral lit) {
-        final var str = lit.value().replace("\\", "\\\\").replace("\"", "\\\"");
-        builder
-            .append(
-                "__interp_offset__ += snprintf(__interp_buf__ + __interp_offset__, 65536 - __interp_offset__, \"")
-            .append(str)
-            .append("\");\n");
+      if (part instanceof LiteralNode.StringLiteral literal) {
+        builder.append("safe_builder_take(&__interp__, ").append(text(literal.value()));
       } else {
-        final var code = part.accept(this);
-        final var type = infer(part);
-        if ("boolean".equals(type)) {
-          builder
-              .append(
-                  "__interp_offset__ += snprintf(__interp_buf__ + __interp_offset__, 65536 - __interp_offset__, \"%s\", (")
-              .append(code)
-              .append(") ? \"true\" : \"false\");\n");
-        } else if ("float".equals(type)) {
-          builder
-              .append(
-                  "__interp_offset__ += snprintf(__interp_buf__ + __interp_offset__, 65536 - __interp_offset__, \"%s\", safe_string_val_float(")
-              .append(code)
-              .append("));\n");
-        } else if (stringifiable(type)) {
-          builder
-              .append(
-                  "__interp_offset__ += snprintf(__interp_buf__ + __interp_offset__, 65536 - __interp_offset__, \"%s\", ")
-              .append(stringify(code, type))
-              .append(");\n");
-        } else {
-          final var fmt = format(part);
-          builder
-              .append(
-                  "__interp_offset__ += snprintf(__interp_buf__ + __interp_offset__, 65536 - __interp_offset__, \"")
-              .append(fmt)
-              .append("\", ")
-              .append(code)
-              .append(");\n");
-        }
+        builder.append("safe_builder_take(&__interp__, ").append(render(part));
       }
+      builder.append(");\n");
     }
 
     indent(builder);
-    builder.append("safe_arena_strdup(__interp_buf__);\n");
+    builder.append("safe_builder_finish(&__interp__);\n");
 
     indent--;
     indent(builder);
@@ -2623,6 +2430,8 @@ public class CCodeGenerator implements ASTVisitor<String> {
   // Helper methods
 
   private String infer(final ASTNode node) {
+    final var type = typeOverrides.get(node);
+    if (type != null) return type;
     return inferer.infer(node);
   }
 
@@ -2630,34 +2439,35 @@ public class CCodeGenerator implements ASTVisitor<String> {
     return inferer.isStringLike(node);
   }
 
-  private String reference(final String name, final FunctionDeclarationNode declaration) {
+  private String reference(
+      final String name, final String target, final FunctionDeclarationNode declaration) {
     final var wrapper = "__ref_" + name;
     // Only generate wrapper once
     if (wrappers.stream().noneMatch(w -> w.contains(wrapper + "("))) {
-      final var ctype = translate(declaration.returns().fullName());
+      final var ctype = translate(CTypes.text(declaration.returns()));
       final var builder = new StringBuilder();
       builder.append("static ").append(ctype).append(" ").append(wrapper).append("(");
       final var params = declaration.parameters();
       for (int i = 0; i < params.size(); i++) {
         if (i > 0) builder.append(", ");
         builder
-            .append(translate(params.get(i).type().fullName()))
+            .append(translate(CTypes.text(params.get(i).type())))
             .append(" __p")
             .append(i)
             .append("__");
       }
       if (!params.isEmpty()) builder.append(", ");
       builder.append("void* __ctx) {\n");
-      builder.append("    return ").append(mangleFunction(name)).append("(");
+      builder.append("    return ").append(target).append("(");
       for (int i = 0; i < params.size(); i++) {
         if (i > 0) builder.append(", ");
-        builder.append("__p").append(i).append("__");
+        builder.append(ownership.retained("__p" + i + "__", CTypes.text(params.get(i).type())));
       }
       builder.append(");\n}");
       wrappers.add(builder.toString());
     }
     // Box the function-reference closure so it matches the SAFEClosure*
-    // type that `fn<...>` now translates to (bug 006).
+    // type that `fn<...>` translates to.
     return "safe_closure_box(safe_closure_new((void*)"
         + wrapper
         + ", NULL, "
@@ -2698,6 +2508,8 @@ public class CCodeGenerator implements ASTVisitor<String> {
       return "!".equals(unary.operator());
     }
     if (node instanceof FunctionCallNode call) {
+      final var type = infer(call);
+      if (closure(call) || type != null) return "boolean".equals(type);
       final var name = call.name();
       return "starts".equals(name)
           || "ends".equals(name)
@@ -2709,6 +2521,9 @@ public class CCodeGenerator implements ASTVisitor<String> {
           || "empty".equals(name)
           || "blank".equals(name)
           || "prime".equals(name);
+    }
+    if (node instanceof VariableReferenceNode || node instanceof FieldAccessNode) {
+      return "boolean".equals(infer(node));
     }
     return false;
   }
@@ -2765,6 +2580,16 @@ public class CCodeGenerator implements ASTVisitor<String> {
   /** Adapter exposing the visitor's read-only state to {@link CTypeInferer}. */
   private final class InferAdapter implements CInferContext {
     @Override
+    public Set<String> imported() {
+      return imported;
+    }
+
+    @Override
+    public boolean closure(final FunctionCallNode call) {
+      return CCodeGenerator.this.closure(call);
+    }
+
+    @Override
     public Map<String, String> variables() {
       return CCodeGenerator.this.variables();
     }
@@ -2782,6 +2607,11 @@ public class CCodeGenerator implements ASTVisitor<String> {
     @Override
     public Map<String, FunctionDeclarationNode> functions() {
       return functions;
+    }
+
+    @Override
+    public Map<ParameterNode, String> parameters() {
+      return parameters;
     }
 
     @Override
@@ -2828,17 +2658,17 @@ public class CCodeGenerator implements ASTVisitor<String> {
     public List<String> params(final String fnType) {
       return CCodeGenerator.this.params(fnType);
     }
+
+    @Override
+    public List<String> split(final String types) {
+      return CCodeGenerator.this.split(types).stream().map(String::trim).toList();
+    }
   }
 
   /**
    * Adapter exposing the visitor's recursive-enum set + type translator to {@link CEnumGenerator}.
    */
   private final class EnumAdapter implements CEnumContext {
-    @Override
-    public void markRecursive(final String name) {
-      recursive.add(name);
-    }
-
     @Override
     public Set<String> recursive() {
       return recursive;
@@ -2862,6 +2692,11 @@ public class CCodeGenerator implements ASTVisitor<String> {
    */
   private final class CallAdapter implements CCallContext {
     @Override
+    public boolean closure(final FunctionCallNode call) {
+      return CCodeGenerator.this.closure(call);
+    }
+
+    @Override
     public String emit(final ASTNode node) {
       return node.accept(CCodeGenerator.this);
     }
@@ -2874,11 +2709,6 @@ public class CCodeGenerator implements ASTVisitor<String> {
     @Override
     public String infer(final ASTNode node) {
       return CCodeGenerator.this.infer(node);
-    }
-
-    @Override
-    public boolean isFreshHeap(final ASTNode node) {
-      return isHeapRc(CCodeGenerator.this.infer(node)) && isFreshRhs(node);
     }
 
     @Override
@@ -2897,13 +2727,8 @@ public class CCodeGenerator implements ASTVisitor<String> {
     }
 
     @Override
-    public Map<String, EnumDeclarationNode> enumerations() {
-      return enumerations;
-    }
-
-    @Override
-    public Set<String> imported() {
-      return imported;
+    public String owner(final FunctionCallNode call) {
+      return inferer.owner(call);
     }
 
     @Override
@@ -2942,18 +2767,13 @@ public class CCodeGenerator implements ASTVisitor<String> {
     }
 
     @Override
-    public String wrapStructArgForCall(final String argCode, final ASTNode argNode) {
-      return CCodeGenerator.this.wrapStructArgForCall(argCode, argNode);
+    public String resolveLibrary(final String name, final List<ASTNode> arguments) {
+      return library(name, arguments);
     }
 
     @Override
-    public Map<String, String> aliases() {
-      return aliases;
-    }
-
-    @Override
-    public void aliases(final Map<String, String> active) {
-      aliases = active;
+    public String argument(final FunctionCallNode call, final int index) {
+      return ownership.argument(call, index);
     }
   }
 
@@ -2962,6 +2782,26 @@ public class CCodeGenerator implements ASTVisitor<String> {
    * utilities + the current scope's variable map.
    */
   private final class IndexAdapter implements CIndexContext {
+    @Override
+    public String path(final List<String> parts) {
+      return CCodeGenerator.this.path(parts);
+    }
+
+    @Override
+    public String place(final List<String> parts) {
+      return CCodeGenerator.this.place(parts);
+    }
+
+    @Override
+    public boolean isConverted(final ASTNode node) {
+      return CCodeGenerator.this.isConverted(node);
+    }
+
+    @Override
+    public String convert(final String code, final String from, final String to) {
+      return generics.convert(code, from, to);
+    }
+
     @Override
     public String emit(final ASTNode node) {
       return node.accept(CCodeGenerator.this);
@@ -3016,31 +2856,6 @@ public class CCodeGenerator implements ASTVisitor<String> {
     public String getter(final String key) {
       return CCodeGenerator.this.getter(key);
     }
-
-    @Override
-    public boolean isPointerType(final String type) {
-      return CCodeGenerator.this.isPointerType(type);
-    }
-
-    @Override
-    public boolean isStruct(final String type) {
-      return structs.containsKey(type);
-    }
-
-    @Override
-    public Map<String, String> variables() {
-      return CCodeGenerator.this.variables();
-    }
-
-    @Override
-    public Map<String, EnumDeclarationNode> enumerations() {
-      return enumerations;
-    }
-
-    @Override
-    public Set<String> recursive() {
-      return recursive;
-    }
   }
 
   /**
@@ -3048,6 +2863,16 @@ public class CCodeGenerator implements ASTVisitor<String> {
    * scope and look up enum metadata.
    */
   private final class CaseAdapter implements CCaseContext {
+    @Override
+    public boolean isPartial(final CaseExpressionNode node) {
+      return registry != null && registry.isPartial(node);
+    }
+
+    @Override
+    public EnumDeclarationNode owner(final EnumPatternNode pattern) {
+      return registry != null ? registry.owner(pattern) : null;
+    }
+
     @Override
     public String emit(final ASTNode node) {
       return node.accept(CCodeGenerator.this);
@@ -3089,6 +2914,7 @@ public class CCodeGenerator implements ASTVisitor<String> {
    * emit/infer/predicates as the collection emitter.
    */
   private final class ForAdapter implements CForContext {
+
     @Override
     public String emit(final ASTNode node) {
       return node.accept(CCodeGenerator.this);
@@ -3097,21 +2923,6 @@ public class CCodeGenerator implements ASTVisitor<String> {
     @Override
     public String user(final String name) {
       return mangler.user(name);
-    }
-
-    @Override
-    public boolean isHeapRc(final String type) {
-      return CCodeGenerator.this.isHeapRc(type);
-    }
-
-    @Override
-    public boolean inTopLevel() {
-      return CCodeGenerator.this.currentModule() == null;
-    }
-
-    @Override
-    public String releaseForLocal(final String name, final String type) {
-      return CCodeGenerator.this.releaseForLocal(name, type);
     }
 
     @Override
@@ -3127,31 +2938,6 @@ public class CCodeGenerator implements ASTVisitor<String> {
     @Override
     public String keyed(final String type) {
       return CCodeGenerator.this.keyed(type);
-    }
-
-    @Override
-    public boolean isPointerType(final String type) {
-      return CCodeGenerator.this.isPointerType(type);
-    }
-
-    @Override
-    public boolean isFunctionType(final String type) {
-      return CCodeGenerator.this.isFunctionType(type);
-    }
-
-    @Override
-    public boolean isStruct(final String type) {
-      return structs.containsKey(type);
-    }
-
-    @Override
-    public Set<String> recursive() {
-      return recursive;
-    }
-
-    @Override
-    public Map<String, EnumDeclarationNode> enumerations() {
-      return enumerations;
     }
 
     @Override
@@ -3196,11 +2982,6 @@ public class CCodeGenerator implements ASTVisitor<String> {
     }
 
     @Override
-    public String translate(final String type) {
-      return CCodeGenerator.this.translate(type);
-    }
-
-    @Override
     public String keyed(final String type) {
       return CCodeGenerator.this.keyed(type);
     }
@@ -3226,31 +3007,6 @@ public class CCodeGenerator implements ASTVisitor<String> {
     }
 
     @Override
-    public boolean isPointerType(final String type) {
-      return CCodeGenerator.this.isPointerType(type);
-    }
-
-    @Override
-    public boolean isFunctionType(final String type) {
-      return CCodeGenerator.this.isFunctionType(type);
-    }
-
-    @Override
-    public boolean isStruct(final String type) {
-      return structs.containsKey(type);
-    }
-
-    @Override
-    public boolean isRecursive(final String type) {
-      return recursive.contains(type);
-    }
-
-    @Override
-    public Map<String, EnumDeclarationNode> enumerations() {
-      return enumerations;
-    }
-
-    @Override
     public void indent(final StringBuilder builder) {
       CCodeGenerator.this.indent(builder);
     }
@@ -3266,16 +3022,76 @@ public class CCodeGenerator implements ASTVisitor<String> {
     }
   }
 
-  /**
-   * Adapter for {@link CBuiltinResolver}: gives the builtin dispatch helper read-only access to
-   * type inference, recursive emit, value wrapping, and the format helpers.
-   */
-  private final class BuiltinAdapter implements CBuiltinContext {
+  /** Adapter for {@link CGenerics}. */
+  private final class GenericAdapter implements CGenericContext {
+    @Override
+    public String translate(final String type) {
+      return CCodeGenerator.this.translate(type);
+    }
+
+    @Override
+    public String stringify(final String code, final String type) {
+      return CCodeGenerator.this.stringify(code, type);
+    }
+
+    @Override
+    public String user(final String name) {
+      return mangler.user(name);
+    }
+
+    @Override
+    public List<String> params(final String type) {
+      return CCodeGenerator.this.params(type);
+    }
+
+    @Override
+    public List<String> split(final String types) {
+      return CCodeGenerator.this.split(types);
+    }
+
+    @Override
+    public Map<String, TypeDeclarationNode> structs() {
+      return structs;
+    }
+
+    @Override
+    public Map<String, EnumDeclarationNode> enumerations() {
+      return enumerations;
+    }
+
+    @Override
+    public void define(final String declaration, final String definition) {
+      if (!declaration.isEmpty()) stringifierDecls.add(declaration);
+      stringifierDefs.add(definition);
+    }
+  }
+
+  /** Adapter for {@link COwnership}. */
+  private final class OwnershipAdapter implements COwnershipContext {
+    @Override
+    public String render(final ASTNode node) {
+      return CCodeGenerator.this.render(node);
+    }
+
+    @Override
+    public boolean closure(final FunctionCallNode call) {
+      return CCodeGenerator.this.closure(call);
+    }
+
     @Override
     public String emit(final ASTNode node) {
-      final var override = emitOverrides.get(node);
-      if (override != null) return override;
-      return node.accept(CCodeGenerator.this);
+      return CCodeGenerator.this.emit(node);
+    }
+
+    @Override
+    public void bind(final ASTNode node, final String name) {
+      if (name == null) emitOverrides.remove(node);
+      else emitOverrides.put(node, name);
+    }
+
+    @Override
+    public boolean isBound(final ASTNode node) {
+      return emitOverrides.containsKey(node);
     }
 
     @Override
@@ -3284,8 +3100,149 @@ public class CCodeGenerator implements ASTVisitor<String> {
     }
 
     @Override
-    public boolean isFreshHeap(final ASTNode node) {
-      return isHeapRc(CCodeGenerator.this.infer(node)) && isFreshRhs(node);
+    public String translate(final String type) {
+      return CCodeGenerator.this.translate(type);
+    }
+
+    @Override
+    public String user(final String name) {
+      return mangler.user(name);
+    }
+
+    @Override
+    public boolean isHeap(final String type) {
+      return isHeapRc(type);
+    }
+
+    @Override
+    public String kind(final String type) {
+      return safeKindOf(type);
+    }
+
+    @Override
+    public String empty(final String type) {
+      return CCodeGenerator.this.empty(type);
+    }
+
+    @Override
+    public String inner(final String type) {
+      return CCodeGenerator.this.inner(type);
+    }
+
+    @Override
+    public Map<String, TypeDeclarationNode> structs() {
+      return structs;
+    }
+
+    @Override
+    public Map<String, EnumDeclarationNode> enumerations() {
+      return enumerations;
+    }
+
+    @Override
+    public boolean isConverted(final ASTNode node) {
+      return CCodeGenerator.this.isConverted(node);
+    }
+
+    @Override
+    public boolean isConstructor(final VariableReferenceNode reference) {
+      if (reference.parts().size() != 1) return false;
+      final var name = reference.parts().getFirst();
+      if (reference.hasPrefix()) {
+        return modules.contains(reference.prefix())
+            && registry.function(reference.prefix(), name) != null
+            && !variables().containsKey(mangle(reference.prefix(), name));
+      }
+      if (variables().containsKey(name)) return false;
+      return functions.containsKey(name)
+          || currentModule() != null && functions.containsKey(mangle(currentModule(), name))
+          || isVariant(name);
+    }
+
+    @Override
+    public FunctionDeclarationNode callee(final FunctionCallNode call) {
+      return CCodeGenerator.this.callee(call);
+    }
+
+    @Override
+    public String convert(final String code, final String from, final String to) {
+      return generics.convert(code, from, to);
+    }
+
+    @Override
+    public String view(final String place, final String type) {
+      return generics.view(place, type);
+    }
+
+    @Override
+    public String describe(final String type) {
+      return generics.describe(type);
+    }
+
+    @Override
+    public void expect(final LambdaNode lambda, final String type) {
+      if (type != null && lambda.parameters().stream().noneMatch(parameters::containsKey)) {
+        inferer.expect(lambda, type);
+      }
+    }
+
+    @Override
+    public String payload(final FunctionCallNode call, final int index) {
+      if (CCodeGenerator.this.closure(call)) return null;
+      final var declaration = enumerations.get(inferer.owner(call));
+      if (declaration == null) return null;
+      return declaration.variants().stream()
+          .filter(variant -> variant.name().equals(call.name()))
+          .filter(variant -> index < variant.fields().size())
+          .map(variant -> CTypes.text(variant.fields().get(index)))
+          .findFirst()
+          .orElse(null);
+    }
+  }
+
+  /**
+   * Adapter for {@link CBuiltinResolver}: gives the builtin dispatch helper read-only access to
+   * type inference, recursive emit, value wrapping, and the format helpers.
+   */
+  private final class BuiltinAdapter implements CBuiltinContext {
+    @Override
+    public String emit(final ASTNode node) {
+      return CCodeGenerator.this.emit(node);
+    }
+
+    @Override
+    public String own(final ASTNode node) {
+      return ownership.own(node);
+    }
+
+    @Override
+    public String release(final String value, final String type) {
+      return ownership.release(value, type);
+    }
+
+    @Override
+    public boolean isTemporary(final ASTNode node) {
+      return ownership.isTemporary(node);
+    }
+
+    @Override
+    public String kind(final String type) {
+      return safeKindOf(type);
+    }
+
+    @Override
+    public String render(final ASTNode node) {
+      return CCodeGenerator.this.render(node);
+    }
+
+    @Override
+    public String infer(final ASTNode node) {
+      return CCodeGenerator.this.infer(node);
+    }
+
+    @Override
+    public String append(final List<ASTNode> arguments) {
+      return ownership.append(arguments);
     }
 
     @Override
@@ -3304,8 +3261,8 @@ public class CCodeGenerator implements ASTVisitor<String> {
     }
 
     @Override
-    public boolean isPointerType(final String type) {
-      return CCodeGenerator.this.isPointerType(type);
+    public boolean isCompound(final String type) {
+      return ownership.isCompound(type);
     }
 
     @Override
@@ -3316,21 +3273,6 @@ public class CCodeGenerator implements ASTVisitor<String> {
     @Override
     public boolean isFloatKeyed(final String key) {
       return CCodeGenerator.this.isFloatKeyed(key);
-    }
-
-    @Override
-    public boolean isGenericType(final String type) {
-      return CCodeGenerator.this.isGenericType(type);
-    }
-
-    @Override
-    public String safeKindOf(final String type) {
-      return CCodeGenerator.this.safeKindOf(type);
-    }
-
-    @Override
-    public Map<String, EnumDeclarationNode> enumerations() {
-      return enumerations;
     }
 
     @Override
@@ -3346,6 +3288,11 @@ public class CCodeGenerator implements ASTVisitor<String> {
     @Override
     public String escape(final String text) {
       return CCodeGenerator.this.escape(text);
+    }
+
+    @Override
+    public String text(final String value) {
+      return CCodeGenerator.this.text(value);
     }
 
     @Override
@@ -3367,8 +3314,8 @@ public class CCodeGenerator implements ASTVisitor<String> {
     }
 
     @Override
-    public Map<String, TypeDeclarationNode> structs() {
-      return structs;
+    public boolean isHeap(final String type) {
+      return isHeapRc(type);
     }
   }
 }

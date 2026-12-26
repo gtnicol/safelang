@@ -1,19 +1,26 @@
 package io.safelang.compiler.bytecode;
 
 import io.safelang.ast.ASTNode;
+import io.safelang.ast.FunctionCallNode;
 import io.safelang.bytecode.*;
-import java.util.List;
 import java.util.Map;
 
 interface BytecodeLambdaContext {
 
   Map<String, Integer> slots();
 
-  int count(List<ASTNode> body);
+  /** True when {@code call} runs the function held by a variable. */
+  boolean closure(FunctionCallNode call);
+
+  /** Slots needed by the function being compiled so far. */
+  int locals();
 
   String next();
 
   int add(String name);
+
+  /** The index of the name under which the VM keeps the global variable {@code name}. */
+  int global(String name);
 
   int reserve();
 

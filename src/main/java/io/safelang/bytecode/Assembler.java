@@ -29,7 +29,7 @@ public class Assembler {
     return -1;
   }
 
-  /** Assemble text into a BytecodeModule. */
+  /** Assemble text into a BytecodeModule. Text that breaks a rule of the format is an error. */
   public BytecodeModule assemble(final String text) {
     module = new BytecodeModule();
     pool = module.pool();
@@ -102,7 +102,7 @@ public class Assembler {
             locals = Integer.parseInt(parts[j].substring(7));
           }
         }
-        bodyChunk = new BytecodeChunk();
+        bodyChunk = new BytecodeChunk(name);
         chunk = bodyChunk;
         requiresChunk = null;
         ensuresChunk = null;
@@ -121,7 +121,7 @@ public class Assembler {
       } else if (line.equals(".requires") && "function_body".equals(section)) {
         // Save current body labels/patches, switch to requires chunk
         subsection = "requires";
-        requiresChunk = new BytecodeChunk();
+        requiresChunk = new BytecodeChunk(name);
         chunk = requiresChunk;
         requiresLabels = new HashMap<>();
         requiresPatches = new ArrayList<>();
@@ -130,7 +130,7 @@ public class Assembler {
         continue;
       } else if (line.equals(".ensures") && "function_body".equals(section)) {
         subsection = "ensures";
-        ensuresChunk = new BytecodeChunk();
+        ensuresChunk = new BytecodeChunk(name);
         chunk = ensuresChunk;
         ensuresLabels = new HashMap<>();
         ensuresPatches = new ArrayList<>();
@@ -139,7 +139,7 @@ public class Assembler {
         continue;
       } else if (line.equals(".decreases") && "function_body".equals(section)) {
         subsection = "decreases";
-        decreasesChunk = new BytecodeChunk();
+        decreasesChunk = new BytecodeChunk(name);
         chunk = decreasesChunk;
         decreasesLabels = new HashMap<>();
         decreasesPatches = new ArrayList<>();
@@ -148,7 +148,7 @@ public class Assembler {
         continue;
       } else if (line.startsWith(".main")) {
         section = "main";
-        chunk = new BytecodeChunk();
+        chunk = new BytecodeChunk(null);
         labels = new HashMap<>();
         patches = new ArrayList<>();
         // Parse optional locals=N
@@ -219,6 +219,7 @@ public class Assembler {
       }
     }
 
+    Verifier.verify(module);
     return module;
   }
 
@@ -257,7 +258,7 @@ public class Assembler {
 
   private void type(final String line) {
     // type Name { field1: type1, field2: type2 }
-    final var m = Pattern.compile("type\\s+(\\w+)\\s*\\{(.*)\\}").matcher(line);
+    final var m = Pattern.compile("type\\s+([\\w$]+)\\s*\\{(.*)\\}").matcher(line);
     if (!m.matches()) return;
 
     final var name = m.group(1);
@@ -281,7 +282,7 @@ public class Assembler {
 
   private void enumeration(final String line) {
     // enum Name { Variant1, Variant2(type), ... }
-    final var m = Pattern.compile("enum\\s+(\\w+)\\s*\\{(.*)\\}").matcher(line);
+    final var m = Pattern.compile("enum\\s+([\\w$]+)\\s*\\{(.*)\\}").matcher(line);
     if (!m.matches()) return;
 
     final var name = m.group(1);
@@ -364,7 +365,6 @@ public class Assembler {
       case LOAD_GLOBAL:
       case STORE_GLOBAL:
       case GET_FIELD:
-      case SET_FIELD:
       case ASSERT:
         {
           // Pool index: @N
@@ -398,7 +398,7 @@ public class Assembler {
             patches.add(new LabelPatch(position, target));
             chunk.emitShort(0); // placeholder
           } else {
-            chunk.emitShort(Integer.parseInt(target));
+            chunk.emitShort(Integer.parseInt(target) & 0xFFFF);
           }
           break;
         }
@@ -430,19 +430,20 @@ public class Assembler {
         }
       case MATCH_ENUM:
         {
-          final var variant = Integer.parseInt(parts[1]);
-          chunk.emitShort(variant);
-          final var target = parts[2];
+          chunk.emitShort(Integer.parseInt(parts[1]));
+          chunk.emitShort(Integer.parseInt(parts[2]));
+          final var target = parts[3];
           if (target.startsWith("L")) {
             final var position = chunk.position();
             patches.add(new LabelPatch(position, target));
             chunk.emitShort(0);
           } else {
-            chunk.emitShort(Integer.parseInt(target));
+            chunk.emitShort(Integer.parseInt(target) & 0xFFFF);
           }
           break;
         }
       case ENUM_DATA:
+      case SET_PATH:
         {
           final var index = Integer.parseInt(parts[1]);
           chunk.emitByte(index);
@@ -458,7 +459,7 @@ public class Assembler {
             patches.add(new LabelPatch(position, target));
             chunk.emitShort(0);
           } else {
-            chunk.emitShort(Integer.parseInt(target));
+            chunk.emitShort(Integer.parseInt(target) & 0xFFFF);
           }
           break;
         }
@@ -483,14 +484,6 @@ public class Assembler {
           chunk.emitByte(arity);
           break;
         }
-      case TAIL_CALL:
-        {
-          final var index = Integer.parseInt(parts[1]);
-          final var arity = Integer.parseInt(parts[2]);
-          chunk.emitShort(index);
-          chunk.emitByte(arity);
-          break;
-        }
       default:
         // No operands (includes BIT_AND, BIT_OR, BIT_XOR, BIT_NOT, BIT_SHL, BIT_SHR, NEW_RANGE,
         // NEW_RANGE_STEP, etc.)
@@ -504,14 +497,7 @@ public class Assembler {
       if (target == null) {
         throw new BytecodeException("Unresolved label: " + patch.label);
       }
-      // Calculate relative offset: target - (patch.position + 2)
-      // The offset is relative to the byte after the 2-byte operand
-      final var relative = target - (patch.position + 2);
-      if (relative < Short.MIN_VALUE || relative > Short.MAX_VALUE) {
-        throw new BytecodeException(
-            "Jump offset out of 16-bit range for label '" + patch.label + "': " + relative);
-      }
-      chunk.patch(patch.position, relative & 0xFFFF);
+      chunk.patch(patch.position, target);
     }
   }
 

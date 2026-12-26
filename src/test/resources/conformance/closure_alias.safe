@@ -1,0 +1,8 @@
+program closure_alias;
+import io;
+type Step = fn(int) -> int;
+int twice(int x) { return x * 2; }
+int run(Step twice, int x) { return twice(x); }
+int capture(Step twice, int x) { Step outer = fn(int y) -> twice(y); return outer(x); }
+io:println(run(fn(int y) -> y + 1, 10));
+io:println(capture(fn(int y) -> y + 1, 10));

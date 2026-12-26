@@ -1,0 +1,45 @@
+# With an allowlist that holds only allowed.example: whether a program may request the URL.
+allowed http://allowed.example/
+allowed https://allowed.example/path?query=1#part
+allowed http://ALLOWED.example/
+allowed http://allowed.example:8080/
+allowed http://user:word@allowed.example/
+allowed HTTP://allowed.example/
+refused http://other.example/
+refused http://other.example#@allowed.example
+refused http://other.example/#@allowed.example
+refused http://other.example?@allowed.example
+refused http://other.example/?@allowed.example
+refused http://other.example/@allowed.example
+refused http://other.example\@allowed.example
+refused http://allowed.example@other.example/
+refused http://allowed.example:80@other.example/
+refused http://allowed.example.other.example/
+refused http://notallowed.example/
+refused http://127.0.0.1/
+refused ftp://allowed.example/
+refused file://allowed.example/etc/hosts
+refused file:///etc/hosts
+refused gopher://allowed.example/
+refused allowed.example
+refused //allowed.example/
+refused http:///allowed.example/
+refused http://
+refused http:allowed.example
+refused http://allowed.example /
+refused not a url
+allowed http://allowed.example/a%20b/../c?d=[1]&e=%C3%A9
+allowed http://allowed.example?query=1
+refused http://allowed.example/a%2
+refused http://allowed.example/a%zz
+refused http://allowed.example/{a}
+refused http://allowed.example/a|b
+refused http://allowed.example/a^b
+refused http://allowed.example/a`b
+refused http://allowed.example/"a"
+refused http://allowed.example/<a>
+refused http://allowed.example/[a]
+refused http://allowed.example/#a#b
+refused http://allowed.example/é
+refused http://allowed.example:65536/
+allowed http://allowed.example:65535/

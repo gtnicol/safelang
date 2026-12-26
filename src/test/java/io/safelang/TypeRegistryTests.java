@@ -388,7 +388,7 @@ class TypeRegistryTests {
 
     @Test
     void crossModuleEnumVariantOrderIndependent() {
-      // Issue 3: two modules define Foo/Bar in different orders
+      // Two modules define Foo/Bar in different orders
       registry.register("m1", module(enumeration("Choice", true, variant("Foo"), variant("Bar"))));
       registry.register("m2", module(enumeration("Choice", true, variant("Bar"), variant("Foo"))));
 
@@ -548,7 +548,7 @@ class TypeRegistryTests {
 
     @Test
     void sameFieldNameDifferentStructs() {
-      // Issue 5: two structs with "shared" field at different offsets
+      // Two structs with "shared" field at different offsets
       final var main =
           program(
               struct("A", true, field("int", "shared"), field("int", "other")),
@@ -860,7 +860,7 @@ class TypeRegistryTests {
 
     @Test
     void zeroArityVariantsFromDifferentModules() {
-      // Issue 8: None/Empty from different modules
+      // None/Empty from different modules
       registry.register(
           "option",
           module(

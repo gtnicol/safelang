@@ -5,6 +5,8 @@ import io.safelang.SAFEException;
 import io.safelang.ast.*;
 import io.safelang.interpreter.builtins.*;
 import io.safelang.runtime.*;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -17,6 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class Interpreter implements ASTVisitor<SAFEValue> {
 
   private final Map<String, Environment> modules = new HashMap<>();
+  private final Map<Environment, String> owners = new IdentityHashMap<>();
   private final Map<String, Set<String>> selections = new HashMap<>();
   private final Map<Integer, FileHandle> handles = new HashMap<>();
   private final Map<Integer, BinaryFileHandle> binaries = new HashMap<>();
@@ -24,7 +27,8 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
   private final Map<String, Deque<Long>> measures = new HashMap<>();
   private final AtomicInteger counter = new AtomicInteger(0);
   private final Random[] random = {new Random()};
-  private final Scanner scanner = new Scanner(System.in, StandardCharsets.UTF_8);
+  private final BufferedReader input =
+      new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
   private final BuiltinExecutors executors = new BuiltinExecutors();
   private final List<String> arguments;
   private final Environment root;
@@ -34,20 +38,20 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
 
   // Bound recursion so deeply nested (but terminating) user recursion traps with a catchable
   // InterpreterException instead of overflowing the JVM stack with a raw StackOverflowError.
-  // Matches the bytecode VM's MAX_DEPTH and the C runtime's SAFE_MAX_RECURSION.
-  private static final int MAX_DEPTH = 1000;
+  // The other targets use the same limit.
+  private final int deepest;
   private int callDepth;
 
   private final io.safelang.runtime.HostPolicy policy;
+  private final Map<String, SAFEValue> system; // the system values that the policy permits
 
   public Interpreter() {
     this(List.of());
   }
 
   public Interpreter(final List<String> arguments) {
-    // Direct/CLI construction is trusted local use — grant everything by default. The embedding
-    // paths (script engine, SafeRuntime) pass an explicit, deny-by-default policy.
-    this(arguments, io.safelang.runtime.HostPolicy.trusted());
+    // Without an explicit policy a program gets no host access. Trusted callers pass one.
+    this(arguments, HostPolicy.sandbox());
   }
 
   public Interpreter(
@@ -58,20 +62,14 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
   public Interpreter(final List<String> arguments, final io.safelang.runtime.HostPolicy policy) {
     this.root = new Environment();
     this.arguments = arguments != null ? arguments : List.of();
-    this.policy = policy != null ? policy : io.safelang.runtime.HostPolicy.trusted();
+    this.policy = policy != null ? policy : HostPolicy.sandbox();
+    this.deepest = this.policy.limits().depth();
     frames.push(new Frame(root, root, 0));
     builtins();
-    // Define system variables, skipping any whose capability this policy did not grant (the
-    // host-dependent OS/ARCH/OS_VERSION/PLATFORM require ENVIRONMENT). An ungranted reference then
-    // fails as an undefined variable, matching how ungranted builtins are denied.
-    BuiltinRegistry.variables()
-        .forEach(
-            (name, value) -> {
-              final var capability = BuiltinRegistry.variableCapability(name);
-              if (capability == null || this.policy.capabilities().granted(capability)) {
-                root.define(name, value);
-              }
-            });
+    // Define the system variables this policy permits. Any other reference then fails as an
+    // undefined variable, matching how builtins without permission are denied.
+    system = BuiltinRegistry.variables(this.policy);
+    system.forEach(root::define);
   }
 
   private Environment environment() {
@@ -96,6 +94,12 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
 
   private void exit() {
     frames.pop();
+  }
+
+  /** The name of a function of the running module in messages. */
+  private String label(final String name) {
+    final var owner = owners.get(scope());
+    return owner != null ? owner + ":" + name : name;
   }
 
   public void setRegistry(final ModuleRegistry registry) {
@@ -128,6 +132,17 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
   }
 
   /**
+   * Counts a call. The caller lowers {@code callDepth} when the call ends, also after an error. A
+   * call starts before its default values are calculated.
+   */
+  private void descend(final String name) {
+    if (callDepth >= deepest) {
+      throw new InterpreterException("Maximum call depth exceeded (" + deepest + ") in: " + name);
+    }
+    callDepth++;
+  }
+
+  /**
    * Invoke a previously-resolved function declaration with parameters already bound into {@code
    * scope}. This is the canonical "execute a function body with full contract enforcement" entry
    * point shared by every call path: direct calls ({@link #visitFunctionCall}), first-class
@@ -144,23 +159,6 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
       final List<SAFEValue> args,
       final String displayName) {
     reject(displayName, args);
-    if (++callDepth > MAX_DEPTH) {
-      callDepth--;
-      throw new InterpreterException(
-          "Maximum call depth exceeded (" + MAX_DEPTH + ") in: " + displayName);
-    }
-    try {
-      return invokeBody(declaration, scope, args, displayName);
-    } finally {
-      callDepth--;
-    }
-  }
-
-  private SAFEValue invokeBody(
-      final FunctionDeclarationNode declaration,
-      final Environment scope,
-      final List<SAFEValue> args,
-      final String displayName) {
     // Evaluate requires contract if present.
     if (declaration.hasRequires()) {
       enter(scope);
@@ -193,7 +191,8 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
     // popped, even if the body or ensures throws.
     SAFEValue result = SAFEValue.ofVoid();
     try {
-      enter(scope);
+      // The ensures clause sees the parameters, but not the variables of the body.
+      enter(declaration.hasEnsures() ? scope.child() : scope);
       try {
         for (final var statement : declaration.body()) {
           statement.accept(this);
@@ -230,7 +229,7 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
     BuiltinRegistration.registerAll(
         executors,
         () -> output,
-        scanner,
+        input,
         random,
         handles,
         binaries,
@@ -242,6 +241,10 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
 
   /** Interprets a program AST. */
   public SAFEValue interpret(final ProgramNode program) {
+    return policy.limits().run(() -> execute(program));
+  }
+
+  private SAFEValue execute(final ProgramNode program) {
     io.safelang.runtime.HostCallback.set((function, args) -> apply(function.asClosure(), args));
     try {
       return program.accept(this);
@@ -311,8 +314,10 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
       final var program = registry.program(node.module());
       final var scope = new Environment();
 
-      // Seed module environment with system globals (VERSION, OS, ARCH, etc.)
-      BuiltinRegistry.variables().forEach(scope::define);
+      owners.put(scope, node.module());
+
+      // Seed module environment with the system globals this policy permits
+      system.forEach(scope::define);
 
       // Save and swap environment
       module(scope);
@@ -430,7 +435,8 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
   public SAFEValue visitLambda(final LambdaNode node) {
     // Capture only the free variables the body references (not the entire lexical scope).
     final var free = io.safelang.ast.FreeVariables.of(node);
-    return SAFEValue.ofFunction(Closure.lambda(node, environment().snapshot(free)));
+    return SAFEValue.ofFunction(
+        Closure.lambda(node, environment().snapshot(free), scope(), depth()));
   }
 
   @Override
@@ -542,20 +548,8 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
       if (environment().isConst(name)) {
         throw new InterpreterException("Cannot assign to field of const variable: " + name);
       }
-      SAFEValue obj = environment().get(name);
-
-      for (int i = 1; i < parts.size() - 1; i++) {
-        final var field = parts.get(i);
-        final var fields = obj.fields();
-        obj = fields.get(field);
-        if (obj == null) {
-          throw new InterpreterException("Field not found: " + field);
-        }
-      }
-
-      // Set the final field
-      final var target = parts.getLast();
-      obj.setField(target, value);
+      final var path = parts.subList(1, parts.size()).stream().map(SAFEValue::ofString).toList();
+      environment().set(name, SAFEValue.write(environment().get(name), path, value));
     }
 
     return value;
@@ -568,13 +562,7 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
     final List<SAFEValue> list =
         switch (iterable) {
           case SAFEValue.ListValue lv -> lv.asList();
-          case SAFEValue.StringValue(String chars) -> {
-            final var result = new ArrayList<SAFEValue>(chars.length());
-            for (int i = 0; i < chars.length(); i++) {
-              result.add(SAFEValue.ofString(String.valueOf(chars.charAt(i))));
-            }
-            yield result;
-          }
+          case SAFEValue.StringValue text -> text.characters();
           case SAFEValue.SetValue sv -> new ArrayList<>(sv.asSet());
           case SAFEValue.MapValue mv -> new ArrayList<>(mv.asMap().keySet());
           default ->
@@ -775,6 +763,9 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
       return node.fallback().accept(this);
     }
 
+    if (registry != null && registry.isPartial(node)) {
+      throw new InterpreterException(CaseExpressionNode.UNMATCHED);
+    }
     return SAFEValue.ofVoid();
   }
 
@@ -788,9 +779,21 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
   public SAFEValue visitFunctionCall(final FunctionCallNode node) {
     final var name = node.name();
 
+    final var owner = registry != null ? registry.owner(node) : null;
+    if (owner != null) {
+      final List<SAFEValue> data = new ArrayList<>();
+      for (final var argument : node.arguments()) data.add(argument.accept(this));
+      return SAFEValue.ofEnum(owner.name(), name, data);
+    }
+
     // Handle qualified module calls (e.g., math.factorial)
     if (node.hasPrefix()) {
       return dispatch(node);
+    }
+
+    // Call-through-value: f(args) where the analyzer found that f is a variable
+    if (registry != null && registry.isClosure(node)) {
+      return closure(environment().get(name).asClosure(), node.arguments());
     }
 
     // Check for built-in functions
@@ -830,15 +833,13 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
       }
     }
 
-    // Check for call-through-value: f(args) where f is a fn value
-    if (environment().has(name)
-        && environment().get(name) instanceof SAFEValue.FunctionValue(Closure closure)) {
-      return closure(closure, node.arguments());
-    }
-
     // Look up user-defined function
     final var declaration = environment().function(name);
     if (declaration == null) {
+      // Calls in a module that was not analyzed are not recorded.
+      if (environment().has(name) && environment().get(name).isFunction()) {
+        return closure(environment().get(name).asClosure(), node.arguments());
+      }
       throw new InterpreterException("Undefined function: " + name);
     }
 
@@ -852,35 +853,43 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
     final var scope = scope().child();
     final var params = declaration.parameters();
 
-    // Fill in default values for missing arguments, evaluating defaults
-    // in the function scope so earlier params are visible
-    enter(scope);
+    final var label = label(name);
+    descend(label);
     try {
-      for (int i = 0; i < params.size(); i++) {
-        if (i < args.size()) {
-          scope.define(params.get(i).name(), args.get(i));
-        } else if (params.get(i).hasDefault()) {
-          final var value = params.get(i).initial().accept(this);
-          scope.define(params.get(i).name(), value);
-          args.add(value);
+      // Fill in default values for missing arguments, evaluating defaults
+      // in the function scope so earlier params are visible
+      enter(scope);
+      try {
+        for (int i = 0; i < params.size(); i++) {
+          if (i < args.size()) {
+            scope.define(params.get(i).name(), args.get(i));
+          } else if (params.get(i).hasDefault()) {
+            final var value = params.get(i).initial().accept(this);
+            scope.define(params.get(i).name(), value);
+            args.add(value);
+          }
         }
+      } finally {
+        exit();
       }
+
+      if (params.size() != args.size()) {
+        throw new InterpreterException(
+            "Function " + name + " expects " + params.size() + " arguments, got " + args.size());
+      }
+
+      return invoke(declaration, scope, args, label);
     } finally {
-      exit();
+      callDepth--;
     }
-
-    if (params.size() != args.size()) {
-      throw new InterpreterException(
-          "Function " + name + " expects " + params.size() + " arguments, got " + args.size());
-    }
-
-    return invoke(declaration, scope, args, name);
   }
 
   @Override
   public SAFEValue visitVariableReference(final VariableReferenceNode node) {
     final var parts = node.parts();
     final var first = parts.get(0);
+    final var owner = registry != null ? registry.owner(node) : null;
+    if (owner != null) return SAFEValue.ofEnum(owner.name(), first, List.of());
 
     // Check if this is a module-qualified variable via colon syntax (e.g., math:PI)
     if (node.hasPrefix() && modules.containsKey(node.prefix())) {
@@ -895,6 +904,11 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
                 + "'");
       }
       final var scope = modules.get(node.prefix());
+      final var function = scope.function(target);
+      if (function != null && !scope.has(target)) {
+        final var qualified = node.prefix() + ":" + target;
+        return SAFEValue.ofFunction(Closure.named(qualified, function, scope, scope, 1));
+      }
       SAFEValue result = scope.get(target);
       for (int i = 1; i < parts.size(); i++) {
         if (!result.isObject()) {
@@ -908,8 +922,8 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
       return result;
     }
 
-    // Check if the first part is a module name (dot syntax)
-    if (parts.size() >= 2 && modules.containsKey(first)) {
+    // Check if the first part is a module name (dot syntax). A variable hides a module.
+    if (registry != null && registry.isQualified(node) && modules.containsKey(first)) {
       // Check selective import restrictions
       final var allowed = selections.get(first);
       if (allowed != null && !allowed.contains(parts.get(1))) {
@@ -935,6 +949,13 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
       return result;
     }
 
+    // A function does not see the top-level variable that hides a system value.
+    if (registry != null && registry.isSystem(node)) {
+      final var value = system.get(first);
+      if (value == null) throw new InterpreterException("Undefined variable: " + first);
+      return value;
+    }
+
     SAFEValue result;
     try {
       result = environment().get(first);
@@ -944,7 +965,9 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
         final var function = environment().function(first);
         if (function != null) {
           final var free = io.safelang.ast.FreeVariables.of(function.parameters(), function.body());
-          return SAFEValue.ofFunction(Closure.named(first, function, environment().snapshot(free)));
+          return SAFEValue.ofFunction(
+              Closure.named(
+                  label(first), function, environment().snapshot(free), scope(), depth()));
         }
       }
       throw exception;
@@ -1070,62 +1093,21 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
   @Override
   public SAFEValue visitIndexAccess(final IndexAccessNode node) {
     final var container = node.container().accept(this);
-    final var index = node.index().accept(this);
-
-    return switch (container) {
-      case SAFEValue.ListValue list -> list.element(safeIndex(index.asInt()));
-      case SAFEValue.TupleValue(List<SAFEValue> elements) -> {
-        final var position = safeIndex(index.asInt());
-        if (position < 0 || position >= elements.size()) {
-          throw new InterpreterException("Tuple index out of bounds: " + position);
-        }
-        yield elements.get(position);
-      }
-      case SAFEValue.MapValue map -> map.entry(index);
-      case SAFEValue.StringValue(String str) -> {
-        final var position = (int) index.asInt();
-        if (position < 0 || position >= str.length()) {
-          throw new InterpreterException("String index out of bounds: " + position);
-        }
-        yield SAFEValue.ofString(String.valueOf(str.charAt(position)));
-      }
-      default -> throw new InterpreterException("Cannot index into " + container.type());
-    };
+    return SAFEValue.index(container, node.index().accept(this));
   }
 
   @Override
   public SAFEValue visitIndexAssignment(final IndexAssignmentNode node) {
-    // Check const for root container variable
-    if (node.container() instanceof VariableReferenceNode ref && ref.parts().size() == 1) {
-      final var name = ref.parts().getFirst();
-      if (environment().isConst(name)) {
-        throw new InterpreterException("Cannot assign to index of const variable: " + name);
-      }
+    final var parts = ((VariableReferenceNode) node.container()).parts();
+    final var name = parts.getFirst();
+    if (environment().isConst(name)) {
+      throw new InterpreterException("Cannot assign to index of const variable: " + name);
     }
-    final var container = node.container().accept(this);
-    final var indices = node.indices();
+    final var path = new ArrayList<SAFEValue>();
+    for (final var field : parts.subList(1, parts.size())) path.add(SAFEValue.ofString(field));
+    for (final var index : node.indices()) path.add(index.accept(this));
     final var value = node.value().accept(this);
-
-    // Navigate through all but the last index
-    SAFEValue current = container;
-    for (int i = 0; i < indices.size() - 1; i++) {
-      final var index = indices.get(i).accept(this);
-      current =
-          switch (current) {
-            case SAFEValue.ListValue list -> list.element(safeIndex(index.asInt()));
-            case SAFEValue.MapValue map -> map.entry(index);
-            default -> throw new InterpreterException("Cannot index into " + current.type());
-          };
-    }
-
-    // Apply assignment on the last index
-    final var last = indices.getLast().accept(this);
-    switch (current) {
-      case SAFEValue.ListValue list -> list.setElement(safeIndex(last.asInt()), value);
-      case SAFEValue.MapValue map -> map.setEntry(last, value);
-      default -> throw new InterpreterException("Cannot index into " + current.type());
-    }
-
+    environment().set(name, SAFEValue.write(environment().get(name), path, value));
     return value;
   }
 
@@ -1162,7 +1144,7 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
 
   @Override
   public SAFEValue visitStringInterpolation(final StringInterpolationNode node) {
-    final var result = new StringBuilder();
+    final var result = new Text();
     for (final ASTNode part : node.parts()) {
       if (part instanceof LiteralNode.StringLiteral literal) {
         result.append(literal.value());
@@ -1188,6 +1170,18 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
    * io.safelang.runtime.HostCallback} without going back through AST argument nodes.
    */
   SAFEValue apply(final Closure closure, final List<SAFEValue> evaluated) {
+    descend(closure.isNamed() ? closure.name() : "lambda");
+    // Names resolve where the closure was created, also when a module calls it.
+    frames.push(new Frame(closure.environment(), closure.home(), closure.depth()));
+    try {
+      return run(closure, evaluated);
+    } finally {
+      exit();
+      callDepth--;
+    }
+  }
+
+  private SAFEValue run(final Closure closure, final List<SAFEValue> evaluated) {
     final var args = new ArrayList<SAFEValue>(evaluated);
     if (closure.isNamed()) {
       // Named function reference — call through the captured environment
@@ -1222,7 +1216,8 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
     } else {
       // Lambda — evaluate body in captured scope
       final var lambda = closure.lambda();
-      final var scope = closure.environment().child();
+      reject("lambda", args);
+      final var scope = closure.environment().fresh().child();
       final var params = lambda.parameters();
       if (params.size() != args.size()) {
         throw new InterpreterException(
@@ -1316,9 +1311,16 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
     final var scope = context.child();
     final var params = declaration.parameters();
 
-    // Fill in default values in scope so earlier params are visible to defaults
-    enter(scope);
+    // Push the module frame so that default values/body/contracts/type lookups resolve
+    // against the imported module's namespace, not the caller's. The frame's
+    // global field is overridden to the module's environment so that
+    // scope()-based queries (type definitions, constants) use module globals.
+    final var qualified = module + ":" + name;
+    descend(qualified);
+    module(scope);
+    frames.peek().global = context;
     try {
+      // Fill in default values in scope so earlier params are visible to defaults
       for (int i = 0; i < params.size(); i++) {
         if (i < args.size()) {
           scope.define(params.get(i).name(), args.get(i));
@@ -1328,41 +1330,24 @@ public class Interpreter implements ASTVisitor<SAFEValue> {
           args.add(fallback);
         }
       }
-    } finally {
-      exit();
-    }
 
-    if (params.size() != args.size()) {
-      throw new InterpreterException(
-          "Function "
-              + module
-              + "."
-              + name
-              + " expects "
-              + params.size()
-              + " arguments, got "
-              + args.size());
-    }
+      if (params.size() != args.size()) {
+        throw new InterpreterException(
+            "Function "
+                + module
+                + "."
+                + name
+                + " expects "
+                + params.size()
+                + " arguments, got "
+                + args.size());
+      }
 
-    // Push the module frame so that body/contracts/type lookups resolve
-    // against the imported module's namespace, not the caller's. The frame's
-    // global field is overridden to the module's environment so that
-    // scope()-based queries (type definitions, constants) use module globals.
-    final var qualified = module + ":" + name;
-    module(scope);
-    frames.peek().global = context;
-    try {
       return invoke(declaration, scope, args, qualified);
     } finally {
       exit();
+      callDepth--;
     }
-  }
-
-  private int safeIndex(final long value) {
-    if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE) {
-      throw new InterpreterException("Index out of range: " + value);
-    }
-    return (int) value;
   }
 
   private boolean isBuiltin(final String name) {

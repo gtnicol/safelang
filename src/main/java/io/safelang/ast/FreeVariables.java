@@ -30,17 +30,18 @@ public final class FreeVariables {
    * it out).
    */
   public static List<String> of(final LambdaNode lambda) {
-    return of(lambda, name -> true, true);
+    return of(lambda, name -> true, call -> true);
   }
 
   /**
    * As {@link #of(LambdaNode)} but only names for which {@code accept} returns true are recorded,
-   * and {@code callTargets} controls whether unqualified call names count as references. The WASM
-   * backend passes {@code false} (a call target is a function index there, not a captured value).
+   * and the name of an unqualified call counts as a reference if {@code closures} accepts the call.
    */
   public static List<String> of(
-      final LambdaNode lambda, final Predicate<String> accept, final boolean callTargets) {
-    final var walker = new Walker(accept, callTargets);
+      final LambdaNode lambda,
+      final Predicate<String> accept,
+      final Predicate<FunctionCallNode> closures) {
+    final var walker = new Walker(accept, closures);
     walker.push();
     for (final var param : lambda.parameters()) {
       walker.bind(param.name());
@@ -51,7 +52,15 @@ public final class FreeVariables {
 
   /** Free variables of a sequence of statements with {@code params} pre-bound (e.g. a function). */
   public static List<String> of(final List<ParameterNode> params, final List<ASTNode> statements) {
-    final var walker = new Walker(name -> true, true);
+    return of(params, statements, call -> true);
+  }
+
+  /** As above, but the name of an unqualified call counts only if {@code closures} accepts it. */
+  public static List<String> of(
+      final List<ParameterNode> params,
+      final List<ASTNode> statements,
+      final Predicate<FunctionCallNode> closures) {
+    final var walker = new Walker(name -> true, closures);
     walker.push();
     for (final var param : params) {
       walker.bind(param.name());
@@ -62,15 +71,34 @@ public final class FreeVariables {
     return walker.free;
   }
 
+  /**
+   * Free variables of a function, including its default values and contracts. A default value sees
+   * only the parameters before its own.
+   */
+  public static List<String> of(
+      final FunctionDeclarationNode function, final Predicate<FunctionCallNode> closures) {
+    final var walker = new Walker(name -> true, closures);
+    walker.push();
+    for (final var parameter : function.parameters()) {
+      walker.walk(parameter.initial());
+      walker.bind(parameter.name());
+    }
+    walker.walk(function.requires());
+    walker.walk(function.ensures());
+    walker.walk(function.decreases());
+    function.body().forEach(walker::walk);
+    return walker.free;
+  }
+
   private static final class Walker {
     final Deque<Set<String>> scopes = new ArrayDeque<>();
     final List<String> free = new ArrayList<>();
     private final Predicate<String> accept;
-    private final boolean callTargets;
+    private final Predicate<FunctionCallNode> closures;
 
-    Walker(final Predicate<String> accept, final boolean callTargets) {
+    Walker(final Predicate<String> accept, final Predicate<FunctionCallNode> closures) {
       this.accept = accept;
-      this.callTargets = callTargets;
+      this.closures = closures;
     }
 
     void push() {
@@ -118,7 +146,7 @@ public final class FreeVariables {
           // An unqualified call target may be a variable holding a closure (called by name), which
           // a
           // closure must capture. A plain function name is filtered out by the caller's `accept`.
-          if (callTargets && !call.hasPrefix()) {
+          if (!call.hasPrefix() && closures.test(call)) {
             reference(call.name());
           }
           for (final var argument : call.arguments()) {
@@ -257,9 +285,8 @@ public final class FreeVariables {
           walk(nested.body());
           pop();
         }
-        default -> {
-          // Literals and other leaves: nothing to capture.
-        }
+        case LiteralNode ignored -> {}
+        default -> throw new IllegalStateException("Unknown node: " + node.getClass());
       }
     }
   }

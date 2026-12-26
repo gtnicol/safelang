@@ -3,6 +3,7 @@ package io.safelang;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.safelang.compiler.wasm.WasmPipeline;
+import io.safelang.runtime.Capabilities;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
@@ -12,7 +13,7 @@ import org.junit.jupiter.api.Test;
  * Reference-count regression tests. Each fixture is a SAFE program that allocates heavily in a
  * loop; if the scope-release / dispose-with-children discipline is working, the program completes
  * in bounded memory. Without it, one of these will OOM or run the WASM 4 GB ceiling — just like
- * bench_btree used to before Phase 3 landed.
+ * bench_btree used to.
  *
  * <p>The tests execute via the WASM pipeline (which now carries the full unified RC). Native C
  * backend tests are covered by CCodeGenTests.
@@ -41,7 +42,7 @@ class RefcountTests {
             .withSource(Path.of("stdlib/io.safe"))
             .withPreloads(SafeFrontend.stdlibModules(), true);
     final var loaded = SafeFrontend.bootstrap(source, options);
-    final var pipeline = new WasmPipeline(loaded.registry());
+    final var pipeline = new WasmPipeline(loaded.registry(), Capabilities.all());
     return pipeline.execute(loaded.program());
   }
 

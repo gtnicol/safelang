@@ -4,7 +4,7 @@ import io.safelang.interpreter.InterpreterException;
 import io.safelang.runtime.BinaryFileHandle;
 import io.safelang.runtime.BuiltinExecutors;
 import io.safelang.runtime.SAFEValue;
-import java.io.File;
+import io.safelang.runtime.Size;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -24,11 +24,12 @@ public final class BinaryBuiltins {
     executors.register(
         "balloc",
         args -> {
-          final var size = (int) args.getFirst().asInt();
-          if (size < 0 || size > SAFEValue.MAX_LIST_SIZE) {
+          final var size = args.getFirst().asInt();
+          if (size < 0) {
             throw new InterpreterException("balloc: invalid size " + size);
           }
-          return SAFEValue.ofBytes(new byte[size]);
+          Size.check("bytes", size);
+          return SAFEValue.ofBytes(new byte[(int) size]);
         });
 
     // bget(bytes, int) -> int
@@ -36,12 +37,12 @@ public final class BinaryBuiltins {
         "bget",
         args -> {
           final var data = args.getFirst().asBytes();
-          final var index = (int) args.get(1).asInt();
+          final var index = args.get(1).asInt();
           if (index < 0 || index >= data.length) {
             throw new InterpreterException(
                 "bget: index out of bounds " + index + " (length " + data.length + ")");
           }
-          return SAFEValue.ofInt(data[index] & 0xFF);
+          return SAFEValue.ofInt(data[(int) index] & 0xFF);
         });
 
     // bset(bytes, int, int) -> bytes
@@ -49,19 +50,17 @@ public final class BinaryBuiltins {
         "bset",
         args -> {
           // Explicit clone — we need to mutate without affecting the source
-          // SAFEValue. Phase 3 of the third-round audit fix made asBytes()
-          // return a live reference, so the COW step is now visible at the
-          // call site instead of hidden inside the accessor.
+          // SAFEValue, because asBytes() returns a live reference.
           final var data = args.getFirst().asBytes().clone();
-          final var index = (int) args.get(1).asInt();
-          final var value = (int) args.get(2).asInt();
+          final var index = args.get(1).asInt();
+          final var value = args.get(2).asInt();
           if (index < 0 || index >= data.length) {
             throw new InterpreterException("bset: index out of bounds " + index);
           }
           if (value < 0 || value > 255) {
             throw new InterpreterException("bset: value must be 0-255, got " + value);
           }
-          data[index] = (byte) value;
+          data[(int) index] = (byte) value;
           return SAFEValue.ofBytes(data);
         });
 
@@ -70,13 +69,13 @@ public final class BinaryBuiltins {
         "bslice",
         args -> {
           final var data = args.getFirst().asBytes();
-          final var start = (int) args.get(1).asInt();
-          final var end = (int) args.get(2).asInt();
+          final var start = args.get(1).asInt();
+          final var end = args.get(2).asInt();
           if (start < 0 || end < start || end > data.length) {
             throw new InterpreterException(
                 "bslice: invalid range [" + start + ", " + end + ") for length " + data.length);
           }
-          return SAFEValue.ofBytes(Arrays.copyOfRange(data, start, end));
+          return SAFEValue.ofBytes(Arrays.copyOfRange(data, (int) start, (int) end));
         });
 
     // bconcat(bytes, bytes) -> bytes
@@ -97,13 +96,13 @@ public final class BinaryBuiltins {
         "bpack",
         args -> {
           final var value = args.getFirst().asInt();
-          final var width = (int) args.get(1).asInt();
+          final var width = args.get(1).asInt();
           if (width != 1 && width != 2 && width != 4 && width != 8) {
             throw new InterpreterException("bpack: width must be 1, 2, 4, or 8, got " + width);
           }
-          final var result = new byte[width];
-          for (int i = width - 1; i >= 0; i--) {
-            result[i] = (byte) (value >> ((width - 1 - i) * 8));
+          final var result = new byte[(int) width];
+          for (int i = result.length - 1; i >= 0; i--) {
+            result[i] = (byte) (value >> ((result.length - 1 - i) * 8));
           }
           return SAFEValue.ofBytes(result);
         });
@@ -113,18 +112,18 @@ public final class BinaryBuiltins {
         "bunpack",
         args -> {
           final var data = args.getFirst().asBytes();
-          final var offset = (int) args.get(1).asInt();
-          final var width = (int) args.get(2).asInt();
+          final var offset = args.get(1).asInt();
+          final var width = args.get(2).asInt();
           if (width != 1 && width != 2 && width != 4 && width != 8) {
             throw new InterpreterException("bunpack: width must be 1, 2, 4, or 8, got " + width);
           }
-          if (offset < 0 || offset + width > data.length) {
+          if (offset < 0 || offset > data.length - width) {
             throw new InterpreterException(
                 "bunpack: out of bounds at offset " + offset + " width " + width);
           }
           long result = 0;
           for (int i = 0; i < width; i++) {
-            result = (result << 8) | (data[offset + i] & 0xFF);
+            result = (result << 8) | (data[(int) offset + i] & 0xFF);
           }
           return SAFEValue.ofInt(result);
         });
@@ -135,9 +134,9 @@ public final class BinaryBuiltins {
         args -> {
           // Explicit clone — see bset for the rationale.
           final var data = args.getFirst().asBytes().clone();
-          final var offset = (int) args.get(1).asInt();
+          final var offset = args.get(1).asInt();
           final var patch = args.get(2).asBytes();
-          if (offset < 0 || offset + patch.length > data.length) {
+          if (offset < 0 || offset > data.length - patch.length) {
             throw new InterpreterException(
                 "bpatch: patch at "
                     + offset
@@ -146,7 +145,7 @@ public final class BinaryBuiltins {
                     + " exceeds buffer length "
                     + data.length);
           }
-          System.arraycopy(patch, 0, data, offset, patch.length);
+          System.arraycopy(patch, 0, data, (int) offset, patch.length);
           return SAFEValue.ofBytes(data);
         });
 
@@ -186,7 +185,7 @@ public final class BinaryBuiltins {
     executors.register(
         "bclose",
         args -> {
-          final var id = (int) args.getFirst().asInt();
+          final var id = args.getFirst().asIndex();
           final var handle = handles.get(id);
           if (handle != null) {
             try {
@@ -204,7 +203,7 @@ public final class BinaryBuiltins {
     executors.register(
         "bread",
         args -> {
-          final var id = (int) args.getFirst().asInt();
+          final var id = args.getFirst().asIndex();
           final var requested = args.get(1).asInt();
           // Validate the long before the int cast so a huge value cannot wrap to a small/negative
           // count; BinaryFileHandle.read enforces the same bound defensively.
@@ -212,7 +211,8 @@ public final class BinaryBuiltins {
             throw new InterpreterException("bread: invalid read count " + requested);
           }
           final var handle = handles.get(id);
-          if (handle == null) throw new InterpreterException("bread: invalid handle " + id);
+          if (handle == null)
+            throw new InterpreterException("bread: invalid handle " + args.getFirst().asInt());
           try {
             return SAFEValue.ofBytes(handle.read((int) requested));
           } catch (IOException exception) {
@@ -224,10 +224,11 @@ public final class BinaryBuiltins {
     executors.register(
         "bwrite",
         args -> {
-          final var id = (int) args.getFirst().asInt();
+          final var id = args.getFirst().asIndex();
           final var data = args.get(1).asBytes();
           final var handle = handles.get(id);
-          if (handle == null) throw new InterpreterException("bwrite: invalid handle " + id);
+          if (handle == null)
+            throw new InterpreterException("bwrite: invalid handle " + args.getFirst().asInt());
           try {
             handle.write(data);
             return SAFEValue.ofInt(data.length);
@@ -240,10 +241,12 @@ public final class BinaryBuiltins {
     executors.register(
         "bseek",
         args -> {
-          final var id = (int) args.getFirst().asInt();
+          final var id = args.getFirst().asIndex();
           final var offset = args.get(1).asInt();
           final var handle = handles.get(id);
-          if (handle == null) throw new InterpreterException("bseek: invalid handle " + id);
+          if (handle == null)
+            throw new InterpreterException("bseek: invalid handle " + args.getFirst().asInt());
+          if (offset < 0) throw new InterpreterException("bseek: invalid offset " + offset);
           try {
             handle.seek(offset);
           } catch (IOException exception) {
@@ -257,17 +260,21 @@ public final class BinaryBuiltins {
         "bsize",
         args -> {
           final var path = args.getFirst().asString();
-          final var file = new File(path);
-          return SAFEValue.ofInt(file.length());
+          try {
+            return SAFEValue.ofInt(policy.resolve(path).toFile().length());
+          } catch (IOException exception) {
+            throw new InterpreterException("bsize: " + exception.getMessage(), exception);
+          }
         });
 
     // bflush(int) -> void
     executors.register(
         "bflush",
         args -> {
-          final var id = (int) args.getFirst().asInt();
+          final var id = args.getFirst().asIndex();
           final var handle = handles.get(id);
-          if (handle == null) throw new InterpreterException("bflush: invalid handle " + id);
+          if (handle == null)
+            throw new InterpreterException("bflush: invalid handle " + args.getFirst().asInt());
           try {
             handle.flush();
           } catch (IOException exception) {

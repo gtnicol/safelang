@@ -1,0 +1,52 @@
+program print_values;
+import io;
+import std;
+import functional;
+import collections;
+
+type Spot { int x; string name; }
+
+type Box { fn(int) -> int action; set<int> items; Spot spot; }
+
+enum Shape { Dot, Circle(float), Named(string, set<string>), Runs(fn(int) -> int) }
+
+int next(int n) { return n + 1; }
+
+fn(int) -> int pick() { return next; }
+
+const Spot SPOT = Spot { x: 1, name: "q" };
+const Box BOX = Box { action: next, items: #{3, 1}, spot: SPOT };
+
+io:println(next);
+io:println(pick());
+fn(int) -> int twice = fn(int n) -> n * 2;
+io:println(twice);
+io:println(std:str(twice));
+io:println(`${twice} ${#{"b", "a"}}`);
+io:print(twice);
+io:println("");
+io:println([next, twice]);
+io:println({"k": next});
+io:println((next, #{1}));
+io:println(#{"b", "a", "c"});
+io:println(#{2.5, 1.0});
+io:println(#{true, false});
+io:println(std:str(#{3, 1, 2}));
+io:println([#{1}, #{2, 3}]);
+io:println({"k": #{1}});
+io:println(collections:union(#{1}, #{2}));
+io:println(functional:map([1, 2], fn(int n) -> #{n}));
+io:println(SPOT);
+io:println(BOX);
+io:println(BOX.items);
+io:println(BOX.action);
+io:println(Dot);
+io:println(Circle(1.5));
+io:println(Named("n", #{"a"}));
+io:println(Runs(next));
+io:println([Dot, Circle(2.0)]);
+io:println((1, "z", true));
+io:println([(1, 2)]);
+io:println(`${SPOT} ${(1, 2)}`);
+const set<int> none = #{};
+io:println(none);

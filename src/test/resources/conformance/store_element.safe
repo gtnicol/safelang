@@ -1,0 +1,18 @@
+program store_element;
+import io;
+
+void go() {
+  list<list<int>> a = [[0]];
+  list<int> r = [1];
+  a[0] = r;
+  r[0] = 9;
+  io:println(a[0][0]);
+  io:println(r[0]);
+  list<int> s = [1];
+  a[0] = s;
+  a[0][0] = 5;
+  io:println(s[0]);
+  io:println(a[0][0]);
+}
+
+go();

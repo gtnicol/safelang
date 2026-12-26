@@ -15,9 +15,8 @@ import org.junit.jupiter.api.io.TempDir;
 /**
  * Embedder-perspective tests for {@link SafeRuntime}.
  *
- * <p>Phase 4 of the second-round audit narrowed every public method's declared throws to {@link
- * SAFEException}, captured gcc IO instead of inheriting it, and removed the NPE asymmetry between
- * {@code parse(source, null, ...)} (allowed) and {@code request(source, null, ...)} (NPE).
+ * <p>Public methods declare only {@link SAFEException}, and the output of gcc is captured. {@code
+ * parse} accepts a missing filename, and {@code compile} refuses it with a clear error.
  */
 class SafeRuntimeTests {
 
@@ -144,10 +143,13 @@ class SafeRuntimeTests {
 
     @Test
     void wasmEmitsWarning(@TempDir final Path directory) throws Exception {
+      // The Wasm target compiles every function of an imported module, so even a selective io
+      // import needs STDIN permission. Import only the unused module.
+      final var source = "program testwarn;\nimport collections;\nint x = 1;\n";
       final var captured = new ArrayList<String>();
       final var file = directory.resolve("testwarn.safe");
-      Files.writeString(file, SOURCE);
-      SafeRuntime.wasm(SOURCE, file.toString(), false, captured::add);
+      Files.writeString(file, source);
+      SafeRuntime.wasm(source, file.toString(), false, captured::add);
       assertTrue(
           captured.stream().anyMatch(message -> message.contains("Unused import: collections")),
           "wasm() must surface the analyzer warning, got " + captured);

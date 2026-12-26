@@ -1,0 +1,33 @@
+program case_subject;
+import io;
+import std;
+import strings;
+
+// A branch reads parts of the value while a function that replaces the value takes it over.
+enum E { Wrap(string), Empty }
+type Box { E e; list<E> all; }
+
+int drop(E e) {
+    e = Empty;
+    const string clobber = strings:repeat("X", 6);
+    return std:len(clobber);
+}
+int clear(list<E> all) {
+    all = [];
+    const string clobber = strings:repeat("X", 6);
+    return std:len(clobber);
+}
+E keep(int n, string s) { return Wrap(s + std:str(n)); }
+list<E> listed(int n, string s) { return [Wrap(s + std:str(n))]; }
+
+E x = Wrap(strings:repeat("he", 3));
+x = case x of { Wrap(s): keep(drop(x), s); Empty: Empty; };
+io:println(x);
+
+Box b = Box { e: Wrap(strings:repeat("he", 3)), all: [] };
+b.e = case b.e of { Wrap(s): keep(drop(b.e), s); Empty: Empty; };
+io:println(b.e);
+
+list<E> all = [Wrap(strings:repeat("he", 3))];
+all = case all[0] of { Wrap(s): listed(clear(all), s); Empty: all; };
+io:println(all);

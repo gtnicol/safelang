@@ -1,0 +1,38 @@
+program constant_once;
+import io;
+import functional;
+
+type Inner { int y; }
+
+type Point { int x; string name; Inner inner; }
+
+int noisy(int n) { io:println("noisy"); return n; }
+
+list<int> build(int n) { io:println("build"); return [n, n + 1]; }
+
+const int K = noisy(5);
+const list<int> ITEMS = build(K);
+const Point POINT = Point { x: 3, name: "p" + "q", inner: Inner { y: K } };
+
+int sum(int n) { return n + K + ITEMS[0] + ITEMS[1]; }
+
+int field(int n) { return n + POINT.x + POINT.inner.y; }
+
+io:println("start");
+io:println(sum(1) + sum(2));
+io:println(field(1));
+io:println(POINT.x);
+io:println(POINT.name);
+io:println(POINT.name + POINT.name);
+io:println(POINT.inner.y);
+Point copy = POINT;
+copy.x = 9;
+copy.inner.y = 8;
+io:println(copy.x + copy.inner.y);
+io:println(POINT.x + POINT.inner.y);
+list<int> items = ITEMS;
+items[0] = 100;
+io:println(items);
+io:println(ITEMS);
+for item in ITEMS { io:println(item); }
+io:println(functional:map(ITEMS, fn(int n) -> n + POINT.x));

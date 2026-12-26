@@ -1,0 +1,18 @@
+program evaluation_order;
+import io;
+
+int say(int n) {
+  io:println(n);
+  return n;
+}
+
+void go() {
+  list<int> a = [1, 2];
+  a[say(1)] = say(5);
+  map<int, int> m = {1: 2};
+  m[say(3)] = say(4);
+  list<list<int>> n = [[1, 2]];
+  n[say(0)][say(1)] = say(6);
+}
+
+go();

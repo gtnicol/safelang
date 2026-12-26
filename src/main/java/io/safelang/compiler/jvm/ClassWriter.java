@@ -52,7 +52,8 @@ final class ClassWriter {
             pool.utf8(descriptor),
             emitter.maxStack(),
             emitter.maxLocals(),
-            emitter.code()));
+            emitter.code(),
+            emitter.guard()));
   }
 
   byte[] toBytes() {
@@ -85,15 +86,29 @@ final class ClassWriter {
     out.writeShort(method.descriptor);
     out.writeShort(1); // one attribute: Code
     out.writeShort(code);
-    out.writeInt(12 + method.code.length); // max_stack+max_locals+code_length+tables
+    out.writeInt(
+        (method.guard == null ? 12 : 20)
+            + method.code.length); // max_stack+max_locals+code_length+tables
     out.writeShort(method.maxStack);
     out.writeShort(method.maxLocals);
     out.writeInt(method.code.length);
     out.write(method.code);
-    out.writeShort(0); // exception_table_length
+    out.writeShort(method.guard == null ? 0 : 1); // exception_table_length
+    if (method.guard != null) {
+      out.writeShort(method.guard.start());
+      out.writeShort(method.guard.end());
+      out.writeShort(method.guard.end());
+      out.writeShort(0); // any exception
+    }
     out.writeShort(0); // method attributes_count
   }
 
   private record Method(
-      int access, int name, int descriptor, int maxStack, int maxLocals, byte[] code) {}
+      int access,
+      int name,
+      int descriptor,
+      int maxStack,
+      int maxLocals,
+      byte[] code,
+      MethodEmitter.Guard guard) {}
 }

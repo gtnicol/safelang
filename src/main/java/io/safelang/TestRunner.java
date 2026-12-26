@@ -6,6 +6,8 @@ import io.safelang.compiler.bytecode.*;
 import io.safelang.compiler.c.CCodeGenerator;
 import io.safelang.compiler.wasm.WasmPipeline;
 import io.safelang.interpreter.Interpreter;
+import io.safelang.runtime.Capabilities;
+import io.safelang.runtime.HostPolicy;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -105,7 +107,10 @@ public class TestRunner {
       SafeRuntime.emit(parsed.warnings());
       final var bytes =
           io.safelang.compiler.jvm.JvmBackend.classBytes(
-              parsed.program(), parsed.registry(), "io/safelang/generated/Test");
+              parsed.program(),
+              parsed.registry(),
+              "io/safelang/generated/Test",
+              Capabilities.all());
       io.safelang.compiler.jvm.JvmRuntime.setOutput(capture);
       try {
         final var loaded = new ClassBytes().define("io.safelang.generated.Test", bytes);
@@ -145,7 +150,7 @@ public class TestRunner {
       final var source = Files.readString(file);
       final var parsed = CompilerFrontEnd.parse(source, file.toString(), strict);
       SafeRuntime.emit(parsed.warnings());
-      final var interpreter = new Interpreter();
+      final var interpreter = new Interpreter(List.of(), HostPolicy.trusted());
       interpreter.setRegistry(parsed.registry());
       interpreter.setOutput(capture);
       interpreter.interpret(parsed.program());
@@ -167,7 +172,7 @@ public class TestRunner {
       final var compiler = new BytecodeCompiler();
       compiler.setRegistry(parsed.registry());
       final var module = compiler.compile(parsed.program());
-      final var vm = new BytecodeVM(module);
+      final var vm = new BytecodeVM(module, List.of(), HostPolicy.trusted());
       vm.setOutput(capture);
       vm.execute();
       return parse(name, capture.toString());
@@ -186,20 +191,14 @@ public class TestRunner {
       SafeRuntime.emit(parsed.warnings());
       final var generator = new CCodeGenerator();
       generator.setRegistry(parsed.registry());
+      generator.setCapabilities(Capabilities.all());
       final var code = generator.generate(parsed.program());
 
       directory = Files.createTempDirectory("safe_test_");
       final var target = directory.resolve("test.c");
       Files.writeString(target, code);
 
-      // Extract runtime headers (safe_runtime.h + its dependency safe_refcount.h)
-      for (final var header : new String[] {"safe_runtime.h", "safe_refcount.h"}) {
-        try (var stream = SafeMain.class.getResourceAsStream("/" + header)) {
-          if (stream != null) {
-            Files.write(directory.resolve(header), stream.readAllBytes());
-          }
-        }
-      }
+      SafeMain.extractRuntime(directory);
 
       // Compile via the shared driver — single source of truth for compiler
       // resolution, arguments, and stdout/stderr capture.
@@ -239,7 +238,7 @@ public class TestRunner {
       final var source = Files.readString(file);
       final var parsed = CompilerFrontEnd.parse(source, file.toString(), strict);
       SafeRuntime.emit(parsed.warnings());
-      final var pipeline = new WasmPipeline(parsed.registry());
+      final var pipeline = new WasmPipeline(parsed.registry(), Capabilities.all());
       final var compiled = pipeline.compile(parsed.program());
 
       // Drive wasmtime through WasmPipeline.runWithStatus so the production

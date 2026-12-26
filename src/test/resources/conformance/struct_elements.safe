@@ -1,0 +1,43 @@
+program struct_elements;
+import io;
+import std;
+import collections;
+
+type Point { int x; list<int> items; }
+
+void go() {
+  Point p = Point { x: 1, items: [1] };
+  list<Point> all = [p, p];
+  map<string, Point> named = {"p": p};
+  p.items[0] = 9;
+  io:println(`stored ${all[0].items[0]} ${named["p"].items[0]} ${p.items[0]}`);
+
+  list<Point> copy = all;
+  copy[1] = p;
+  named["q"] = p;
+  io:println(`replaced ${all[1].items[0]} ${copy[1].items[0]} ${named["q"].items[0]}`);
+
+  for q in all {
+    q.items[0] = 7;
+    q.x = 7;
+  }
+  Point first = all[0];
+  first.items[0] = 8;
+  io:println(`loop ${all[0].x} ${all[0].items[0]} ${first.items[0]}`);
+
+  all = collections:append(all, first);
+  first.items[0] = 6;
+  int size1 = std:len(all);
+  io:println(`appended ${all[2].items[0]} ${size1}`);
+
+  list<(string, list<int>)> pairs = [];
+  list<int> l = [1];
+  pairs = collections:append(pairs, ("a", l));
+  l[0] = 9;
+  list<int> held = pairs[0][1];
+  held[0] = 5;
+  list<int> again = pairs[0][1];
+  io:println(`tuple ${again[0]} ${l[0]} ${held[0]}`);
+}
+
+go();

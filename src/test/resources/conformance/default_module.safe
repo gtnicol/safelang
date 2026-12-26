@@ -1,0 +1,17 @@
+program default_module;
+
+import io;
+import fallback;
+
+const int SIZE = 9;
+string NAME = "own";
+
+// Default values of a module read its own names, also through a second function with default values.
+io:println(fallback:sum(1));
+io:println(fallback:sum(1, 2));
+io:println(fallback:sum(1, 2, 3));
+io:println(fallback:label());
+io:println(fallback:label("x"));
+io:println(fallback:pick(["a", "b"]));
+io:println(fallback:pick([1, 2], 0));
+io:println(NAME);

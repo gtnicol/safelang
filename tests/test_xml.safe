@@ -316,9 +316,11 @@ test:suite("pattern match all variants", [
 
 test:suite("load xml file", [
     fn() -> do {
-        file:write("/tmp/test_xml_safe.xml", "<root><child>data</child></root>");
-        const string result = case xml:load("/tmp/test_xml_safe.xml") of { Ok(v): xml:text(v); Err(e): e; };
-        file:delete("/tmp/test_xml_safe.xml");
+        const string stamp = std:str(std:time());
+        const string path = `/tmp/safe_test_${stamp}.xml`;
+        file:write(path, "<root><child>data</child></root>");
+        const string result = case xml:load(path) of { Ok(v): xml:text(v); Err(e): e; };
+        file:delete(path);
         test:equal(result, "data", "load xml file")
     },
     fn() -> test:truthy(case xml:load("/tmp/nonexistent_safe.xml") of { Ok(v): false; Err(e): true; }, "missing xml file")

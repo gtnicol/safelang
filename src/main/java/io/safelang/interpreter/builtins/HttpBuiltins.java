@@ -1,19 +1,26 @@
 package io.safelang.interpreter.builtins;
 
+import io.safelang.interpreter.ExitException;
 import io.safelang.runtime.BuiltinExecutors;
 import io.safelang.runtime.HostCallback;
+import io.safelang.runtime.HostPolicy;
+import io.safelang.runtime.Limits;
 import io.safelang.runtime.SAFEValue;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.BindException;
+import java.net.ConnectException;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
+import java.nio.channels.UnresolvedAddressException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.KeyFactory;
@@ -22,13 +29,20 @@ import java.security.PrivateKey;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.spec.PKCS8EncodedKeySpec;
-import java.time.Duration;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLException;
 
 /**
  * HTTP client and server builtins (the {@code http} module). Client calls use {@link HttpClient}
@@ -38,19 +52,18 @@ import javax.net.ssl.SSLContext;
  */
 public final class HttpBuiltins {
 
+  /** The timeout of each request also covers its connection. */
   private static final HttpClient CLIENT =
-      HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build();
+      HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
 
-  // Resource limits. Package-private and non-final so tests can shrink them; production keeps these
-  // documented defaults. See the network section of README/CLAUDE for rationale.
-  static long CLIENT_TIMEOUT = 30; // seconds, full request
-  static long CLIENT_MAX_RESPONSE = 32L * 1024 * 1024; // 32 MiB
-  static int SERVER_MAX_BODY = 8 * 1024 * 1024; // 8 MiB
-  static int SERVER_MAX_HEADER_BYTES = 64 * 1024; // 64 KiB, all header lines
-  static int SERVER_MAX_HEADERS = 100;
-  static int SERVER_MAX_LINE = 16 * 1024; // 16 KiB, one request/header line
-  static int SERVER_READ_TIMEOUT =
-      3_000; // ms, per connection (bounds slowloris on a 1-thread loop)
+  private static final Pattern TOKEN = Pattern.compile("[!#$%&'*+.^_`|~0-9A-Za-z-]+");
+
+  private static final Pattern VALUE = Pattern.compile("[\\t -~]*");
+
+  /** The headers that the client sets itself. */
+  private static final Set<String> RESERVED =
+      Set.of("connection", "content-length", "expect", "host", "transfer-encoding", "upgrade");
+
   static int SERVER_ACCEPT_POLL = 1_000; // ms, so serve_until can re-check its stop predicate
 
   private HttpBuiltins() {}
@@ -73,62 +86,109 @@ public final class HttpBuiltins {
                 args.get(3).asString(),
                 policy));
     executors.register("http_serve", args -> serve(args, policy));
+    executors.register("http_serve_tls", args -> serve(args, policy));
   }
 
+  /**
+   * Sends a request. {@code safe_http_request} in {@code safe_runtime.h} sends the same one and
+   * describes errors with the same words.
+   */
   private static SAFEValue request(
       final String method,
       final String url,
       final Map<String, String> headers,
       final String body,
-      final io.safelang.runtime.HostPolicy policy) {
-    if (!policy.egressAllowed(url)) {
-      // Do not re-parse here: egressAllowed returns false for a malformed URL too, so URI.create
-      // would throw an uncaught exception instead of yielding an Err. Report the raw url.
-      return err("host not allowed by egress policy: " + url);
+      final HostPolicy policy) {
+    final var refused = policy.egress(url);
+    if (refused.isPresent()) return err(refused.get());
+    if (!TOKEN.matcher(method).matches() || method.equals("CONNECT")) {
+      return err("request method not allowed: " + method);
     }
-    try {
-      final var publisher =
-          body == null
-              ? HttpRequest.BodyPublishers.noBody()
-              : HttpRequest.BodyPublishers.ofString(body);
-      final var builder =
-          HttpRequest.newBuilder(URI.create(url))
-              .timeout(Duration.ofSeconds(CLIENT_TIMEOUT))
-              .method(method, publisher);
-      for (final var entry : headers.entrySet()) {
-        try {
-          builder.header(entry.getKey(), entry.getValue());
-        } catch (final IllegalArgumentException restricted) {
-          // A forbidden/invalid request header is a policy violation, not a success — surface it
-          // instead of silently dropping it.
-          return err("request header not allowed: " + entry.getKey());
-        }
+    for (final var entry : headers.entrySet()) {
+      final var name = entry.getKey();
+      if (!TOKEN.matcher(name).matches()
+          || RESERVED.contains(name.toLowerCase(Locale.ROOT))
+          || !VALUE.matcher(entry.getValue()).matches()) {
+        return err("request header not allowed: " + name);
       }
+    }
+    final var limits = Limits.current();
+    final var builder = HttpRequest.newBuilder(URI.create(url)).timeout(limits.httpTimeout());
+    final var empty = body == null || body.isEmpty() || method.equals("HEAD");
+    // For these three, method() would add the length of an empty body.
+    switch (empty ? method : "") {
+      case "GET" -> builder.GET();
+      case "HEAD" -> builder.HEAD();
+      case "DELETE" -> builder.DELETE();
+      default -> builder.method(method, HttpRequest.BodyPublishers.ofString(empty ? "" : body));
+    }
+    if (headers.keySet().stream().noneMatch("User-Agent"::equalsIgnoreCase)) {
+      builder.header("User-Agent", "SAFE/1.0");
+    }
+    headers.forEach((name, value) -> builder.header(name, value.strip()));
+    final var start = System.nanoTime();
+    try {
       final var response = CLIENT.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
       final byte[] bytes;
       try (var stream = response.body()) {
-        bytes = readCapped(stream, CLIENT_MAX_RESPONSE);
+        // The timeout of the request ends when the headers arrive, so the rest needs its own.
+        final var rest = limits.httpTimeout().toNanos() - (System.nanoTime() - start);
+        final var expired = new AtomicBoolean();
+        final var clock =
+            CompletableFuture.runAsync(
+                () -> {
+                  expired.set(true);
+                  close(stream);
+                },
+                CompletableFuture.delayedExecutor(rest, TimeUnit.NANOSECONDS));
+        try {
+          bytes = readCapped(stream, limits.httpResponse());
+        } catch (final IOException exception) {
+          return err((expired.get() ? "request timed out: " : "request failed: ") + url);
+        } finally {
+          clock.cancel(false);
+        }
+        if (expired.get()) return err("request timed out: " + url);
       }
       if (bytes == null) {
-        return err("response exceeds " + CLIENT_MAX_RESPONSE + " bytes");
+        return err("response exceeds " + limits.httpResponse() + " bytes");
       }
-      final Map<SAFEValue, SAFEValue> responseHeaders = new LinkedHashMap<>();
+      final Map<String, String> fields = new TreeMap<>();
       for (final var entry : response.headers().map().entrySet()) {
-        responseHeaders.put(
-            SAFEValue.ofString(entry.getKey()),
-            SAFEValue.ofString(String.join(", ", entry.getValue())));
+        final var value = String.join(", ", entry.getValue());
+        fields.put(
+            entry.getKey().toLowerCase(Locale.ROOT),
+            new String(value.getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8));
       }
+      final Map<SAFEValue, SAFEValue> result = new LinkedHashMap<>();
+      fields.forEach(
+          (name, value) -> result.put(SAFEValue.ofString(name), SAFEValue.ofString(value)));
       return ok(
           response.statusCode(),
           new String(bytes, StandardCharsets.UTF_8),
-          SAFEValue.ofMap(responseHeaders));
+          SAFEValue.ofMap(result));
     } catch (final IOException exception) {
-      return err("Request failed: " + exception.getMessage());
+      return err(problem(exception) + ": " + url);
     } catch (final InterruptedException exception) {
       Thread.currentThread().interrupt();
-      return err("Request interrupted");
-    } catch (final IllegalArgumentException exception) {
-      return err("Invalid request: " + exception.getMessage());
+      return err("request failed: " + url);
+    }
+  }
+
+  private static String problem(final IOException exception) {
+    if (exception instanceof HttpTimeoutException) return "request timed out";
+    if (exception instanceof SSLException) return "TLS failed";
+    for (Throwable cause = exception; cause != null; cause = cause.getCause()) {
+      if (cause instanceof UnresolvedAddressException) return "cannot resolve host";
+    }
+    return exception instanceof ConnectException ? "cannot connect" : "request failed";
+  }
+
+  private static void close(final InputStream stream) {
+    try {
+      stream.close();
+    } catch (final IOException ignored) {
+      // The reader of the stream reports the timeout.
     }
   }
 
@@ -161,8 +221,9 @@ public final class HttpBuiltins {
     final var port = (int) args.getFirst().asInt();
     final var handler = args.get(1);
     final var stop = args.get(2);
-    final var cert = args.get(3).asString();
-    final var key = args.get(4).asString();
+    final var secure = args.size() > 3;
+    final var cert = secure ? args.get(3).asString() : "";
+    final var key = secure ? args.get(4).asString() : "";
     final var applier = HostCallback.current();
     try (var server = listen(port, cert, key, policy)) {
       // A short accept timeout lets the stop predicate be re-checked even when no connection
@@ -180,12 +241,17 @@ public final class HttpBuiltins {
           continue;
         }
         try (socket) {
-          socket.setSoTimeout(SERVER_READ_TIMEOUT);
+          socket.setSoTimeout((int) Limits.current().serverTimeout().toMillis());
           serveOne(socket, handler, applier);
+          // Closing with unread input would reset the connection, and the client would lose the
+          // answer.
+          socket.getInputStream().skip(socket.getInputStream().available());
         } catch (final java.net.SocketTimeoutException slow) {
           // Slowloris: the client stalled mid-request. Drop it and keep serving.
         } catch (final IOException connectionError) {
           // Client reset / went away. Drop it and keep serving.
+        } catch (final ExitException exit) {
+          throw exit;
         } catch (final RuntimeException error) {
           // Backstop: a malformed request (e.g. unparseable request line) or any other per-request
           // failure drops just this connection — the accept loop survives so one bad request cannot
@@ -198,8 +264,12 @@ public final class HttpBuiltins {
         }
       }
     } catch (final IOException exception) {
+      final var reason =
+          exception instanceof BindException
+              ? "cannot listen on port " + port
+              : exception.getMessage();
       throw new io.safelang.interpreter.InterpreterException(
-          "http:serve failed: " + exception.getMessage(), exception);
+          "http:serve failed: " + reason, exception);
     }
     return SAFEValue.ofVoid();
   }
@@ -257,12 +327,13 @@ public final class HttpBuiltins {
       }
       final var parts = requestLine.split(" ", 3);
       if (parts.length < 2 || parts[0].isEmpty() || parts[1].isEmpty()) {
-        throw abort("malformed request line");
+        throw abort("malformed request");
       }
       final var method = parts[0];
       final var path = parts[1];
 
       final Map<SAFEValue, SAFEValue> headers = new LinkedHashMap<>();
+      final var limits = Limits.current();
       int headerCount = 0;
       int headerBytes = 0;
       long contentLength = 0;
@@ -270,7 +341,7 @@ public final class HttpBuiltins {
       while ((line = readLine(in)) != null && !line.isEmpty()) {
         headerCount++;
         headerBytes += line.length() + 2;
-        if (headerCount > SERVER_MAX_HEADERS || headerBytes > SERVER_MAX_HEADER_BYTES) {
+        if (headerCount > limits.serverHeaders() || headerBytes > limits.serverHeaderSize()) {
           throw new RequestTooLarge(431);
         }
         final var colon = line.indexOf(':');
@@ -288,7 +359,7 @@ public final class HttpBuiltins {
           }
         }
       }
-      if (contentLength < 0 || contentLength > SERVER_MAX_BODY) {
+      if (contentLength < 0 || contentLength > limits.serverBody()) {
         throw new RequestTooLarge(413);
       }
       final var body =
@@ -306,6 +377,8 @@ public final class HttpBuiltins {
         final var response =
             applier.apply(handler, List.of(SAFEValue.ofObject("Request", request)));
         writeResponse(out, response);
+      } catch (final ExitException exit) {
+        throw exit;
       } catch (final RuntimeException handlerError) {
         // A handler runtime error (bad user logic) or a malformed handler response must not take
         // down the server — answer 500 and keep serving. The failure is logged for the operator.
@@ -368,19 +441,19 @@ public final class HttpBuiltins {
   }
 
   private static String readLine(final InputStream in) throws IOException {
+    final var maximum = Limits.current().serverLine();
     final var buffer = new ByteArrayOutputStream();
-    int previous = -1;
     int current;
     while ((current = in.read()) != -1) {
-      if (previous == '\r' && current == '\n') {
-        final var bytes = buffer.toByteArray();
-        return new String(bytes, 0, Math.max(0, bytes.length - 1), StandardCharsets.UTF_8);
+      if (current == '\n') {
+        final var line = buffer.toString(StandardCharsets.UTF_8);
+        return line.endsWith("\r") ? line.substring(0, line.length() - 1) : line;
       }
-      buffer.write(current);
-      previous = current;
-      if (buffer.size() > SERVER_MAX_LINE) {
+      if (current == 0) throw abort("malformed request");
+      if (buffer.size() >= maximum) {
         throw new RequestTooLarge(431); // an over-long request/header line
       }
+      buffer.write(current);
     }
     return buffer.size() == 0 ? null : buffer.toString(StandardCharsets.UTF_8);
   }
@@ -401,17 +474,12 @@ public final class HttpBuiltins {
   private static SSLContext tlsContext(
       final String certPath, final String keyPath, final io.safelang.runtime.HostPolicy policy)
       throws Exception {
-    // Reading cert/key touches the host filesystem, so require FILESYSTEM (granting NETWORK alone
-    // must not open a file-read surface) and confine both paths to the fs jail with a size cap —
-    // the same discipline the file/binary builtins use.
-    if (!policy.capabilities().granted(io.safelang.runtime.Capability.FILESYSTEM)) {
-      throw new IOException(
-          "TLS requires the FILESYSTEM capability to read the certificate and key");
-    }
+    // Both files are confined to the root directory and have a size limit, like those that the
+    // file and binary builtins read. The builtin needs the FILESYSTEM permission.
     final var certResolved = policy.resolve(certPath);
     final var keyResolved = policy.resolve(keyPath);
-    if (Files.size(certResolved) > FileBuiltins.MAX_FILE_BYTES
-        || Files.size(keyResolved) > FileBuiltins.MAX_FILE_BYTES) {
+    if (Files.size(certResolved) > Limits.current().file()
+        || Files.size(keyResolved) > Limits.current().file()) {
       throw new IOException("TLS certificate or key exceeds the maximum size");
     }
     final Certificate[] certs;

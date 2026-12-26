@@ -173,12 +173,19 @@ The upshot: only the module code a program actually reaches is compiled into the
 
 ---
 
+## Default values
+
+A call that leaves out arguments runs a method with fewer parameters, such as `f$1` for `f` with one argument. It calculates the default values one
+after the other and calls the real method (`JvmCodeGenerator.partial`). It counts toward the depth limit only until that call. It is created the first time a call needs it.
+
+---
+
 ## Contracts and `decreases`
 
 Contracts are enforced identically to the other backends, using the shared runtime.
 
 - `requires` runs after arguments are bound, before the body. A false condition throws.
-- `ensures` runs after the return value is computed. A false condition throws.
+- `ensures` runs after the return value is computed. A false condition throws. It is compiled outside the scope of the body.
 - `decreases(expr)` is enforced with a **per-function measure stack** in `JvmRuntime`. Before the body runs, the measure
   is evaluated and `pushMeasure(name, measure)` checks it is non-negative and **strictly less** than the previous
   measure for that function (if any); a violation throws. On return, `popMeasure(name)` pops it. This mirrors
@@ -229,6 +236,6 @@ The backend is verified by **parity**: its output must match the tree-walking in
   `ClassWriter`/`MethodEmitter`/`ConstantPool`, loads and runs it, proving the JVM verifier accepts the frame-less,
   version-50 bytecode.
 
-Beyond the unit tests, the full SAFE native suite (22 files, 589 assertions in `tests/`) passes **identically** on the
+Beyond the unit tests, the full SAFE native suite (24 files, 599 assertions in `tests/`) passes **identically** on the
 interpreter, bytecode VM, and JVM backends. Run it with `safe test --jvm tests/`; `TestRunnerTests` guards it in-process
 on every `mvn test`.

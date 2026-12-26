@@ -1,0 +1,5 @@
+program value_program_variable;
+import io;
+int twice(int x) { return x * 2; }
+int twice = 10;
+io:println(twice(twice));

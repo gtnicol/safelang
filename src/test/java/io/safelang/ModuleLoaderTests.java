@@ -9,9 +9,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * Phase 5 (third audit round): module resolution must be deterministic and not depend on ambient
- * process state ({@code user.dir}, cwd). The {@code --module-path} flag is the deterministic
- * equivalent of the old cwd/stdlib search.
+ * Module resolution must be deterministic and not depend on ambient process state ({@code
+ * user.dir}, cwd). The {@code --module-path} flag is the deterministic equivalent of the old
+ * cwd/stdlib search.
  */
 class ModuleLoaderTests {
 
@@ -36,7 +36,8 @@ class ModuleLoaderTests {
   }
 
   @Test
-  void doesNotResolveFromCwd(@TempDir final Path elsewhere) throws Exception {
+  void doesNotResolveFromCwd(@TempDir final Path elsewhere, @TempDir final Path other)
+      throws Exception {
     Files.writeString(
         elsewhere.resolve("foo.safe"),
         """
@@ -44,20 +45,21 @@ class ModuleLoaderTests {
         public int answer() { return 42; }
         """);
     // Pass a fake source path in a totally different directory.
-    final var unrelated = Files.createTempFile("unrelated_main", ".safe");
+    final var unrelated = other.resolve("unrelated_main.safe");
     final var loader = new ModuleLoader(unrelated, List.of());
     assertThrows(MissingModuleException.class, () -> loader.load("foo"));
   }
 
   @Test
-  void modulePathResolvesExternalModule(@TempDir final Path lib) throws Exception {
+  void modulePathResolvesExternalModule(@TempDir final Path lib, @TempDir final Path other)
+      throws Exception {
     Files.writeString(
         lib.resolve("util.safe"),
         """
         module util;
         public int two() { return 2; }
         """);
-    final var unrelated = Files.createTempFile("phase5_main", ".safe");
+    final var unrelated = other.resolve("phase5_main.safe");
     final var loader = new ModuleLoader(unrelated, List.of(lib));
     assertNotNull(loader.load("util"));
   }
@@ -100,7 +102,8 @@ class ModuleLoaderTests {
   }
 
   @Test
-  void modulePathOrderingHonoredOverStdlib(@TempDir final Path override) throws Exception {
+  void modulePathOrderingHonoredOverStdlib(@TempDir final Path override, @TempDir final Path other)
+      throws Exception {
     // A user-provided module path entry that shadows a stdlib module name
     // should win over the bundled stdlib (the source dir > modulePath > jar
     // stdlib > classpath stdlib order is intentional).
@@ -110,7 +113,7 @@ class ModuleLoaderTests {
         module io;
         public int sentinel() { return 999; }
         """);
-    final var unrelated = Files.createTempFile("phase5_io_override", ".safe");
+    final var unrelated = other.resolve("phase5_io_override.safe");
     final var loader = new ModuleLoader(unrelated, List.of(override));
     final var program = loader.load("io");
     assertNotNull(program);

@@ -1,0 +1,130 @@
+program generic_lists;
+
+import io;
+import collections;
+import sorting;
+
+type Point { int x; string name; }
+
+list<?T> doubled(list<?T> items) {
+    list<?T> result = [];
+    for item in items {
+        result = collections:append(collections:append(result, item), item);
+    }
+    return result;
+}
+
+list<?T> replaced(list<?T> items, int at, ?T value) {
+    list<?T> copy = items;
+    copy[at] = value;
+    return copy;
+}
+
+list<list<?T>> grid(?T value, int size) {
+    list<list<?T>> rows = [];
+    for i in 1..size {
+        list<?T> row = [];
+        for j in 1..size {
+            row = collections:append(row, value);
+        }
+        rows = collections:append(rows, row);
+    }
+    return rows;
+}
+
+list<list<?T>> marked(list<list<?T>> rows, ?T value) {
+    list<list<?T>> copy = rows;
+    copy[0][1] = value;
+    return copy;
+}
+
+?T first(list<?T> items, ?T other) {
+    ?T result = other;
+    for item in collections:reverse(items) {
+        result = item;
+    }
+    return result;
+}
+
+boolean has(list<?T> items, ?T value) {
+    return value in items;
+}
+
+list<(int, ?T)> numbered(list<?T> items) {
+    list<(int, ?T)> result = [];
+    int at = 0;
+    for item in items {
+        result = collections:append(result, (at, item));
+        at = at + 1;
+    }
+    return result;
+}
+
+int total(list<(int, ?T)> pairs) {
+    int sum = 0;
+    for pair in pairs {
+        sum = sum + pair[0];
+    }
+    return sum;
+}
+
+list<?T> wrap(?T x, int n) decreases(n) {
+    return if (n == 0) then [x] else [wrap([x], n - 1)];
+}
+
+const list<Point> points = [Point { x: 2, name: "b" }, Point { x: 1, name: "a" }];
+
+io:println(doubled([1, 2]));
+io:println(doubled([1.5]));
+io:println(doubled(["a", "b"]));
+io:println(doubled([true, false]));
+io:println(doubled([[1], [2, 3]]));
+io:println(doubled(points));
+io:println(doubled([(1, "a"), (2, "b")]));
+
+const list<int> source = [1, 2, 3];
+io:println(replaced(source, 1, 9));
+io:println(source);
+io:println(replaced(["a", "b"], 0, "z"));
+io:println(replaced(points, 0, Point { x: 0, name: "new" }));
+io:println(points);
+
+io:println(grid("x", 2));
+io:println(grid(1.5, 2));
+const list<list<int>> zeros = grid(0, 2);
+io:println(marked(zeros, 5));
+io:println(zeros);
+const list<list<int>> table = marked(zeros, 7);
+io:println(table[0][1] + table[1][1]);
+
+io:println(first([3, 4], 0));
+io:println(first([], "none"));
+io:println(first(["a"], "none"));
+const Point head = first(points, Point { x: 0, name: "" });
+io:println(head.name);
+io:println(has([1, 2], 2));
+io:println(has(["a"], "b"));
+io:println(has([[1], [2]], [2]));
+io:println(has(points, Point { x: 1, name: "a" }));
+
+io:println(numbered(["a", "b"]));
+io:println(numbered(points));
+io:println(total(numbered([5.5, 6.5, 7.5])));
+
+io:println(collections:reverse(points));
+io:println(collections:slice(doubled(["a", "b", "c"]), 1, 4));
+io:println(collections:remove(doubled([1, 2]), 0));
+io:println(collections:any(points, points[0]));
+io:println(collections:all([1.5, 1.5], 1.5));
+io:println(collections:unique(doubled(["a", "b"])));
+io:println(sorting:mergesort([3, 1, 2], fn(int a, int b) -> a < b));
+io:println(sorting:mergesort(points, fn(Point a, Point b) -> a.x < b.x));
+io:println(collections:sort(doubled(["b", "a"])));
+
+list<string> words = doubled(["w"]);
+words = collections:append(words, "end");
+io:println(words);
+list<float> numbers = replaced([1.5, 2.5], 0, 0.5);
+numbers[1] = numbers[0] + 1.0;
+io:println(numbers);
+io:println(wrap(1, 3));

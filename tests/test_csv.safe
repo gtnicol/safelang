@@ -73,9 +73,11 @@ test:suite("round trip", [
 
 test:suite("load file", [
     fn() -> do {
-        file:write("/tmp/test_csv_safe.csv", "a,b\n1,2\n3,4");
-        const list<list<string>> rows = csv:load("/tmp/test_csv_safe.csv");
-        file:delete("/tmp/test_csv_safe.csv");
+        const string stamp = std:str(std:time());
+        const string path = `/tmp/safe_test_${stamp}.csv`;
+        file:write(path, "a,b\n1,2\n3,4");
+        const list<list<string>> rows = csv:load(path);
+        file:delete(path);
         test:equal(std:str(std:len(rows)), "3", "load csv file")
     },
     fn() -> test:equal(std:str(std:len(csv:load("/tmp/nonexistent.csv"))), "0", "load missing file")
@@ -83,9 +85,11 @@ test:suite("load file", [
 
 test:suite("open file as records", [
     fn() -> do {
-        file:write("/tmp/test_csv_rec.csv", "name,age\nAlice,30\nBob,25");
-        const list<map<string, string>> recs = csv:open("/tmp/test_csv_rec.csv");
-        file:delete("/tmp/test_csv_rec.csv");
+        const string stamp = std:str(std:time());
+        const string path = `/tmp/safe_test_records_${stamp}.csv`;
+        file:write(path, "name,age\nAlice,30\nBob,25");
+        const list<map<string, string>> recs = csv:open(path);
+        file:delete(path);
         test:equal(std:str(std:len(recs)), "2", "open records count");
         test:equal(recs[0]["name"], "Alice", "open first name")
     }

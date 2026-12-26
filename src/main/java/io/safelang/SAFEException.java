@@ -21,16 +21,14 @@ public class SAFEException extends RuntimeException {
   }
 
   public SAFEException(final String message, final int line, final int column) {
-    super(line >= 0 ? String.format("%s (at line %d, column %d)", message, line, column) : message);
+    super(locate(message, line, column));
     this.line = line;
     this.column = column;
   }
 
   public SAFEException(
       final String message, final int line, final int column, final Throwable cause) {
-    super(
-        line >= 0 ? String.format("%s (at line %d, column %d)", message, line, column) : message,
-        cause);
+    super(locate(message, line, column), cause);
     this.line = line;
     this.column = column;
   }
@@ -41,5 +39,9 @@ public class SAFEException extends RuntimeException {
 
   public int column() {
     return column;
+  }
+
+  private static String locate(final String message, final int line, final int column) {
+    return line >= 0 ? message + " (at line " + line + ", column " + column + ")" : message;
   }
 }

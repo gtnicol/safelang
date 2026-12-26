@@ -2,6 +2,7 @@ package io.safelang.compiler.jvm;
 
 import io.safelang.ModuleRegistry;
 import io.safelang.ast.ProgramNode;
+import io.safelang.runtime.Capabilities;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Map;
@@ -37,8 +38,13 @@ public final class JvmBackend {
    * by in-process harnesses that load the class directly rather than running a standalone jar.
    */
   public static byte[] classBytes(
-      final ProgramNode program, final ModuleRegistry registry, final String className) {
-    return new JvmCodeGenerator(className, registry).generate(program);
+      final ProgramNode program,
+      final ModuleRegistry registry,
+      final String className,
+      final Capabilities capabilities) {
+    final var generator = new JvmCodeGenerator(className, registry);
+    generator.setCapabilities(capabilities);
+    return generator.generate(program);
   }
 
   private static String sanitize(final String baseName) {

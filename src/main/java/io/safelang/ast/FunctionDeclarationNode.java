@@ -43,6 +43,25 @@ public record FunctionDeclarationNode(
     return decreases != null;
   }
 
+  /** The code outside the body: the default values and the clauses. */
+  public List<ASTNode> outside() {
+    final var nodes = new ArrayList<ASTNode>();
+    parameters.stream()
+        .filter(ParameterNode::hasDefault)
+        .forEach(parameter -> nodes.add(parameter.initial()));
+    if (hasRequires()) nodes.add(requires);
+    if (hasEnsures()) nodes.add(ensures);
+    if (hasDecreases()) nodes.add(decreases);
+    return nodes;
+  }
+
+  /** All code of the function: {@link #outside} and the body. */
+  public List<ASTNode> code() {
+    final var nodes = new ArrayList<>(outside());
+    nodes.addAll(body);
+    return nodes;
+  }
+
   @Override
   public <T> T accept(final ASTVisitor<T> visitor) {
     return visitor.visitFunctionDeclaration(this);

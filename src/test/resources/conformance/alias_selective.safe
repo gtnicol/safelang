@@ -1,0 +1,7 @@
+program alias_selective;
+import io;
+import shapes { Text, Number };
+type Number { int digits; }
+Text t = "a";
+io:println(t + "b");
+io:println(Number { digits: 3 });

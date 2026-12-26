@@ -1,0 +1,12 @@
+program destructure_twice;
+import io;
+
+int total() {
+    (int, int) first = (1, 2);
+    (int, int) second = (3, 4);
+    const (a, b) = first;
+    const (c, d) = second;
+    return a * 1000 + b * 100 + c * 10 + d;
+}
+
+io:println(total());

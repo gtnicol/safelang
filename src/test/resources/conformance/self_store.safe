@@ -1,0 +1,10 @@
+program self_store;
+import io;
+
+void go() {
+  list<list<int>> a = [[1], [2]];
+  a[1] = a[0];
+  io:println(a);
+}
+
+go();

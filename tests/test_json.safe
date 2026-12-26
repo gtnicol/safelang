@@ -273,9 +273,11 @@ test:suite("jsonl jsonl", [
 
 test:suite("load json file", [
     fn() -> do {
-        file:write("/tmp/test_json_safe.json", "{\"x\":42}");
-        const string result = case json:load("/tmp/test_json_safe.json") of { Ok(j): json:format(j); Err(e): e; };
-        file:delete("/tmp/test_json_safe.json");
+        const string stamp = std:str(std:time());
+        const string path = `/tmp/safe_test_${stamp}.json`;
+        file:write(path, "{\"x\":42}");
+        const string result = case json:load(path) of { Ok(j): json:format(j); Err(e): e; };
+        file:delete(path);
         test:equal(result, "{\"x\":42}", "load json file")
     },
     fn() -> test:truthy(case json:load("/tmp/nonexistent_safe.json") of { Ok(j): false; Err(e): true; }, "missing file error")
@@ -283,9 +285,11 @@ test:suite("load json file", [
 
 test:suite("load jsonl file", [
     fn() -> do {
-        file:write("/tmp/test_jsonl_safe.jsonl", "{\"id\":1}\n{\"id\":2}");
-        const string result = case json:load("/tmp/test_jsonl_safe.jsonl", JSONL) of { Ok(j): std:str(json:count(j)); Err(e): e; };
-        file:delete("/tmp/test_jsonl_safe.jsonl");
+        const string stamp = std:str(std:time());
+        const string path = `/tmp/safe_test_${stamp}.jsonl`;
+        file:write(path, "{\"id\":1}\n{\"id\":2}");
+        const string result = case json:load(path, JSONL) of { Ok(j): std:str(json:count(j)); Err(e): e; };
+        file:delete(path);
         test:equal(result, "2", "load jsonl file")
     }
 ]);

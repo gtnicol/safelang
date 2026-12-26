@@ -1,0 +1,30 @@
+program initial_values;
+
+import io;
+import std;
+import collections;
+
+const int A = 10;
+const string TEXT = "ab";
+const list<int> ITEMS = [1, 2];
+
+// An initial value reads the outer variable of the same name.
+int number() { int A = A; return A; }
+int length() { string TEXT = TEXT + "c"; return std:len(TEXT); }
+list<int> longer() { list<int> ITEMS = collections:append(ITEMS, 3); return ITEMS; }
+int block(int n) { int r = do { int n = n + 1; n * 2 }; return r * 100 + n; }
+string retyped(int n) { string n = std:str(n) + "!"; return n; }
+int swap(int a, int b) { const (b, a) = (a, b); return a * 10 + b; }
+int loop(list<int> n) { int total = 0; for n in n { int n = n * 2; total = total + n; } return total; }
+int texts(list<string> all) { int total = 0; for s in all { string s = s + "!"; total = total + std:len(s); } return total; }
+int nested(int n) {
+    fn(int) -> int f = fn(int k) -> do { int n = n + k; int k = n * 2; k };
+    return f(1) + n;
+}
+fn(int) -> int held(fn(int) -> int f) { fn(int) -> int f = fn(int x) -> f(x) + 1; return f; }
+
+io:println(`${number()} ${length()} ${longer()} ${ITEMS} ${TEXT}`);
+io:println(`${block(4)} ${retyped(5)} ${swap(1, 2)} ${loop([1, 2])} ${nested(3)}`);
+fn(int) -> int more = held(fn(int x) -> x * 2);
+io:println(more(4));
+io:println(texts(["a", "bc"]));

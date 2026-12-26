@@ -16,30 +16,17 @@ final class CTypeMapper {
 
   String translate(final String type) {
     if (type == null) return "void";
-    if (type.startsWith("?")) return "void*";
+    if (type.startsWith("?")) return "SAFEGeneric";
 
-    if (type.startsWith("list<")) return "SAFEList*";
-    if (type.startsWith("map<")) return "SAFEMap*";
+    if (type.startsWith("list<") || type.equals("list")) return "SAFEList*";
+    if (type.startsWith("map<") || type.equals("map")) return "SAFEMap*";
     if (type.startsWith("tuple<") || type.equals("tuple")) return "SAFETuple";
     if (type.startsWith("set<") || type.equals("set")) return "SAFESet*";
     // Closures are always heap-boxed so the captures array + retained
     // heap captures are reclaimed via safe_dispose_closure at refs=0.
-    // See bug 006: unboxed SAFEClosure values leak their __captures__
+    // Unboxed SAFEClosure values leak their __captures__
     // block and every retained heap capture.
     if (type.startsWith("fn<") || type.equals("fn")) return "SAFEClosure*";
-
-    if (type.contains("|")) {
-      final var members = type.split("\\|");
-      boolean floating = false;
-      for (final var member : members) {
-        if ("float".equals(member.trim())) {
-          floating = true;
-          break;
-        }
-      }
-      if (floating) return "double";
-      return "int64_t";
-    }
 
     return switch (type) {
       case "int" -> "int64_t";

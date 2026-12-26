@@ -1,0 +1,10 @@
+program test;
+import io;
+type Point { int x; string name; }
+?T first(list<?T> items, ?T other) { return items[0]; }
+?T same(?T value) { return value; }
+Point p = Point { x: 1, name: "n" };
+io:println(first([p], p).name);
+io:println(first([p], p).x + 1);
+io:println(same(same(p)).name);
+io:println(same(first([[p]], [p]))[0].name);

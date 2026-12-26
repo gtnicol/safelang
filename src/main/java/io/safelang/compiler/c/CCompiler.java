@@ -1,6 +1,7 @@
 package io.safelang.compiler.c;
 
 import io.safelang.SafeMain;
+import io.safelang.analyzer.Reach;
 import io.safelang.compiler.CompileRequest;
 import io.safelang.compiler.SafeCompileResult;
 import io.safelang.compiler.SafeCompiler;
@@ -13,7 +14,8 @@ public final class CCompiler implements SafeCompiler {
   @Override
   public SafeCompileResult compile(final CompileRequest request) throws Exception {
     final var generator = new CCodeGenerator();
-    generator.setRegistry(request.registry());
+    generator.setRegistry(
+        Reach.select(request.program(), request.registry(), request.capabilities()));
     generator.setCapabilities(request.capabilities());
     final var code = generator.generate(request.program());
     final var output = request.withExtension(".c");

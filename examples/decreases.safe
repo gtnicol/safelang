@@ -18,9 +18,9 @@ decreases(n) {
     return if (n <= 1) then n else fib(n - 1) + fib(n - 2);
 }
 
-// GCD using decreases(a + b) — sum of arguments decreases each call
+// GCD using decreases(b): the remainder a % b is always smaller than b
 int gcd(int a, int b)
-decreases(a + b) {
+decreases(b) {
     return if (b == 0) then a else gcd(b, a % b);
 }
 

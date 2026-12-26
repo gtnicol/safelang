@@ -24,9 +24,7 @@ import java.util.function.Function;
  *
  * <p>A shared abstract base would have to genericize over the value type and the auxiliary state,
  * which would erase the strong typing of the runtime accessors and add complexity without removing
- * meaningful duplication (each class is ~70 lines). The third audit round deliberately leaves them
- * separate; the monster classes ({@code CCodeGenerator}, {@code WasmCompiler}, {@code Interpreter},
- * {@code SemanticAnalyzer}, {@code TerminationChecker}) are likewise out of scope for this round.
+ * meaningful duplication (each class is ~70 lines). They are deliberately separate.
  */
 public class Environment {
   private final Map<String, SAFEValue> variables;
@@ -38,6 +36,23 @@ public class Environment {
 
   public Environment() {
     this(null);
+  }
+
+  private Environment(final Environment source, final Map<String, SAFEValue> variables) {
+    this.variables = variables;
+    this.constants = source.constants;
+    this.functions = source.functions;
+    this.types = source.types;
+    this.enums = source.enums;
+    this.parent = source.parent;
+  }
+
+  /**
+   * This scope with its own variables, so writes made while a closure runs do not reach the scope
+   * the closure captured. Everything else is shared.
+   */
+  public Environment fresh() {
+    return new Environment(this, new HashMap<>(variables));
   }
 
   public Environment(final Environment parent) {
@@ -68,29 +83,25 @@ public class Environment {
     return false;
   }
 
-  private boolean member(final Function<Environment, Set<String>> selector, final String name) {
-    var env = this;
-    while (env != null) {
-      if (selector.apply(env).contains(name)) return true;
-      env = env.parent;
-    }
-    return false;
-  }
-
-  /** Define a mutable variable in the current scope. Copies mutable values to prevent aliasing. */
+  /** Define a mutable variable in the current scope. */
   public void define(final String name, final SAFEValue value) {
-    variables.put(name, value.copy());
+    variables.put(name, value);
   }
 
-  /** Define a constant variable in the current scope. Copies mutable values to prevent aliasing. */
+  /** Define a constant variable in the current scope. */
   public void constant(final String name, final SAFEValue value) {
-    variables.put(name, value.copy());
+    variables.put(name, value);
     constants.add(name);
   }
 
-  /** Check if a variable is constant, searching the parent chain. */
+  /** Check if the nearest variable with this name is constant. */
   public boolean isConst(final String name) {
-    return member(e -> e.constants, name);
+    var env = this;
+    while (env != null) {
+      if (env.variables.containsKey(name)) return env.constants.contains(name);
+      env = env.parent;
+    }
+    return false;
   }
 
   /**
@@ -114,7 +125,7 @@ public class Environment {
       throw new InterpreterException("Cannot reassign const variable: " + name);
     }
     if (variables.containsKey(name)) {
-      variables.put(name, value.copy());
+      variables.put(name, value);
     } else if (parent != null) {
       parent.set(name, value);
     } else {
@@ -174,18 +185,16 @@ public class Environment {
 
   /**
    * Create a flat snapshot capturing only the named free variables by value, for closure
-   * capture-by-value. The expensive part of a snapshot is the per-value deep copy; restricting it
-   * to the variables the closure body actually references avoids the old whole-chain copy, which
-   * was O(scope size) per closure (a killer for lambdas created in a loop with large data in
-   * scope). Function/type/enum declarations are program-lifetime immutable AST nodes (cheap
-   * reference copies) and a body may call any in-scope function or name any type, so those are
-   * still flattened whole.
+   * capture-by-value. Restricting it to the variables the closure body actually references avoids
+   * work proportional to the scope size per closure. Function/type/enum declarations are
+   * program-lifetime immutable AST nodes (cheap reference copies) and a body may call any in-scope
+   * function or name any type, so those are still flattened whole.
    */
   public Environment snapshot(final Collection<String> freeVars) {
     final var result = new Environment();
     for (final var name : freeVars) {
       if (has(name)) {
-        result.variables.put(name, get(name).copy());
+        result.variables.put(name, get(name));
         if (isConst(name)) {
           result.constants.add(name);
         }
@@ -220,11 +229,10 @@ public class Environment {
       env = env.parent;
     }
     // Apply from outermost to innermost so inner scopes shadow outer
-    // Copy mutable values to ensure capture-by-value semantics
     for (int i = chain.size() - 1; i >= 0; i--) {
       final var scope = chain.get(i);
       for (final var entry : scope.variables.entrySet()) {
-        result.variables.put(entry.getKey(), entry.getValue().copy());
+        result.variables.put(entry.getKey(), entry.getValue());
       }
       result.constants.addAll(scope.constants);
       result.functions.putAll(scope.functions);

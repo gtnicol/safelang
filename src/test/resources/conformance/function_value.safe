@@ -1,0 +1,58 @@
+program function_value;
+import io;
+import functional;
+
+type Box { fn(int) -> int go; }
+
+const fn(int) -> int TRIPLE = fn(int x) -> x * 3;
+
+int inc(int n) { return n + 1; }
+
+int twice(int n) { return n * 2; }
+
+int five() { return 5; }
+
+int plus(int a, int b = 5) { return a + b; }
+
+int len(int n) { return n + 100; }
+
+string join(string a, string b) { return a + b; }
+
+list<int> first(list<int> items) { items[0] = 9; return items; }
+
+int down(int n)
+decreases(n) {
+  return if (n <= 0) then 0 else 1 + down(n - 1);
+}
+
+int apply(fn(int) -> int action, int n) { return action(n); }
+
+fn(int) -> int pick(boolean flag) { return if (flag) then inc else twice; }
+
+int nested(int n) { return functional:map([n], fn(int x) -> apply(inc, x))[0] + apply(TRIPLE, n); }
+
+io:println(functional:map([1, 2], inc));
+io:println(functional:map([1, 2], len));
+io:println(functional:map([3, 2], down));
+fn(int) -> int local = inc;
+io:println(local(4));
+io:println(apply(twice, 4));
+Box box = Box { go: inc };
+fn(int) -> int field = box.go;
+io:println(field(7));
+list<fn(int) -> int> actions = [inc, twice];
+for action in actions { io:println(action(10)); }
+fn(int) -> int left = pick(true);
+fn(int) -> int right = pick(false);
+io:println(left(10) + right(10));
+io:println(nested(4));
+fn() -> int none = five;
+io:println(none());
+fn(int, int) -> int both = plus;
+io:println(both(1, 2));
+fn(string, string) -> string text = join;
+io:println(text("a", "b"));
+fn(list<int>) -> list<int> change = first;
+list<int> items = [1, 2];
+io:println(change(items)[0]);
+io:println(items);

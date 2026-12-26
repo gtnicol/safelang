@@ -1,0 +1,6 @@
+program closure_constant;
+import io;
+import shadow;
+const fn(int) -> int next = fn(int y) -> y + 1;
+io:println(next(10));
+io:println(shadow:constant(10));

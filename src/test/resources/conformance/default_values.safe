@@ -1,0 +1,43 @@
+program default_values;
+
+import io;
+import std;
+
+const int A = 10;
+const int BASE = 2;
+
+// A default value sees the constants and the parameters before its own, not the body or the caller.
+int constant(int n = A) { int A = 3; return n; }
+int later(int n = BASE, int BASE = 3) { return n * 10 + BASE; }
+int own(int A = A) { return A; }
+int chain(int x, int y = x + 1, int z = x + y) { return x * 100 + y * 10 + z; }
+
+// It belongs to the called function, so its writes count there and nowhere else.
+int written(int m, int k = do { m = m + 2; m }, int j = m) { return m * 100 + k * 10 + j; }
+int element(list<int> l, int k = do { l[0] = 9; 1 }) { return l[0] + k; }
+int shared(list<int> l, list<int> m = l) { l[0] = 9; return m[0]; }
+string joined(string s, string t = s + "!") { s = s + "?"; return s + t; }
+
+// Any expression is allowed, also a call of the same function.
+int again(int n, int m = if (n > 0) then again(n - 1) else 0) decreases(n) { return n + m; }
+int chosen(int n, int m = case n of { 1: 10; _: n; }) { return n + m; }
+int scaled(int n, fn(int) -> int g = fn(int k) -> k * n) { return g(5); }
+int mixed(int n, string s = `v${n}`, list<int> l = [n, n]) { return std:len(s) + std:len(l) + l[0]; }
+int seen(int n = do { io:println("default"); 1 }, int m = n) { return n + m; }
+void nothing(int n, string s = std:str(n)) { io:println(s); }
+int one() { return 1; }
+
+int m = 5;
+int y = 6;
+string x = "caller";
+list<int> items = [1];
+
+io:println(`${constant()} ${later()} ${later(7)} ${later(7, 8)} ${own()} ${own(1)}`);
+io:println(`${chain(1)} ${chain(one())} ${chain(1, 5)} ${chain(m)} ${m} ${y} ${x}`);
+io:println(`${written(m)} ${written(m, 1)} ${m} ${element(items)} ${shared(items)} ${items} ${joined(x)} ${x}`);
+io:println(`${again(3)} ${chosen(1)} ${chosen(3)} ${scaled(2)} ${scaled(2, fn(int k) -> k)} ${mixed(12)}`);
+io:println(seen());
+io:println(seen(4));
+nothing(3);
+const list<int> all = [chain(1), chain(2), written(1)];
+io:println(all);

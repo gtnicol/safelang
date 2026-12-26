@@ -61,6 +61,10 @@ public class ConstantPool {
 
   /** Get string value at index */
   public String getString(final int index) {
+    if (index >= entries.size()) {
+      throw new BytecodeException(
+          "Expected string/name at pool index " + index + " but it is empty");
+    }
     final var entry = entries.get(index);
     if (entry instanceof StringEntry(String value1)) return value1;
     if (entry instanceof NameEntry(String value)) return value;

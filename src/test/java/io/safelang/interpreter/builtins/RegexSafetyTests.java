@@ -4,67 +4,51 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.safelang.interpreter.InterpreterException;
 import io.safelang.runtime.BuiltinExecutors;
+import io.safelang.runtime.Limits;
 import io.safelang.runtime.SAFEValue;
 import java.time.Duration;
 import java.util.List;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-/** Regex builtins must trap on catastrophic backtracking instead of hanging the host. */
+/** A regular expression takes time in proportion to the text, and stops at the limit of steps. */
 class RegexSafetyTests {
 
   private BuiltinExecutors executors;
-  private long savedBudget;
+  private Limits limits = Limits.defaults();
 
   @BeforeEach
   void setup() {
     executors = new BuiltinExecutors();
     StringBuiltins.register(executors);
-    savedBudget = StringBuiltins.MAX_REGEX_STEPS;
-  }
-
-  @AfterEach
-  void teardown() {
-    StringBuiltins.MAX_REGEX_STEPS = savedBudget;
   }
 
   private SAFEValue call(final String name, final SAFEValue... args) {
-    return executors.get(name).execute(List.of(args));
+    return limits.run(() -> executors.get(name).execute(List.of(args)));
   }
 
+  /** An engine that goes back to try other ways needs exponential time for this pattern. */
   @Test
-  void testCatastrophicMatchesTrapsQuickly() {
-    StringBuiltins.MAX_REGEX_STEPS = 1_000_000; // tight budget for the test
-    // (.*a){20} against a's ending in a non-'a' forces exponential backtracking in Java's engine,
-    // and the engine re-reads the input via charAt during the blowup — so the step budget trips.
-    final var bomb = "a".repeat(28) + "X";
+  void testNestedRepeatsAreFast() {
+    final var text = SAFEValue.ofString("a".repeat(28) + "X");
+    final var pattern = SAFEValue.ofString("(.*a){20}");
     assertTimeoutPreemptively(
         Duration.ofSeconds(5),
         () -> {
-          final var error =
-              assertThrows(
-                  InterpreterException.class,
-                  () -> call("matches", SAFEValue.ofString(bomb), SAFEValue.ofString("(.*a){20}")));
-          assertTrue(error.getMessage().contains("step budget"));
+          assertTrue(call("matches", text, pattern).asBoolean());
+          assertFalse(call("matches", text, SAFEValue.ofString("(.*a){20}$")).asBoolean());
+          assertEquals("xX", call("replaceall", text, pattern, SAFEValue.ofString("x")).asString());
         });
   }
 
   @Test
-  void testCatastrophicReplaceallTrapsQuickly() {
-    StringBuiltins.MAX_REGEX_STEPS = 1_000_000;
-    final var bomb = "a".repeat(28) + "X";
-    assertTimeoutPreemptively(
-        Duration.ofSeconds(5),
-        () ->
-            assertThrows(
-                InterpreterException.class,
-                () ->
-                    call(
-                        "replaceall",
-                        SAFEValue.ofString(bomb),
-                        SAFEValue.ofString("(.*a){20}"),
-                        SAFEValue.ofString("x"))));
+  void testStepLimit() {
+    limits = Limits.parse("steps=1000");
+    final var text = SAFEValue.ofString("a".repeat(2000));
+    final var pattern = SAFEValue.ofString("b");
+    final var error =
+        assertThrows(InterpreterException.class, () -> call("matches", text, pattern));
+    assertTrue(error.getMessage().contains("step budget"), error.getMessage());
   }
 
   @Test

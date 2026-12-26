@@ -1,0 +1,9 @@
+program closure_type;
+import io;
+int twice(int x) { return x * 2; }
+string result(fn(int) -> string twice, int x) { string text = twice(x); return text + "!"; }
+int argument(fn(string) -> int twice) { return twice("a"); }
+int none(fn() -> int twice) { return twice(); }
+io:println(result(fn(int y) -> "ab", 10));
+io:println(argument(fn(string y) -> 11));
+io:println(none(fn() -> 11));

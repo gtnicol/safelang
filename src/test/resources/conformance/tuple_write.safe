@@ -1,0 +1,10 @@
+program tuple_write;
+import io;
+
+void go() {
+  (int, list<int>) t = (1, [1, 2]);
+  t[0] = 9;
+  io:println(t[0]);
+}
+
+go();

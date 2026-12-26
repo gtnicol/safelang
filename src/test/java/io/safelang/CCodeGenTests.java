@@ -3,9 +3,13 @@ package io.safelang;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.safelang.analyzer.SemanticAnalyzer;
+import io.safelang.compiler.c.CBuildDriver;
 import io.safelang.compiler.c.CCodeGenerator;
 import io.safelang.parser.SAFEParser;
+import io.safelang.runtime.Capabilities;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.nio.file.attribute.FileTime;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Set;
@@ -14,9 +18,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
-/** Tests for C code generation (Audit Fix 10). */
+/** Tests for C code generation. */
 class CCodeGenTests {
+
+  @TempDir Path directory;
 
   private static String generate(final String source) {
     final var program = SAFEParser.parse(source);
@@ -41,6 +48,7 @@ class CCodeGenTests {
     final var analyzer = new SemanticAnalyzer(registry);
     analyzer.analyze(program);
     final var generator = new CCodeGenerator();
+    generator.setCapabilities(Capabilities.all());
     generator.setRegistry(registry);
     return generator.generate(program);
   }
@@ -66,13 +74,14 @@ class CCodeGenTests {
     final var analyzer = new SemanticAnalyzer(registry);
     analyzer.analyze(program);
     final var generator = new CCodeGenerator();
+    generator.setCapabilities(Capabilities.all());
     generator.setRegistry(registry);
     return generator.generate(program);
   }
 
   private static boolean gccAvailable() {
     try {
-      final var process = new ProcessBuilder("gcc", "--version").start();
+      final var process = new ProcessBuilder(CBuildDriver.resolveCompiler(), "--version").start();
       return process.waitFor(5, TimeUnit.SECONDS) && process.exitValue() == 0;
     } catch (Exception e) {
       return false;
@@ -86,17 +95,16 @@ class CCodeGenTests {
     try {
       final var cFile = directory.resolve("test.c");
       Files.writeString(cFile, code);
-      // Extract runtime headers (safe_runtime.h + its dependency safe_refcount.h)
-      for (final var name : new String[] {"safe_runtime.h", "safe_refcount.h"}) {
-        try (var stream = CCodeGenTests.class.getResourceAsStream("/" + name)) {
-          if (stream != null) {
-            Files.write(directory.resolve(name), stream.readAllBytes());
-          }
-        }
-      }
+      SafeMain.extractRuntime(directory);
       final var binary = directory.resolve("test_binary");
       final var compile =
-          new ProcessBuilder("gcc", "-O2", "-o", binary.toString(), cFile.toString(), "-lm")
+          new ProcessBuilder(
+                  CBuildDriver.resolveCompiler(),
+                  "-O2",
+                  "-o",
+                  binary.toString(),
+                  cFile.toString(),
+                  "-lm")
               .directory(directory.toFile())
               .redirectErrorStream(true)
               .start();
@@ -158,11 +166,11 @@ class CCodeGenTests {
                 }
                 """);
     assertTrue(code.contains("result ="));
-    assertTrue(code.contains("Postcondition failed"));
+    assertTrue(code.contains("Ensures contract failed for function: positive"));
   }
 
   @Test
-  void typeVariableMappedToVoidPointer() {
+  void typeVariableMappedToGeneric() {
     final var code =
         generate(
             """
@@ -171,7 +179,7 @@ class CCodeGenTests {
                     return x;
                 }
                 """);
-    assertTrue(code.contains("void*"));
+    assertTrue(code.contains("SAFEGeneric safe_user_identity(SAFEGeneric x)"));
     assertFalse(code.contains("?T"));
   }
 
@@ -284,9 +292,9 @@ class CCodeGenTests {
     assertTrue(code.contains(".tag == Color_Red"));
   }
 
-  // CB7: String interpolation uses strdup
+  // CB7: String interpolation copies its result out of the temporary buffer
   @Test
-  void interpolationUsesStrdup() {
+  void interpolationCopiesResult() {
     final var code =
         generate(
             """
@@ -294,11 +302,10 @@ class CCodeGenTests {
                 string name = "world";
                 string greeting = `hello ${name}`;
                 """);
-    assertTrue(code.contains("strdup("));
-    assertFalse(code.contains("(char*)__interp_buf__"));
+    assertTrue(code.contains("safe_builder_finish("));
   }
 
-  // Fix 4: For-loop over map generates key iteration
+  // For-loop over map generates key iteration
   @Test
   void forLoopOverMapGeneratesKeys() {
     final var code =
@@ -314,9 +321,9 @@ class CCodeGenTests {
     assertTrue(code.contains("safe_map_keys("));
   }
 
-  // ======================== Fix 9: Executable parity tests ========================
+  // ======================== Executable parity tests ========================
 
-  // Fix 7: Range literal with integers parses
+  // Range literal with integers parses
   @Test
   void rangeLiteralIntegers() {
     final var code =
@@ -669,7 +676,8 @@ class CCodeGenTests {
     final var result = compileAndRunWithStatus(source);
     assertNotEquals(0, result.exitCode(), "Expected contract failure exit status");
     assertTrue(
-        result.output().contains("Postcondition failed"), "Expected postcondition failure output");
+        result.output().contains("Ensures contract failed for function: f"),
+        "Expected postcondition failure output");
   }
 
   @Test
@@ -760,11 +768,11 @@ class CCodeGenTests {
                 collections:append(items, 4);
                 io:println(collections:size(items));
                 """);
-    // Should contain safe_list_append (builtin), not a self-recursive call
-    assertTrue(code.contains("safe_list_append"), "Expected safe_list_append builtin call");
+    // Should contain safe_list_extend (builtin), not a self-recursive call
+    assertTrue(code.contains("safe_list_extend("), "Expected safe_list_extend builtin call");
   }
 
-  // ======================== Audit Round 5 Tests ========================
+  // ======================== More code generation tests ========================
 
   @Test
   void listVariableElementBoxing() {
@@ -776,9 +784,9 @@ class CCodeGenTests {
                 string x = "hello";
                 list<string> items = [x];
                 """);
-    // String variable elements should be appended directly, not int64_t boxed
-    assertFalse(
-        code.contains("int64_t* __val__"), "String list element should not use int64_t boxing");
+    assertTrue(
+        code.contains("safe_list_push(__list__, (void*)(((char*)safe_retain(x))))"),
+        "Expected the string pointer itself, with a reference for the list");
   }
 
   @Test
@@ -796,9 +804,9 @@ class CCodeGenTests {
   }
 
   @Test
-  void typeofResolvesCorrectly() {
-    final var code =
-        generateMinimal(
+  void typeofResolvesCorrectly() throws Exception {
+    final var result =
+        compileAndRunWithStatus(
             """
                 program test;
                 import io;
@@ -806,8 +814,7 @@ class CCodeGenTests {
                 io:println(std:typeof(42));
                 io:println(std:typeof("hi"));
                 """);
-    assertTrue(code.contains("\"int\""), "Expected typeof(42) to resolve to \"int\"");
-    assertTrue(code.contains("\"string\""), "Expected typeof(\"hi\") to resolve to \"string\"");
+    assertEquals("int\nstring", result.output());
   }
 
   @Test
@@ -990,7 +997,7 @@ class CCodeGenTests {
   }
 
   @Test
-  void generatedMainCallsArenaFree() {
+  void generatedMainCollectsCycles() {
     final var code =
         generate(
             """
@@ -998,19 +1005,18 @@ class CCodeGenTests {
                 import io;
                 io:println("hello");
                 """);
-    assertTrue(code.contains("safe_arena_free()"), "Expected arena cleanup before return");
+    assertTrue(code.contains("safe_collect_cycles()"), "Expected a collection before return");
   }
 
   @Test
-  void listBoxingUsesArena() {
+  void testListScalarsNeedNoAllocation() {
     final var code =
-        generate(
+        generateMinimal(
             """
                 program test;
                 list<int> items = [1, 2, 3];
                 """);
-    assertTrue(code.contains("safe_arena_alloc"), "Expected arena allocation for boxing");
-    assertFalse(code.contains("malloc"), "Expected no malloc calls in generated code");
+    assertFalse(code.contains("alloc"), "Expected scalars to be stored in the list itself");
   }
 
   @Test
@@ -1065,33 +1071,25 @@ class CCodeGenTests {
                 }
                 """);
     assertTrue(
-        code.contains("(int64_t)(x)"), "Expected int64_t cast for float-to-int in decreases");
+        code.contains("safe_whole(safe_float_accept(x, \"std:integer\"))"),
+        "Expected a conversion for float-to-int in decreases");
     assertFalse(code.contains("safe_int_val(x)"), "Should not use safe_int_val for float argument");
   }
 
-  // ======================== Phase 2: C builtin parity ========================
+  // ======================== C builtin parity ========================
 
   /**
-   * Audit round 3 reproducer for Finding 2: a custom module that calls the unqualified file builtin
-   * {@code write(p, c)} from inside a function body. Before Phase 2, the C backend's
-   * CBuiltinResolver had no case for {@code write}/{@code appendfile}/{@code lines}, so
-   * CCallCompiler's fallback emitted the raw unmangled call {@code write(p, c)}, which collides
-   * with POSIX {@code <unistd.h>} {@code write(int, void*, size_t)} and gcc errors out with "too
-   * few arguments".
+   * A custom module that calls the unqualified file builtin {@code write(p, c)} from inside a
+   * function body. Before the fix, the C backend's CBuiltinResolver had no case for {@code
+   * write}/{@code appendfile}/{@code lines}, so CCallCompiler's fallback emitted the raw unmangled
+   * call {@code write(p, c)}, which collides with POSIX {@code <unistd.h>} {@code write(int, void*,
+   * size_t)} and gcc errors out with "too few arguments".
    */
   @Test
   void parityFileWriteFromCustomModule() throws Exception {
-    final var source =
-        """
-                program test;
-                import file;
-                file:write("/tmp/safe_phase2_write.txt", "phase2");
-                io:println(file:read("/tmp/safe_phase2_write.txt"));
-                import io;
-                """;
     // file:write goes through the SAFE wrapper in stdlib/file.safe which
-    // calls filesave (already handled), so this case isn't the audit
-    // reproduction. The reproduction is testing a CUSTOM module that
+    // calls filesave (already handled), so this case isn't the
+    // reproduction. The reproduction is a CUSTOM module that
     // directly references the unqualified `write` builtin name.
     // Run a simpler program here that confirms file:write works end-to-end
     // through the C backend (it always did, via the SAFE wrapper).
@@ -1101,17 +1099,17 @@ class CCodeGenTests {
                 program test;
                 import io;
                 import file;
-                file:write("/tmp/safe_phase2_write.txt", "phase2");
-                """);
+                file:write("%s", "phase2");
+                """
+                .formatted(directory.resolve("written.txt")));
     assertEquals("", output);
   }
 
   /**
    * Source-grep parity check: every builtin registered in {@link
    * io.safelang.runtime.BuiltinRegistry} must have a {@code case "name":} branch in {@code
-   * CBuiltinResolver}. This catches the structural drift that allowed Finding 2 to survive:
-   * registry says yes, resolver says no, fallback emits raw {@code name(args)} and collides with
-   * libc.
+   * CBuiltinResolver}. This catches the structural drift behind such errors: registry says yes,
+   * resolver says no, fallback emits raw {@code name(args)} and collides with libc.
    *
    * <p>The test reads {@code CBuiltinResolver.java} from the source tree and matches every {@code
    * case "..."} string against {@link io.safelang.runtime.BuiltinRegistry#all()}. Builtins in the
@@ -1124,7 +1122,7 @@ class CCodeGenTests {
     // Add an entry here only with a comment justifying the gap.
     final var gaps =
         Set.<String>of(
-            // (none — every registered builtin must have a resolver case)
+            "typeof" // CGenerics gives the result for every type
             );
 
     final var path = Path.of("src/main/java/io/safelang/compiler/c/CBuiltinResolver.java");
@@ -1151,11 +1149,11 @@ class CCodeGenTests {
         "CBuiltinResolver is missing case branches for registered builtins: " + missing);
   }
 
-  // ========== Phase 5 (fourth-round audit): C host globals at runtime ==========
+  // ========== C host globals at runtime ==========
 
   @Test
   void cBackendOsReflectsRuntime() throws Exception {
-    // Compile + run a program that prints OS and ARCH. Before this phase, CCodeGenerator
+    // Compile + run a program that prints OS and ARCH. Before the fix, CCodeGenerator
     // baked System.getProperty("os.name") into the generated C as a string literal at codegen
     // time — a Linux-compiled binary would report "Linux" even on macOS. Now the generated
     // C uses #define macros that expand to runtime helpers calling uname(3), so the output
@@ -1181,8 +1179,8 @@ class CCodeGenTests {
   @Test
   void cBackendDoesNotBakeHostStringLiterals() {
     // The generated C must NOT contain a string literal that embeds the build host's OS
-    // name under System.getProperty. Verify the emitted code uses the runtime helper
-    // macros instead.
+    // name under System.getProperty. Verify the emitted code calls the runtime helper
+    // instead.
     final var source =
         """
                 program test;
@@ -1191,8 +1189,8 @@ class CCodeGenTests {
                 """;
     final var code = generateMinimal(source);
     assertTrue(
-        code.contains("#define OS safe_os()"),
-        "expected `#define OS safe_os()` macro in generated C; got:\n" + code);
+        code.contains("OS = safe_os();"),
+        "expected `OS = safe_os();` in generated C; got:\n" + code);
     assertFalse(
         code.contains("const char* OS = \""),
         "generated C still bakes OS as a string literal:\n" + code);
@@ -1256,7 +1254,7 @@ class CCodeGenTests {
 
   @Test
   void parityHeapArgToFunctionWithDefault() throws Exception {
-    // Step 5 regression: a BORROWED heap arg passed to a function that also has a default parameter
+    // A BORROWED heap arg passed to a function that also has a default parameter
     // goes through the default-padding path; the callee releases every heap param at exit, so the
     // caller must retain the borrowed arg there too — otherwise it is freed and the later use is a
     // use-after-free.
@@ -1279,7 +1277,7 @@ class CCodeGenTests {
 
   @Test
   void parityFreshHeapArgToStoringFunction() throws Exception {
-    // Step 5 regression: a FRESH heap value passed to a function that STORES it into a map (which
+    // A FRESH heap value passed to a function that STORES it into a map (which
     // retains on insert) must survive the callee's param-release; and the empty map literal in the
     // struct field must be TYPED so the store retains. Reading it back after 100 iterations
     // exercises
@@ -1309,4 +1307,25 @@ class CCodeGenTests {
   }
 
   private record RunResult(int exitCode, String output) {}
+
+  /** A program that is built at the same time in the same folder may be reading these files. */
+  @Test
+  void testRuntimeFilesAreReplacedAsAWhole() throws Exception {
+    final var header = directory.resolve("safe_runtime.h");
+    final var old = "older version ".repeat(10_000);
+    Files.writeString(header, old);
+    try (var reader = Files.newInputStream(header)) {
+      final var start = new String(reader.readNBytes(10), StandardCharsets.UTF_8);
+      SafeMain.extractRuntime(directory);
+      assertEquals(old, start + new String(reader.readAllBytes(), StandardCharsets.UTF_8));
+    }
+    assertTrue(Files.readString(header).contains("safe_retain"));
+    final var time = FileTime.fromMillis(0);
+    Files.setLastModifiedTime(header, time);
+    SafeMain.extractRuntime(directory);
+    assertEquals(time, Files.getLastModifiedTime(header), "a file with the same content stays");
+    try (var files = Files.list(directory)) {
+      assertTrue(files.allMatch(file -> file.toString().endsWith(".h")));
+    }
+  }
 }

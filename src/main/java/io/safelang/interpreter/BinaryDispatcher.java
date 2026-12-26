@@ -67,7 +67,8 @@ public final class BinaryDispatcher {
       }
       case SAFEValue.MapValue map -> SAFEValue.ofBoolean(map.asMap().containsKey(left));
       case SAFEValue.SetValue set -> SAFEValue.ofBoolean(set.asSet().contains(left));
-      case SAFEValue.StringValue(String s) -> SAFEValue.ofBoolean(s.contains(left.asString()));
+      case SAFEValue.StringValue text ->
+          SAFEValue.ofBoolean(text.value().contains(left.asString()));
       default ->
           throw new InterpreterException(
               "'in' operator requires list, map, set, or string on right side");

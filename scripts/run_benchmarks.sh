@@ -59,8 +59,7 @@ extract() {
   '
 }
 
-# Parse "safe: arena peak = NNN bytes" or "safe: wasm heap peak = NNN bytes"
-# out of the captured program output (native: stderr destructor; WASM: safe_heap_report).
+# Parse "safe: wasm heap peak = NNN bytes" out of the captured program output (safe_heap_report).
 extract_peak() {
   text="$1"
   echo "$text" | awk '
@@ -284,6 +283,6 @@ awk -F'\t' '
 
 echo
 echo "Legend: w/r = write/read in ms. peak/rss = heap high-water / RSS in MB."
-echo "        peak tracks SAFE allocator growth (arena or bump heap);"
+echo "        peak tracks SAFE allocator growth (bump heap, WASM only);"
 echo "        rss tracks OS-level resident memory for the whole process."
 echo "        '-' = skipped or unavailable. 'FAIL' = runtime error."

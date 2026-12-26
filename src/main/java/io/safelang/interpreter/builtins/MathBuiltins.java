@@ -11,20 +11,22 @@ public final class MathBuiltins {
   private MathBuiltins() {}
 
   public static void register(final BuiltinExecutors executors, final Random[] random) {
-    operator(executors, "sqrt", Math::sqrt);
-    operator(executors, "log", Math::log);
-    operator(executors, "sin", Math::sin);
-    operator(executors, "cos", Math::cos);
-    operator(executors, "tan", Math::tan);
-    operator(executors, "asin", Math::asin);
-    operator(executors, "acos", Math::acos);
-    operator(executors, "atan", Math::atan);
-    operator(executors, "exp", Math::exp);
-    operator(executors, "log10", Math::log10);
+    // StrictMath gives the same digits on every machine and in the runtimes for C and Wasm.
+    operator(executors, "sqrt", StrictMath::sqrt);
+    operator(executors, "log", StrictMath::log);
+    operator(executors, "sin", StrictMath::sin);
+    operator(executors, "cos", StrictMath::cos);
+    operator(executors, "tan", StrictMath::tan);
+    operator(executors, "asin", StrictMath::asin);
+    operator(executors, "acos", StrictMath::acos);
+    operator(executors, "atan", StrictMath::atan);
+    operator(executors, "exp", StrictMath::exp);
+    operator(executors, "log10", StrictMath::log10);
 
     executors.register(
         "pow",
-        args -> SAFEValue.ofFloat(Math.pow(args.getFirst().asFloat(), args.get(1).asFloat())));
+        args ->
+            SAFEValue.ofFloat(StrictMath.pow(args.getFirst().asFloat(), args.get(1).asFloat())));
 
     executors.register(
         "abs",
@@ -71,7 +73,8 @@ public final class MathBuiltins {
 
     executors.register(
         "atan2",
-        args -> SAFEValue.ofFloat(Math.atan2(args.getFirst().asFloat(), args.get(1).asFloat())));
+        args ->
+            SAFEValue.ofFloat(StrictMath.atan2(args.getFirst().asFloat(), args.get(1).asFloat())));
 
     // B2 — Random
     executors.register("rand", args -> SAFEValue.ofFloat(random[0].nextDouble()));

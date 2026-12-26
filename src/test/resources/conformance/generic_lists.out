@@ -1,0 +1,40 @@
+[1, 1, 2, 2]
+[1.5, 1.5]
+[a, a, b, b]
+[true, true, false, false]
+[[1], [1], [2, 3], [2, 3]]
+[Point { x: 2, name: b }, Point { x: 2, name: b }, Point { x: 1, name: a }, Point { x: 1, name: a }]
+[(1, a), (1, a), (2, b), (2, b)]
+[1, 9, 3]
+[1, 2, 3]
+[z, b]
+[Point { x: 0, name: new }, Point { x: 1, name: a }]
+[Point { x: 2, name: b }, Point { x: 1, name: a }]
+[[x, x], [x, x]]
+[[1.5, 1.5], [1.5, 1.5]]
+[[0, 5], [0, 0]]
+[[0, 0], [0, 0]]
+7
+3
+none
+a
+b
+true
+false
+true
+true
+[(0, a), (1, b)]
+[(0, Point { x: 2, name: b }), (1, Point { x: 1, name: a })]
+3
+[Point { x: 1, name: a }, Point { x: 2, name: b }]
+[a, b, b]
+[1, 2, 2]
+true
+true
+[a, b]
+[1, 2, 3]
+[Point { x: 1, name: a }, Point { x: 2, name: b }]
+[a, a, b, b]
+[w, w, end]
+[0.5, 1.5]
+[[[[[[[1]]]]]]]

@@ -4,12 +4,17 @@ import io.safelang.ast.ProgramNode;
 import io.safelang.bytecode.BytecodeVM;
 import io.safelang.compiler.bytecode.BytecodeCompiler;
 import io.safelang.interpreter.Interpreter;
+import io.safelang.runtime.Capabilities;
+import io.safelang.runtime.HostPolicy;
 import java.io.StringWriter;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
 public final class TestHelper {
+
+  /** Modules that only tests import. */
+  static final List<Path> MODULES = List.of(Path.of("src/test/resources/modules"));
 
   private TestHelper() {}
 
@@ -21,15 +26,28 @@ public final class TestHelper {
     final var options =
         SafeFrontend.Options.defaults()
             .withSource(Path.of("stdlib/io.safe"))
-            .withPreloads(SafeFrontend.stdlibModules(), true);
+            .withPreloads(SafeFrontend.stdlibModules(), true)
+            .withModulePath(MODULES);
     final var result = SafeFrontend.bootstrap(source, options);
     return new Loaded(result.program(), result.registry());
   }
 
+  /** What the last program of this thread has printed, even if it stopped with an error. */
+  private static final ThreadLocal<StringWriter> PRINTED = new ThreadLocal<>();
+
+  static String printed() {
+    return PRINTED.get().toString();
+  }
+
+  private static StringWriter capture() {
+    PRINTED.set(new StringWriter());
+    return PRINTED.get();
+  }
+
   public static String run(final String source) {
-    final var capture = new StringWriter();
+    final var capture = capture();
     final var loaded = load(source);
-    final var interpreter = new Interpreter();
+    final var interpreter = new Interpreter(List.of(), HostPolicy.trusted());
     interpreter.setRegistry(loaded.registry());
     interpreter.setOutput(capture);
     interpreter.interpret(loaded.program());
@@ -37,12 +55,12 @@ public final class TestHelper {
   }
 
   public static String bytecode(final String source) {
-    final var capture = new StringWriter();
+    final var capture = capture();
     final var loaded = load(source);
     final var compiler = new BytecodeCompiler();
     compiler.setRegistry(loaded.registry());
     final var compiled = compiler.compile(loaded.program());
-    final var vm = new BytecodeVM(compiled);
+    final var vm = new BytecodeVM(compiled, List.of(), HostPolicy.trusted());
     vm.setOutput(capture);
     vm.execute();
     return capture.toString().stripTrailing();
@@ -52,8 +70,11 @@ public final class TestHelper {
     final var loaded = load(source);
     final var bytes =
         io.safelang.compiler.jvm.JvmBackend.classBytes(
-            loaded.program(), loaded.registry(), "io/safelang/generated/Program");
-    final var capture = new StringWriter();
+            loaded.program(),
+            loaded.registry(),
+            "io/safelang/generated/Program",
+            Capabilities.all());
+    final var capture = capture();
     io.safelang.compiler.jvm.JvmRuntime.setOutput(capture);
     try {
       final var generated = new BytesLoader().define("io.safelang.generated.Program", bytes);
@@ -116,8 +137,8 @@ public final class TestHelper {
   /**
    * Run a strict-mode analysis with caller-supplied module sources. The variadic args are
    * alternating ({@code moduleName}, {@code moduleSource}) pairs registered before the main program
-   * is analyzed. Used by StrictModeTests to reproduce the audit's cross-module strict propagation
-   * cases without depending on the on-disk stdlib.
+   * is analyzed. Used by StrictModeTests to reproduce cross-module strict propagation cases without
+   * depending on the on-disk stdlib.
    */
   public static void runStrict(final String main, final String... moduleArgs) {
     final var registry = new ModuleRegistry();

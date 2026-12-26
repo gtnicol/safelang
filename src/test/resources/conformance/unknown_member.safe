@@ -1,0 +1,4 @@
+program test;
+import io;
+import tree;
+io:println(tree:Leaf);

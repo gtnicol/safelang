@@ -1,0 +1,20 @@
+program constant_order;
+import io;
+
+const fn(int) -> int LATER = fn(int x) -> add(x);
+const int D = 4;
+const int USED = LATER(1);
+
+int add(int n) { return n + D; }
+
+int hidden(int n) { const int LAST = 2; return n + LAST; }
+
+const int FIRST = hidden(1);
+const int LAST = 10;
+
+int fallback(int n = LAST) { return n; }
+
+int shadows() { const int LAST = 3; return fallback() + LAST; }
+
+io:println(USED + FIRST + LAST);
+io:println(shadows());

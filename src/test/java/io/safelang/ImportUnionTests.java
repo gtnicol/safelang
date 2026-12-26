@@ -5,12 +5,12 @@ import static org.junit.jupiter.api.Assertions.*;
 import org.junit.jupiter.api.Test;
 
 /**
- * Phase 1 (fourth-round audit) regression tests for additive selective imports.
+ * Regression tests for additive selective imports.
  *
- * <p>Before this phase, the overwrite pattern `selective.put(module, symbols)` dropped any prior
- * set, so {@code import math { PI }; import math { sqrt };} rejected {@code math.PI}. The fix
- * unions selective imports and lets any non-selective import grant full access (absorbing
- * subsequent selective imports of the same module).
+ * <p>Before the fix, the overwrite pattern `selective.put(module, symbols)` dropped any prior set,
+ * so {@code import math { PI }; import math { sqrt };} rejected {@code math.PI}. The fix unions
+ * selective imports and lets any non-selective import grant full access (absorbing subsequent
+ * selective imports of the same module).
  */
 class ImportUnionTests {
 

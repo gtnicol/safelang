@@ -1,77 +1,110 @@
 package io.safelang.analyzer;
 
+import io.safelang.ModuleRegistry;
 import io.safelang.ast.*;
 import io.safelang.runtime.BuiltinRegistry;
 import java.util.*;
 
 /**
- * Heuristic static termination analysis for recursive functions — the compile-time half of SAFE's
- * two-tier termination model. The runtime half is the {@code decreases(expr)} clause, enforced by
- * every backend (interpreter, bytecode VM, native C, WebAssembly) on every recursive call.
+ * Checks at compile time that recursion ends. This is one half of the termination model of SAFE.
+ * The other half is the {@code decreases(expr)} clause, which every target checks on each call.
  *
- * <p>This pass is intentionally heuristic. Recursive functions that cannot be statically proven
- * structurally or numerically decreasing must declare an explicit {@code decreases(expr)} clause,
- * which is then checked at runtime. Functions that are neither statically provable nor carry a
- * {@code decreases} clause are rejected at compile time, so a SAFE program that type-checks always
- * has a termination story for every recursive function — either static or runtime.
- *
- * <p>Static checks performed:
+ * <p>Functions that call each other in a cycle are checked together. A function needs a clause
+ * unless one of these holds:
  *
  * <ul>
- *   <li><b>Structural recursion</b> on recursive enum types: at least one argument must be a strict
- *       sub-component (bound via case/of pattern matching) at each recursive call site.
- *   <li><b>Numeric decrease</b>: for int/uint parameters, at least one argument must decrease
- *       (subtraction by positive literal, division by &gt;1, right shift). Other arguments are not
- *       tracked and may grow.
- *   <li><b>Base case detection</b>: syntactic check that at least one non-recursive branch exists
- *       in a conditional (if/case). Recursive calls in conditions and guards are detected.
- *   <li><b>Mutual recursion</b>: SCC detection via Tarjan's algorithm; each cycle is checked as a
- *       group for structural decrease.
- *   <li><b>Explicit measures</b>: {@code decreases(expr)} clauses bypass the static check and are
- *       enforced at runtime. The expression must be {@code int} or {@code uint}, non-negative, and
- *       strictly decreasing across recursive calls; any backend traps otherwise.
+ *   <li><b>Structural recursion</b>: every call passes parameters of a recursive enum type or parts
+ *       of them that a pattern has bound. No two arguments overlap, and every cycle passes a
+ *       smaller part, so the total size shrinks.
+ *   <li><b>Numeric recursion</b>: the function calls only itself, and {@link NumericRecursion}
+ *       proves that it ends.
  * </ul>
  *
- * <p><b>Known limitations of the static pass:</b> base case detection is syntactic only (not
- * path-sensitive); non-decreasing arguments are not tracked; a single decreasing argument suffices
- * even when others grow without bound. Programs that need stronger guarantees should rely on the
- * runtime {@code decreases} mechanism, which is exact and backend-uniform.
+ * <p>The call graph includes calls in contracts, default values, {@code decreases} expressions and
+ * constants that hold functions. {@link FunctionCycles} covers functions that reach themselves
+ * through other values. Code that is not understood is rejected, never accepted.
  */
 class TerminationChecker {
 
+  private static final Set<String> PLAIN =
+      Set.of("int", "uint", "float", "string", "boolean", "bytes");
+
+  /** Marks a variable that says nothing about the size of its value. */
+  private static final Part HIDDEN = new Part(null, null, false);
+
+  private final ModuleRegistry registry;
   private final Map<String, FunctionDeclarationNode> functions;
   private final Map<String, EnumDeclarationNode> enums;
   private final Map<String, EnumDeclarationNode> recursive;
   private final boolean module;
   private final Set<String> nonStrict = new HashSet<>();
-  private final Map<String, ASTNode> constants = new HashMap<>();
-  private Map<String, String> aliases = new HashMap<>();
+  private final Map<String, ASTNode> constants;
+  private final Map<String, VariableDeclarationNode> holders = new HashMap<>();
+  private Map<String, ASTNode> visible = Map.of();
+  private Set<String> changed = Set.of();
 
   TerminationChecker(
+      final ModuleRegistry registry,
       final Map<String, FunctionDeclarationNode> functions,
       final Map<String, EnumDeclarationNode> enums,
       final boolean module) {
-    this(functions, enums, module, List.of());
+    this(registry, functions, enums, module, List.of());
   }
 
   TerminationChecker(
+      final ModuleRegistry registry,
       final Map<String, FunctionDeclarationNode> functions,
       final Map<String, EnumDeclarationNode> enums,
       final boolean module,
       final List<ASTNode> statements) {
+    this.registry = registry;
     this.functions = functions;
     this.enums = enums;
     this.module = module;
     this.recursive = new HashMap<>();
     detect();
-    scan(statements);
+    constants = local(statements);
+    for (final var node : statements) {
+      if (node instanceof VariableDeclarationNode variable
+          && variable.isConstant()
+          && variable.hasInitializer()
+          && !PLAIN.contains(variable.type().name())) {
+        holders.put(variable.name(), variable);
+      }
+    }
   }
 
   void check() {
-    Map<String, Set<String>> graph = graph();
+    final var graph = graph();
+    clauses(graph);
     final var groups = RecursionCycleDetector.cycles(graph);
     for (final var group : groups) {
       check(group);
+    }
+  }
+
+  /** Rejects a {@code decreases} expression that needs the function it belongs to. */
+  private void clauses(final Map<String, Set<String>> graph) {
+    for (final var function : functions.values()) {
+      if (!function.hasDecreases()) continue;
+      final var reached = new HashSet<String>();
+      collect(function.decreases(), reached, new HashMap<>());
+      final var open = new ArrayDeque<>(reached);
+      while (!open.isEmpty()) {
+        for (final var next : graph.getOrDefault(open.pop(), Set.of())) {
+          if (reached.add(next)) open.push(next);
+        }
+      }
+      if (reached.contains(function.name())) {
+        error(
+            "The decreases expression of function '"
+                + function.name()
+                + "' calls '"
+                + function.name()
+                + "' again, directly or through another function. Use an expression that does not"
+                + " need this function",
+            function);
+      }
     }
   }
 
@@ -113,6 +146,7 @@ class TerminationChecker {
       // Scan requires/ensures contracts
       if (function.hasRequires()) collect(function.requires(), targets, aliases);
       if (function.hasEnsures()) collect(function.ensures(), targets, aliases);
+      if (function.hasDecreases()) collect(function.decreases(), targets, aliases);
       for (final var node : function.body()) {
         collect(node, targets, aliases);
       }
@@ -127,6 +161,19 @@ class TerminationChecker {
     new CallEdgeCollector(targets, aliases).walk(node);
   }
 
+  /** The constants that {@code function} reads and that lead back into {@code group}. */
+  private Set<String> holding(final FunctionDeclarationNode function, final Set<String> group) {
+    final var names = new TreeSet<String>();
+    final var collector = new CallEdgeCollector(new HashSet<>(), new HashMap<>());
+    collector.walk(function);
+    for (final var name : collector.constants) {
+      final var targets = new HashSet<String>();
+      collect(holders.get(name).initializer(), targets, new HashMap<>());
+      if (!Collections.disjoint(targets, group)) names.add(name);
+    }
+    return names;
+  }
+
   /**
    * Full-tree visitor that records call edges and function-reference identifiers into {@code
    * targets}, and tracks variable→function aliases in {@code aliases}. Inherits structural
@@ -137,6 +184,7 @@ class TerminationChecker {
 
     private final Set<String> targets;
     private final Map<String, String> tracked;
+    private final Set<String> constants = new HashSet<>();
 
     CallEdgeCollector(final Set<String> targets, final Map<String, String> tracked) {
       this.targets = targets;
@@ -148,24 +196,30 @@ class TerminationChecker {
       node.accept(this);
     }
 
+    /** A constant that holds a function leads to everything that its value can call. */
+    private void constant(final String name) {
+      final var holder = holders.get(name);
+      if (holder != null && constants.add(name)) walk(holder.initializer());
+    }
+
     @Override
     public Void visitVariableReference(final VariableReferenceNode reference) {
-      if (!reference.hasPrefix()
-          && reference.parts().size() == 1
-          && functions.containsKey(reference.parts().get(0))) {
-        targets.add(reference.parts().get(0));
-      }
+      if (reference.hasPrefix()) return null;
+      final var name = reference.parts().get(0);
+      if (reference.parts().size() == 1 && functions.containsKey(name)) targets.add(name);
+      constant(name);
       return null;
     }
 
     @Override
     public Void visitFunctionCall(final FunctionCallNode call) {
       final var name = call.hasPrefix() ? null : call.name();
-      if (name != null && functions.containsKey(name)) {
+      if (name != null && functions.containsKey(name) && !registry.isClosure(call)) {
         targets.add(name);
       } else if (name != null && tracked.containsKey(name)) {
         targets.add(tracked.get(name));
       }
+      if (registry.isClosure(call)) constant(name);
       return super.visitFunctionCall(call);
     }
 
@@ -202,7 +256,16 @@ class TerminationChecker {
 
     for (final var name : group) {
       final var function = functions.get(name);
-      aliases = new HashMap<>();
+      final var holding = holding(function, group);
+      if (!function.hasDecreases() && !holding.isEmpty()) {
+        error(
+            "Function '"
+                + name
+                + "' may call itself through the constant '"
+                + holding.iterator().next()
+                + "'. Add a decreases clause",
+            function);
+      }
       final var params = new ArrayList<ParameterNode>();
       for (final var parameter : function.parameters()) {
         if (recursive.containsKey(parameter.type().name())) {
@@ -228,7 +291,12 @@ class TerminationChecker {
         continue;
       }
 
-      final var components = new HashMap<String, String>();
+      // The runtime checks the clause on every call, so the calls need no proof.
+      if (function.hasDecreases()) continue;
+
+      changed = Writes.of(function.code());
+      changed.addAll(Declarations.unbound(function.code()));
+      final var components = new HashMap<String, Part>();
       // Walk default parameter values
       for (final var parameter : function.parameters()) {
         if (parameter.hasDefault()) {
@@ -361,7 +429,7 @@ class TerminationChecker {
       final Set<String> group,
       final List<ParameterNode> all,
       final List<ParameterNode> params,
-      final Map<String, String> components) {
+      final Map<String, Part> components) {
     if (node == null) return;
     new RecursionWalker(caller, group, all, params, components).walk(node);
   }
@@ -378,14 +446,14 @@ class TerminationChecker {
     private final Set<String> group;
     private final List<ParameterNode> all;
     private final List<ParameterNode> params;
-    private Map<String, String> components;
+    private Map<String, Part> components;
 
     RecursionWalker(
         final String caller,
         final Set<String> group,
         final List<ParameterNode> all,
         final List<ParameterNode> params,
-        final Map<String, String> components) {
+        final Map<String, Part> components) {
       this.caller = caller;
       this.group = group;
       this.all = all;
@@ -406,19 +474,15 @@ class TerminationChecker {
     }
 
     @Override
-    public Void visitVariableDeclaration(final VariableDeclarationNode declaration) {
-      if (declaration.hasInitializer()) {
-        walk(declaration.initializer());
-        track(declaration.name(), declaration.initializer(), group);
-      }
-      return null;
-    }
-
-    @Override
-    public Void visitAssignment(final AssignmentNode assignment) {
-      walk(assignment.value());
-      if (assignment.parts().size() == 1) {
-        track(assignment.parts().get(0), assignment.value(), group);
+    public Void visitVariableReference(final VariableReferenceNode reference) {
+      final var name = name(reference);
+      if (name != null && group.contains(name) && !functions.get(name).hasDecreases()) {
+        error(
+            "Function '"
+                + name
+                + "' is used as a value inside its own recursion, so its calls cannot be proven to"
+                + " decrease. Call it directly, or add a decreases clause",
+            reference);
       }
       return null;
     }
@@ -444,56 +508,24 @@ class TerminationChecker {
       final Set<String> group,
       final List<ParameterNode> all,
       final List<ParameterNode> params,
-      final Map<String, String> components) {
+      final Map<String, Part> components) {
     for (final var argument : call.arguments()) {
       walk(argument, caller, group, all, params, components);
     }
 
     final var target = resolve(call, group);
-    if (target == null) {
+    if (target == null || functions.get(target).hasDecreases()) {
       return;
     }
 
     verify(call, target, caller, all, params, components);
   }
 
-  private void track(final String alias, final ASTNode value, final Set<String> group) {
-    final var target = target(value, group);
-    if (target != null) {
-      aliases.put(alias, target);
-    } else {
-      aliases.remove(alias);
-    }
-  }
-
-  private String target(final ASTNode value, final Set<String> group) {
-    if (!(value instanceof VariableReferenceNode reference)
-        || reference.hasPrefix()
-        || reference.parts().size() != 1) {
-      return null;
-    }
-
-    final var name = reference.parts().get(0);
-    if (group.contains(name)) {
-      return name;
-    }
-
-    final var aliased = aliases.get(name);
-    if (aliased != null && group.contains(aliased)) {
-      return aliased;
-    }
-    return null;
-  }
-
   private String resolve(final FunctionCallNode call, final Set<String> group) {
     if (call.hasPrefix()) {
       return null;
     }
-    if (group.contains(call.name())) {
-      return call.name();
-    }
-    final var aliased = aliases.get(call.name());
-    return aliased != null && group.contains(aliased) ? aliased : null;
+    return group.contains(call.name()) && !registry.isClosure(call) ? call.name() : null;
   }
 
   private void branch(
@@ -503,49 +535,26 @@ class TerminationChecker {
       final Set<String> group,
       final List<ParameterNode> all,
       final List<ParameterNode> params,
-      final Map<String, String> components) {
-    if (!(branch.pattern() instanceof EnumPatternNode pattern)) {
-      walk(branch.result(), caller, group, all, params, components);
-      return;
-    }
-
-    final var name = name(subject);
-    if (name == null) {
-      walk(branch.result(), caller, group, all, params, components);
-      return;
-    }
-
-    String enumType = null;
-    for (final var parameter : params) {
-      if (parameter.name().equals(name)) {
-        enumType = parameter.type().name();
-        break;
-      }
-    }
-    if (enumType == null) {
-      enumType = components.get(name);
-    }
-
-    if (enumType == null || !recursive.containsKey(enumType)) {
-      walk(branch.result(), caller, group, all, params, components);
-      return;
-    }
-
-    final var variant = variant(enumType, pattern.variant());
-    if (variant == null || !pattern.hasBindings()) {
-      walk(branch.result(), caller, group, all, params, components);
-      return;
-    }
-
+      final Map<String, Part> components) {
     final var extended = new HashMap<>(components);
-    final var bindings = pattern.bindings();
-    final var fields = variant.fields();
-    for (int i = 0; i < bindings.size() && i < fields.size(); i++) {
-      if (fields.get(i).name().equals(enumType)) {
-        extended.put(bindings.get(i), enumType);
+    if (branch.pattern() instanceof EnumPatternNode pattern) {
+      final var whole = part(name(subject), all, components);
+      final var variant = whole != null ? variant(whole.type(), pattern.variant()) : null;
+      final var bindings = pattern.bindings();
+      for (int i = 0; i < bindings.size(); i++) {
+        final var smaller =
+            variant != null
+                && i < variant.fields().size()
+                && variant.fields().get(i).name().equals(whole.type());
+        // A binding that proves nothing still hides an outer variable of the same name.
+        extended.put(
+            bindings.get(i),
+            smaller
+                ? new Part(whole.type(), whole.path() + "/" + pattern.variant() + "." + i, true)
+                : HIDDEN);
       }
     }
-
+    if (branch.hasGuard()) walk(branch.guard(), caller, group, all, params, extended);
     walk(branch.result(), caller, group, all, params, extended);
   }
 
@@ -555,7 +564,7 @@ class TerminationChecker {
       final String caller,
       final List<ParameterNode> all,
       final List<ParameterNode> params,
-      final Map<String, String> components) {
+      final Map<String, Part> components) {
     final var target = functions.get(callee);
     final var arguments = call.arguments();
 
@@ -571,35 +580,48 @@ class TerminationChecker {
     }
 
     boolean strict = false;
+    final var passed = new ArrayList<Part>();
     for (final var parameter : targets) {
       final int position = target.parameters().indexOf(parameter);
-      if (position < 0 || position >= arguments.size()) {
-        continue;
+      if (position >= arguments.size()) {
+        error(
+            "Recursive call to '"
+                + call.name()
+                + "' uses the default value of parameter '"
+                + parameter.name()
+                + "', which may be larger than the current value. Pass the argument, or add a"
+                + " decreases clause",
+            call);
       }
 
-      final var argument = arguments.get(position);
-      final var name = name(argument);
-
-      if (name != null
-          && components.containsKey(name)
-          && components.get(name).equals(parameter.type().name())) {
-        strict = true;
-        continue;
+      final var name = name(arguments.get(position));
+      final var part = part(name, all, components);
+      if (part == null || !parameter.type().name().equals(part.type())) {
+        final var reason =
+            name != null && (changed.contains(name) || components.get(name) == HIDDEN)
+                ? ". Here '" + name + "' is changed or hidden by another variable"
+                : "";
+        error(
+            "Recursive call to '"
+                + call.name()
+                + "' does not structurally decrease. Argument for parameter '"
+                + parameter.name()
+                + "' (type "
+                + parameter.type().name()
+                + ") must be a pattern-bound sub-component or parameter"
+                + reason,
+            call);
       }
-
-      if (name != null && isCallerParam(name, parameter.type().name(), all)) {
-        continue;
+      if (passed.stream().anyMatch(part::overlaps)) {
+        error(
+            "Recursive call to '"
+                + call.name()
+                + "' passes two arguments that contain the same part of a parameter, so together they"
+                + " may grow. Add a decreases clause",
+            call);
       }
-
-      final var message =
-          "Recursive call to '"
-              + call.name()
-              + "' does not structurally decrease. Argument for parameter '"
-              + parameter.name()
-              + "' (type "
-              + parameter.type().name()
-              + ") must be a pattern-bound sub-component or parameter";
-      error(message, call);
+      passed.add(part);
+      strict |= part.smaller();
     }
 
     if (!strict) {
@@ -607,14 +629,29 @@ class TerminationChecker {
     }
   }
 
-  private boolean isCallerParam(
-      final String name, final String type, final List<ParameterNode> all) {
+  /** What {@code name} holds: a parameter, a smaller part of one, or null for anything else. */
+  private Part part(
+      final String name, final List<ParameterNode> all, final Map<String, Part> components) {
+    if (name == null || changed.contains(name)) return null;
+    final var known = components.get(name);
+    if (known != null) return known == HIDDEN ? null : known;
     for (final var parameter : all) {
-      if (parameter.name().equals(name) && parameter.type().name().equals(type)) {
-        return true;
-      }
+      if (parameter.name().equals(name)) return new Part(parameter.type().name(), name, false);
     }
-    return false;
+    return null;
+  }
+
+  /**
+   * A parameter of the enum {@code type}, or a smaller part of it. The {@code path} starts with the
+   * parameter and adds the variant and field of every match on the way to the part.
+   */
+  private record Part(String type, String path, boolean smaller) {
+
+    boolean overlaps(final Part other) {
+      final var left = path + "/";
+      final var right = other.path + "/";
+      return left.startsWith(right) || right.startsWith(left);
+    }
   }
 
   private EnumVariantNode variant(final String name, final String label) {
@@ -641,8 +678,7 @@ class TerminationChecker {
   }
 
   private void arithmetic(final String name, final FunctionDeclarationNode function) {
-    // Collect constants from function body for constant propagation
-    scan(function.body());
+    visible = literals(function);
 
     // In module context, skip functions that merely delegate to a same-named builtin
     // (e.g., sqrt(x) { return sqrt(x); }) — these are not true self-recursion
@@ -682,266 +718,90 @@ class TerminationChecker {
     }
     if (calls.isEmpty()) return;
 
-    final var parameters = function.parameters();
-
-    // Only check functions with at least one int/uint parameter (float not accepted)
-    var hasNumeric = false;
-    for (final var parameter : parameters) {
-      final var type = parameter.type().name();
-      if ("int".equals(type) || "uint".equals(type)) {
-        hasNumeric = true;
-        break;
-      }
-    }
-    if (!hasNumeric) {
-      error(
-          "Self-recursive function '"
-              + name
-              + "' has no parameter of a decreasing type (int/uint or recursive enum)."
-              + " Consider adding a decreases clause.",
-          function);
-      return;
-    }
-
-    // Compute the measure set: int/uint parameters that strictly decrease on EVERY self-call.
-    // Requiring a strict decrease on every call makes the parameter monotone (it never grows on any
-    // path), so a measure is a genuine bound on the recursion — not merely "some argument shrank
-    // while another grew unbounded".
-    final var numeric = new ArrayList<Integer>();
-    for (int i = 0; i < parameters.size(); i++) {
-      final var type = parameters.get(i).type().name();
-      if ("int".equals(type) || "uint".equals(type)) {
-        numeric.add(i);
-      }
-    }
-    final var measures = new LinkedHashSet<String>();
-    for (final var i : numeric) {
-      var decreasesEverywhere = true;
-      for (final var call : calls) {
-        final var arguments = call.arguments();
-        if (i >= arguments.size() || !isDecreasing(arguments.get(i), parameters.get(i).name())) {
-          decreasesEverywhere = false;
-          break;
-        }
-      }
-      if (decreasesEverywhere) {
-        measures.add(parameters.get(i).name());
-      }
-    }
-    if (measures.isEmpty()) {
-      final var checked = new ArrayList<String>();
-      for (final var i : numeric) {
-        checked.add(parameters.get(i).name());
-      }
-      error(
-          "Self-recursive function '"
-              + name
-              + "' has no parameter that strictly decreases on every recursive call (checked: "
-              + checked
-              + "). Add a decreases clause if termination relies on another measure.",
-          function);
-      return;
-    }
-
-    // Verify a base case exists AND that it is guarded by a decreasing measure. Without the latter
-    // link, a measure could shrink forever while the recursion is gated by an unrelated parameter
-    // that grows without bound (e.g. foo(n+1, m-1) guarded by n) — the static-bypass this closes.
-    if (!hasBaseCase(function.body(), name)) {
-      error(
-          "Self-recursive function '"
-              + name
-              + "' has no base case (missing non-recursive branch in conditional)",
-          function);
-    } else if (!baseCaseGuardedBy(function.body(), name, measures)) {
-      error(
-          "Self-recursive function '"
-              + name
-              + "': the decreasing measure "
-              + measures
-              + " is not tested by the base case. The terminating condition must check a parameter"
-              + " that strictly decreases; otherwise add a decreases clause.",
-          function);
-    }
+    new NumericRecursion(function, calls, visible).check();
   }
 
   /**
-   * True when some base case (non-recursive branch) is guarded by a condition referencing a
-   * measure.
+   * The constants with a literal value that {@code function} sees under their own name. A constant
+   * of the body counts only if no code before its declaration names it.
    */
-  private boolean baseCaseGuardedBy(
-      final List<ASTNode> body, final String name, final Set<String> measures) {
-    for (final var node : body) {
-      if (baseCaseNodeGuardedBy(node, name, measures)) return true;
-    }
-    return false;
-  }
-
-  private boolean baseCaseNodeGuardedBy(
-      final ASTNode node, final String name, final Set<String> measures) {
-    if (node instanceof ReturnNode r) {
-      return r.hasExpression() && baseCaseNodeGuardedBy(r.expression(), name, measures);
-    }
-    if (node instanceof ExpressionStatementNode e) {
-      return baseCaseNodeGuardedBy(e.expression(), name, measures);
-    }
-    if (node instanceof IfExpressionNode i) {
-      if (AstReferences.contains(i.condition(), name)) return false;
-      final var left = AstReferences.contains(i.then(), name);
-      final var right = i.hasOtherwise() && AstReferences.contains(i.otherwise(), name);
-      if (!left && isTriviallyFalse(i.condition())) return false;
-      if (!right && i.hasOtherwise() && isTriviallyTrue(i.condition())) return false;
-      if (left && right) return false; // no non-recursive branch
-      // The non-recursive (base) branch is reached only when the condition takes the value that
-      // does
-      // NOT select the recursive branch: if `then` recurses, the base is `else` (condition false);
-      // if `else` recurses, the base is `then` (condition true). A decreasing measure must provably
-      // drive the condition to that value — checked polarity-aware so a `||`/`&&` guard cannot pass
-      // on a single measure-mentioning disjunct while another operand grows unbounded.
-      final var baseValue = right && !left;
-      if (gates(i.condition(), baseValue, measures)) return true;
-      return i.hasOtherwise() && baseCaseNodeGuardedBy(i.otherwise(), name, measures);
-    }
-    if (node instanceof CaseExpressionNode c) {
-      if (AstReferences.contains(c.subject(), name)) return false;
-      final var subjectGuards = referencesAny(c.subject(), measures);
-      for (final var branch : c.branches()) {
-        if (branch.hasGuard() && isTriviallyFalse(branch.guard())) continue;
-        if (branch.hasGuard() && AstReferences.contains(branch.guard(), name)) continue;
-        if (!AstReferences.contains(branch.result(), name)) {
-          // A base-case branch — its reachability is gated by matching the subject (and any guard).
-          if (subjectGuards || (branch.hasGuard() && referencesAny(branch.guard(), measures))) {
-            return true;
+  private Map<String, ASTNode> literals(final FunctionDeclarationNode function) {
+    final var names = Declarations.of(function.code());
+    final var found = new HashMap<>(constants);
+    found.keySet().removeAll(names);
+    function.parameters().forEach(parameter -> found.remove(parameter.name()));
+    final var local = local(function.body());
+    final var mentioned = new HashSet<String>();
+    final var mentions =
+        new TraversingASTVisitor<Void>() {
+          @Override
+          public Void visitVariableReference(final VariableReferenceNode node) {
+            mentioned.add(node.parts().getFirst());
+            return null;
           }
-        }
+        };
+    for (final var node : function.code()) {
+      if (node instanceof VariableDeclarationNode variable
+          && local.containsKey(variable.name())
+          && Collections.frequency(names, variable.name()) == 1
+          && !mentioned.contains(variable.name())) {
+        found.put(variable.name(), variable.initializer());
       }
-      return c.hasFallback() && !AstReferences.contains(c.fallback(), name) && subjectGuards;
+      node.accept(mentions);
     }
-    if (node instanceof DoExpressionNode d) {
-      for (final var statement : d.statements()) {
-        if (baseCaseNodeGuardedBy(statement, name, measures)) return true;
-      }
-      return baseCaseNodeGuardedBy(d.expression(), name, measures);
-    }
-    return false;
+    return found;
   }
 
-  private boolean referencesAny(final ASTNode node, final Set<String> names) {
-    for (final var n : names) {
-      if (mentions(node, n)) return true;
-    }
-    return false;
-  }
-
-  /**
-   * True iff a strictly-decreasing measure provably drives {@code node} to {@code baseValue} (the
-   * boolean at which the base case is reached). Polarity-aware over boolean connectives so a
-   * disjunctive guard cannot pass on one measure-mentioning disjunct while another operand grows
-   * without bound: for {@code A || B} to become {@code false}, BOTH operands must be driven false;
-   * for {@code A && B} to become {@code false}, EITHER suffices (and the duals when {@code
-   * baseValue} is true). An atomic comparison gates iff it tests a decreasing measure.
-   * Conservative: anything not provably gating returns false, so the function is rejected (the user
-   * adds a {@code decreases} clause) rather than wrongly accepted.
-   */
-  private boolean gates(final ASTNode node, final boolean baseValue, final Set<String> measures) {
-    if (node instanceof UnaryExpressionNode u && "!".equals(u.operator())) {
-      return gates(u.operand(), !baseValue, measures);
-    }
-    if (node instanceof BinaryExpressionNode b) {
-      if ("||".equals(b.operator())) {
-        return baseValue
-            ? gates(b.left(), true, measures) || gates(b.right(), true, measures)
-            : gates(b.left(), false, measures) && gates(b.right(), false, measures);
-      }
-      if ("&&".equals(b.operator())) {
-        return baseValue
-            ? gates(b.left(), true, measures) && gates(b.right(), true, measures)
-            : gates(b.left(), false, measures) || gates(b.right(), false, measures);
-      }
-    }
-    return referencesAny(node, measures);
-  }
-
-  /**
-   * True if the local variable {@code name} is referenced in {@code node}. Unlike {@link
-   * AstReferences#contains} (which finds <em>function calls</em>), this finds variable uses —
-   * needed to check that a base-case guard like {@code n <= 0} actually tests the decreasing
-   * measure.
-   */
-  private boolean mentions(final ASTNode node, final String name) {
-    if (node instanceof VariableReferenceNode v) {
-      return v.prefix() == null && v.parts().size() == 1 && v.parts().get(0).equals(name);
-    }
-    if (node instanceof BinaryExpressionNode b) {
-      return mentions(b.left(), name) || mentions(b.right(), name);
-    }
-    if (node instanceof UnaryExpressionNode u) {
-      return mentions(u.operand(), name);
-    }
-    if (node instanceof FunctionCallNode c) {
-      for (final var argument : c.arguments()) {
-        if (mentions(argument, name)) return true;
-      }
-      return false;
-    }
-    if (node instanceof IfExpressionNode i) {
-      return mentions(i.condition(), name)
-          || mentions(i.then(), name)
-          || (i.hasOtherwise() && mentions(i.otherwise(), name));
-    }
-    if (node instanceof FieldAccessNode f) {
-      return mentions(f.receiver(), name);
-    }
-    if (node instanceof IndexAccessNode ix) {
-      return mentions(ix.container(), name) || mentions(ix.index(), name);
-    }
-    return false;
-  }
-
+  /** True when some conditional in {@code body} has a branch that does not call {@code name}. */
   private boolean hasBaseCase(final List<ASTNode> body, final String name) {
-    for (final var node : body) {
-      if (hasBaseCaseNode(node, name)) return true;
-    }
-    return false;
+    final var finder = new BaseCaseFinder(name);
+    body.forEach(node -> node.accept(finder));
+    return finder.found;
   }
 
-  private boolean hasBaseCaseNode(final ASTNode node, final String name) {
-    if (node instanceof ReturnNode r) {
-      return r.hasExpression() && hasBaseCaseNode(r.expression(), name);
+  private final class BaseCaseFinder extends TraversingASTVisitor<Void> {
+
+    private final String name;
+    private boolean found;
+
+    BaseCaseFinder(final String name) {
+      this.name = name;
     }
-    if (node instanceof ExpressionStatementNode e) {
-      return hasBaseCaseNode(e.expression(), name);
+
+    private boolean calls(final ASTNode node) {
+      return AstReferences.contains(node, name);
     }
-    if (node instanceof IfExpressionNode i) {
-      // If the condition itself contains a recursive call, reaching any branch
-      // requires evaluating the recursion first — no branch is a valid base case
-      if (AstReferences.contains(i.condition(), name)) return false;
-      final var left = AstReferences.contains(i.then(), name);
-      final var right = i.hasOtherwise() && AstReferences.contains(i.otherwise(), name);
-      // C1: reject if the non-recursive branch is guarded by a trivially-false condition
-      if (!left && isTriviallyFalse(i.condition())) return false;
-      if (!right && i.hasOtherwise() && isTriviallyTrue(i.condition())) return false;
-      return !left || !right;
-    }
-    if (node instanceof CaseExpressionNode c) {
-      // If the subject itself contains a recursive call, no branch is a valid base case
-      if (AstReferences.contains(c.subject(), name)) return false;
-      for (final var branch : c.branches()) {
-        // C2: skip branches whose guard is trivially false
-        if (branch.hasGuard() && isTriviallyFalse(branch.guard())) continue;
-        // Skip branches whose guard contains a recursive call — evaluating the
-        // guard requires recursion, so this branch is not a reachable base case
-        if (branch.hasGuard() && AstReferences.contains(branch.guard(), name)) continue;
-        if (!AstReferences.contains(branch.result(), name)) return true;
+
+    @Override
+    public Void visitIfExpression(final IfExpressionNode node) {
+      if (!calls(node.condition())) {
+        found |= !calls(node.then()) && !isTriviallyFalse(node.condition());
+        found |=
+            (!node.hasOtherwise() || !calls(node.otherwise()))
+                && !(node.hasOtherwise() && isTriviallyTrue(node.condition()));
       }
-      return c.hasFallback() && !AstReferences.contains(c.fallback(), name);
+      return super.visitIfExpression(node);
     }
-    if (node instanceof DoExpressionNode d) {
-      for (final var statement : d.statements()) {
-        if (hasBaseCaseNode(statement, name)) return true;
+
+    @Override
+    public Void visitBinaryExpression(final BinaryExpressionNode node) {
+      final var logical = "&&".equals(node.operator()) || "||".equals(node.operator());
+      found |= logical && !calls(node.left()) && evaluate(node.left()) == null;
+      return super.visitBinaryExpression(node);
+    }
+
+    @Override
+    public Void visitCaseExpression(final CaseExpressionNode node) {
+      if (!calls(node.subject())) {
+        for (final var branch : node.branches()) {
+          final var guarded =
+              branch.hasGuard() && (isTriviallyFalse(branch.guard()) || calls(branch.guard()));
+          found |= !guarded && !calls(branch.result());
+        }
+        found |= node.hasFallback() && !calls(node.fallback());
       }
-      return hasBaseCaseNode(d.expression(), name);
+      return super.visitCaseExpression(node);
     }
-    return false;
   }
 
   private boolean isTriviallyFalse(final ASTNode node) {
@@ -964,7 +824,7 @@ class TerminationChecker {
     }
     // Resolve const variable references
     if (node instanceof VariableReferenceNode ref && !ref.hasPrefix() && ref.parts().size() == 1) {
-      final var initializer = constants.get(ref.parts().get(0));
+      final var initializer = visible.get(ref.parts().get(0));
       if (initializer != null) {
         return evaluate(initializer);
       }
@@ -1014,7 +874,7 @@ class TerminationChecker {
     }
     // Resolve const variable references
     if (node instanceof VariableReferenceNode ref && !ref.hasPrefix() && ref.parts().size() == 1) {
-      final var initializer = constants.get(ref.parts().get(0));
+      final var initializer = visible.get(ref.parts().get(0));
       if (initializer != null) {
         return literal(initializer);
       }
@@ -1022,15 +882,24 @@ class TerminationChecker {
     return null;
   }
 
-  private void scan(final List<ASTNode> body) {
+  private boolean number(final ASTNode node) {
+    return node instanceof LiteralNode
+        || node instanceof UnaryExpressionNode unary
+            && "-".equals(unary.operator())
+            && unary.operand() instanceof LiteralNode;
+  }
+
+  private Map<String, ASTNode> local(final List<ASTNode> body) {
+    final var found = new HashMap<String, ASTNode>();
     for (final var node : body) {
       if (node instanceof VariableDeclarationNode variable
           && variable.isConstant()
           && variable.hasInitializer()
-          && variable.initializer() instanceof LiteralNode) {
-        constants.put(variable.name(), variable.initializer());
+          && number(variable.initializer())) {
+        found.put(variable.name(), variable.initializer());
       }
     }
+    return found;
   }
 
   @SuppressWarnings("unchecked")
@@ -1123,7 +992,8 @@ class TerminationChecker {
     @Override
     public Void visitFunctionCall(final FunctionCallNode call) {
       final var target = call.hasPrefix() ? null : call.name();
-      if (name.equals(target) || (target != null && name.equals(tracked.get(target)))) {
+      if (name.equals(target) && !registry.isClosure(call)
+          || (target != null && name.equals(tracked.get(target)))) {
         calls.add(call);
       }
       return super.visitFunctionCall(call);
@@ -1142,60 +1012,6 @@ class TerminationChecker {
       }
       return super.visitVariableDeclaration(declaration);
     }
-  }
-
-  private boolean isDecreasing(final ASTNode argument, final String parameter) {
-    if (argument instanceof BinaryExpressionNode binary) {
-      if ("-".equals(binary.operator())) {
-        final var left = name(binary.left());
-        if (parameter.equals(left) && isStrictlyPositive(binary.right())) {
-          return true;
-        }
-        // Nested subtraction: (param - k1) - k2
-        if (isDecreasing(binary.left(), parameter) && isStrictlyPositive(binary.right())) {
-          return true;
-        }
-      }
-      if ("/".equals(binary.operator())) {
-        final var left = name(binary.left());
-        return parameter.equals(left) && isGreaterThanOne(binary.right());
-      }
-      // Modulo applied to an already-decreasing expression: (expr) % k where k > 0
-      // Safe because the inner expression guarantees decrease, and modulo can only
-      // make the value smaller or equal. Bare n % k is NOT accepted (no decrease).
-      if ("%".equals(binary.operator())) {
-        return isDecreasing(binary.left(), parameter) && isStrictlyPositive(binary.right());
-      }
-      // B2: bitwise right shift — n >> k divides by 2^k
-      if (">>".equals(binary.operator())) {
-        final var left = name(binary.left());
-        return parameter.equals(left) && isStrictlyPositive(binary.right());
-      }
-    }
-    // B3: conditional decrease — both branches must decrease and else must exist
-    if (argument instanceof IfExpressionNode conditional) {
-      return conditional.hasOtherwise()
-          && isDecreasing(conditional.then(), parameter)
-          && isDecreasing(conditional.otherwise(), parameter);
-    }
-    return false;
-  }
-
-  private boolean isStrictlyPositive(final ASTNode node) {
-    return switch (node) {
-      case LiteralNode.IntLiteral i -> i.value() > 0;
-      case LiteralNode.UintLiteral u -> u.value() > 0;
-      case LiteralNode.FloatLiteral f -> f.value() > 0;
-      default -> false;
-    };
-  }
-
-  private boolean isGreaterThanOne(final ASTNode node) {
-    return switch (node) {
-      case LiteralNode.IntLiteral i -> i.value() > 1;
-      case LiteralNode.UintLiteral u -> u.value() > 1;
-      default -> false;
-    };
   }
 
   private boolean isBuiltinWrapper(final String name, final FunctionDeclarationNode function) {

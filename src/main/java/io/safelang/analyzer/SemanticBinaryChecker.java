@@ -48,6 +48,13 @@ final class SemanticBinaryChecker {
             "Operator '" + operator + "' requires int or uint operands, got " + right.fullName(),
             node);
       }
+    } else if (resolver.isOrder(operator) && !leftInferred && !rightInferred) {
+      final var wrong = resolver.isNumeric(left) ? right : left;
+      final var bytes = "bytes".equals(left.name()) && "bytes".equals(right.name());
+      if (!bytes && !resolver.isNumeric(wrong)) {
+        error.accept(
+            "Operator '" + operator + "' requires numeric operands, got " + wrong.fullName(), node);
+      }
     } else if ("in".equals(operator)) {
       inOperator(node, left, right);
     }
@@ -75,6 +82,9 @@ final class SemanticBinaryChecker {
     }
     if (!resolver.isNumeric(left) || !resolver.isNumeric(right)) {
       error.accept("Operator '" + operator + "' requires numeric operands", node);
+    } else if ("%".equals(operator)
+        && ("float".equals(left.name()) || "float".equals(right.name()))) {
+      error.accept("Operator '%' requires int or uint operands", node);
     } else if (("int".equals(left.name()) && "uint".equals(right.name()))
         || ("uint".equals(left.name()) && "int".equals(right.name()))) {
       error.accept("Cannot mix int and uint in arithmetic — use explicit conversion", node);

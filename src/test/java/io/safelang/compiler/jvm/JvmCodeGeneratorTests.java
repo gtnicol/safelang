@@ -1,6 +1,7 @@
 package io.safelang.compiler.jvm;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.safelang.SafeRuntime;
@@ -237,6 +238,24 @@ class JvmCodeGeneratorTests {
     }
     assertEquals("55\n".repeat(300), outA.toString());
     assertEquals("210\n".repeat(300), outB.toString());
+  }
+
+  /** A program that another program runs leaves the thread as it was. */
+  @Test
+  void testHandlerOfCaller() {
+    final Thread.UncaughtExceptionHandler handler = (thread, error) -> {};
+    final var thread = Thread.currentThread();
+    final var before = thread.getUncaughtExceptionHandler();
+    thread.setUncaughtExceptionHandler(handler);
+    try {
+      compileAndRun("program p; import io; io:println(1);");
+      assertSame(handler, thread.getUncaughtExceptionHandler());
+      assertThrows(
+          RuntimeException.class, () -> compileAndRun("program p; import std; std:exit(3);"));
+      assertSame(handler, thread.getUncaughtExceptionHandler());
+    } finally {
+      thread.setUncaughtExceptionHandler(before);
+    }
   }
 
   private static String concurrentProgram(final String name, final int n) {

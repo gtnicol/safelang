@@ -1,11 +1,20 @@
 package io.safelang;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.StringWriter;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import javax.script.*;
+import javax.script.Compilable;
+import javax.script.ScriptContext;
+import javax.script.ScriptException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -293,13 +302,13 @@ class ScriptEngineTests {
     assertNull(factory.getParameter("nonexistent"));
   }
 
-  // ---- Phase 7: deferred binding resolution + exit handling ----
+  // ---- Deferred binding resolution + exit handling ----
 
   @Test
   void compileWithDeferredBinding() throws ScriptException {
-    // Phase 7: compile() does NOT snapshot the engine's current bindings.
+    // compile() does NOT snapshot the engine's current bindings.
     // The script references `x`, but `x` is supplied via the eval context
-    // AFTER compilation. Before Phase 7, this threw a SemanticException
+    // AFTER compilation. Before the fix, this threw a SemanticException
     // ("Undefined variable: x") at compile time.
     final var compiled = ((Compilable) engine).compile("int y = x + 1; y;");
     final var ctx = new SimpleScriptContext();
@@ -329,7 +338,7 @@ class ScriptEngineTests {
 
   @Test
   void exitInScriptThrowsScriptExceptionWithExitCodeAsCause() {
-    // Phase 7: exit(N) becomes a ScriptException whose cause is the
+    // exit(N) becomes a ScriptException whose cause is the
     // original ExitException. Embedders can pattern-match the cause to
     // read the exit code.
     final var thrown =
@@ -355,5 +364,94 @@ class ScriptEngineTests {
     assertNotNull(thrown.getCause());
     assertInstanceOf(io.safelang.interpreter.ExitException.class, thrown.getCause());
     assertEquals(42, ((io.safelang.interpreter.ExitException) thrown.getCause()).code());
+  }
+
+  @Test
+  void testMissingModule() {
+    final var script = "import nothing;\n1;";
+    assertThrows(ScriptException.class, () -> engine.eval(script));
+    assertThrows(ScriptException.class, () -> ((Compilable) engine).compile(script));
+  }
+
+  @Test
+  void testGlobalBindings() throws ScriptException {
+    final var global = engine.getContext().getBindings(ScriptContext.GLOBAL_SCOPE);
+    global.put("shared", 1L);
+    global.put("changed", 1L);
+    engine.put("own", 1L);
+    engine.eval("changed = shared + 1; own = own + 5;");
+    final var bindings = engine.getBindings(ScriptContext.ENGINE_SCOPE);
+    assertFalse(bindings.containsKey("shared"));
+    assertEquals(2L, bindings.get("changed"));
+    assertEquals(6L, bindings.get("own"));
+    assertEquals(1L, global.get("changed"));
+  }
+
+  /** What a script does to a binding, with {@code eval} and as a compiled script. */
+  private List<Object> after(final Object value, final String script) throws ScriptException {
+    engine.put("value", value);
+    engine.eval(script);
+    final var direct = engine.get("value");
+    engine.put("value", value);
+    ((Compilable) engine).compile(script).eval();
+    return Arrays.asList(direct, engine.get("value"));
+  }
+
+  /** An assignment counts, also if the new value is equal to the old one. */
+  @Test
+  void testAssignedBindings() throws ScriptException {
+    final var pairs = new LinkedHashMap<String, Long>();
+    pairs.put("a", 1L);
+    pairs.put("b", 2L);
+    final var numbers = new LinkedHashSet<>(List.of(1L, 2L));
+    for (final var result : after(0.0, "value = -0.0;")) assertEquals("-0.0", result.toString());
+    for (final var result : after(-0.0, "value = 0.0;")) assertEquals("0.0", result.toString());
+    for (final var result : after(List.of(0.0), "value[0] = -0.0;")) {
+      assertEquals("[-0.0]", result.toString());
+    }
+    for (final var result : after(numbers, "value = #{2, 1};")) {
+      assertEquals("[2, 1]", result.toString());
+    }
+    for (final var result : after(pairs, "value = {\"b\": 2, \"a\": 1};")) {
+      assertEquals("{b=2, a=1}", result.toString());
+    }
+    for (final var result : after(List.of(pairs), "value = [{\"b\": 2, \"a\": 1}];")) {
+      assertEquals("[{b=2, a=1}]", result.toString());
+    }
+    for (final var result : after(5, "value = 5;")) assertEquals(5L, result);
+    for (final var result : after(List.of(1L, 2L), "value[1] = 3;")) {
+      assertEquals(List.of(1L, 3L), result);
+    }
+  }
+
+  /** A binding that a script only reads stays the object of the host. */
+  @Test
+  void testReadBindings() throws ScriptException {
+    final var values =
+        List.of(
+            500,
+            500L,
+            1.5f,
+            Double.NaN,
+            true,
+            "text",
+            new byte[] {1},
+            new ArrayList<>(List.of(1L)),
+            new LinkedHashMap<>(Map.of("a", 1L)),
+            new LinkedHashSet<>(List.of(1L)));
+    for (final var value : values) {
+      for (final var result : after(value, "if (value == value) then 1 else 0;")) {
+        assertSame(value, result);
+      }
+    }
+    for (final var result : after(null, "1;")) assertNull(result);
+  }
+
+  @Test
+  void testReturnedValuesAsBindings() throws ScriptException {
+    engine.put("data", engine.eval("import binary; binary:encode(\"ab\");"));
+    assertEquals(2L, engine.eval("import binary; binary:length(data);"));
+    engine.put("items", new LinkedHashSet<>(List.of(1L, 2L)));
+    assertEquals(true, engine.eval("2 in items;"));
   }
 }

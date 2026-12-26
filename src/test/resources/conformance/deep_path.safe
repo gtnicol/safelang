@@ -1,0 +1,15 @@
+program deep_path;
+import io;
+
+type Inner { list<list<int>> rows; }
+type Outer { Inner inner; }
+
+void go() {
+  Outer a = Outer { inner: Inner { rows: [[1]] } };
+  Outer b = a;
+  b.inner.rows[0][0] = 9;
+  io:println(a.inner.rows[0][0]);
+  io:println(b.inner.rows[0][0]);
+}
+
+go();

@@ -296,9 +296,9 @@ class BuiltinRegistryTests {
 
   @Test
   void totalBuiltinCount() {
-    // 102 core builtins + 5 network/process builtins (http_get, http_post, http_request,
-    // http_serve, system_exec) + 6 streaming file builtins
+    // 102 core builtins + 6 network/process builtins (http_get, http_post, http_request,
+    // http_serve, http_serve_tls, system_exec) + 6 streaming file builtins
     // (sopen/sclose/sline/sread/swrite/sflush).
-    assertEquals(113, BuiltinRegistry.all().size());
+    assertEquals(114, BuiltinRegistry.all().size());
   }
 }

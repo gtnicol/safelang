@@ -5,10 +5,12 @@ import io.safelang.ast.ASTPrinter;
 import io.safelang.bytecode.*;
 import io.safelang.compiler.CompilerException;
 import io.safelang.compiler.CompilerFrontEnd;
+import io.safelang.interpreter.ExitException;
 import io.safelang.interpreter.InterpreterException;
 import io.safelang.parser.ParserException;
 import io.safelang.parser.SAFEParser;
 import io.safelang.parser.generated.SAFEGrammarLexer;
+import io.safelang.runtime.Limits;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.*;
@@ -20,15 +22,20 @@ import org.antlr.v4.runtime.Token;
  *
  * <p>Usage: safe <command> <file> [options]
  *
- * <p>Strict mode (purity checking) is opt-in via {@code --strict} or {@code --deterministic}. The
- * CLI defaults to permissive because the IO builtins ({@code print}, {@code println}, etc.) are
- * themselves classified as impure — flipping the default would reject every "hello world" style
- * program. Strict mode is intended for the {@code compile} / {@code build} / {@code wasm} paths
- * where the user is producing an artifact whose purity they want to validate explicitly.
+ * <p>Strict mode is opt-in via {@code --strict} or {@code --deterministic}. It rejects programs
+ * that can use a nondeterministic builtin such as {@code time} or a file. Printing is allowed. It
+ * applies to every command that compiles or runs a program, and to {@code vm}, which checks the
+ * file.
  */
 public class SafeMain {
 
   public static void main(final String[] args) {
+    try {
+      Limits.environment();
+    } catch (final SAFEException invalid) {
+      System.err.println("Error: " + invalid.getMessage());
+      System.exit(1);
+    }
     // Scan for --strict / --deterministic / --native / --bytecode / --wasm / --module-path flags.
     var strict = false;
     var native_ = false;
@@ -190,7 +197,7 @@ public class SafeMain {
           bytecode(read(filename), filename, strict, modulePath, capabilities);
           break;
         case "vm":
-          vm(filename, arguments, policy);
+          vm(filename, arguments, strict, policy);
           break;
         case "disassemble":
           disassemble(filename);
@@ -219,7 +226,7 @@ public class SafeMain {
           printUsage();
           System.exit(1);
       }
-    } catch (io.safelang.interpreter.ExitException e) {
+    } catch (ExitException e) {
       System.exit(e.code());
     } catch (StackOverflowError e) {
       System.err.println("Error: Stack overflow (possible infinite recursion)");
@@ -306,9 +313,12 @@ public class SafeMain {
   }
 
   private static void vm(
-      final String filename, final List<String> args, final io.safelang.runtime.HostPolicy policy) {
+      final String filename,
+      final List<String> args,
+      final boolean strict,
+      final io.safelang.runtime.HostPolicy policy) {
     try {
-      SafeRuntime.vm(filename, args, policy);
+      SafeRuntime.vm(filename, args, strict, policy);
     } catch (Exception e) {
       error("VM", e);
     }
@@ -378,6 +388,7 @@ public class SafeMain {
   }
 
   private static void error(final String phase, final Exception exception) {
+    if (exception instanceof ExitException exit) throw exit;
     final var label =
         switch (exception) {
           case ParserException ignored -> "Parser";
@@ -429,20 +440,43 @@ public class SafeMain {
         (directory != null ? directory : Path.of(".")).resolve("safe_wasm_builtins.wasm");
     try (var stream = SafeMain.class.getResourceAsStream("/safe_wasm_builtins.wasm")) {
       if (stream != null) {
-        Files.write(target, stream.readAllBytes());
+        install(target, stream.readAllBytes());
       }
     }
   }
 
   public static void extractRuntime(final Path directory) throws IOException {
     final var base = directory != null ? directory : Path.of(".");
-    for (final var name : new String[] {"safe_runtime.h", "safe_refcount.h"}) {
+    for (final var name :
+        List.of(
+            "safe_runtime.h",
+            "safe_refcount.h",
+            "safe_policy.h",
+            "safe_collector.h",
+            "safe_text.h",
+            "safe_builtins.h",
+            "safe_common.h",
+            "safe_regex.h",
+            "safe_unicode.h",
+            "safe_math.h")) {
       final var target = base.resolve(name);
       try (var stream = SafeMain.class.getResourceAsStream("/" + name)) {
         if (stream != null) {
-          Files.write(target, stream.readAllBytes());
+          install(target, stream.readAllBytes());
         }
       }
+    }
+  }
+
+  /** Write a file that other programs, which are built at the same time, may be reading. */
+  private static void install(final Path target, final byte[] content) throws IOException {
+    if (Files.isRegularFile(target) && Arrays.equals(Files.readAllBytes(target), content)) return;
+    final var part = target.resolveSibling(target.getFileName() + "." + UUID.randomUUID());
+    try {
+      Files.write(part, content);
+      Files.move(part, target, StandardCopyOption.ATOMIC_MOVE);
+    } finally {
+      Files.deleteIfExists(part);
     }
   }
 
@@ -468,8 +502,8 @@ public class SafeMain {
                   ast            Show AST structure (debugging)
                   test           Run SAFE test files (.safe) with test assertions
                 Options:
-                  --strict           Enable strict mode (purity checking — rejects calls
-                                     to impure builtins like time, rand, file:, IO)
+                  --strict           Reject programs that can use nondeterministic builtins
+                                     such as time, rand, input and files
                   --deterministic    Alias for --strict
                   --native           Use C backend for test execution
                   --wasm             Use WebAssembly backend for test execution

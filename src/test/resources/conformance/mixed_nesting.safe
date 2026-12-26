@@ -1,0 +1,17 @@
+program mixed_nesting;
+import io;
+
+void go() {
+  map<string, list<int>> a = {"k": [1]};
+  map<string, list<int>> b = a;
+  b["k"][0] = 9;
+  io:println(a["k"][0]);
+  io:println(b["k"][0]);
+  list<map<string, int>> c = [{"k": 1}];
+  list<map<string, int>> d = c;
+  d[0]["k"] = 8;
+  io:println(c[0]["k"]);
+  io:println(d[0]["k"]);
+}
+
+go();

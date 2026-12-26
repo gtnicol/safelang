@@ -5,7 +5,7 @@ import io.safelang.ast.EnumPatternNode;
 import io.safelang.ast.LiteralNode;
 import io.safelang.bytecode.*;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.HashMap;
 
 final class BytecodeCaseCompiler {
 
@@ -28,7 +28,7 @@ final class BytecodeCaseCompiler {
           context.chunk().emitOpcode(OpCode.POP);
           context.compile(branch.result());
           exits.add(context.chunk().emitJumpPlaceholder(OpCode.JUMP));
-          context.chunk().patch(guard, (context.chunk().position() - (guard + 2)) & 0xFFFF);
+          context.chunk().patch(guard, context.chunk().position());
         } else {
           context.chunk().emitOpcode(OpCode.POP);
           context.compile(branch.result());
@@ -51,7 +51,7 @@ final class BytecodeCaseCompiler {
           context.chunk().emitOpcode(OpCode.POP);
           context.compile(branch.result());
           exits.add(context.chunk().emitJumpPlaceholder(OpCode.JUMP));
-          context.chunk().patch(guard, (context.chunk().position() - (guard + 2)) & 0xFFFF);
+          context.chunk().patch(guard, context.chunk().position());
         } else {
           context.chunk().emitOpcode(OpCode.POP);
           context.compile(branch.result());
@@ -59,19 +59,20 @@ final class BytecodeCaseCompiler {
         }
 
         final var miss = context.chunk().position();
-        context.chunk().patch(skip, (miss - (skip + 2)) & 0xFFFF);
+        context.chunk().patch(skip, miss);
       } else if (pattern instanceof EnumPatternNode enumeration) {
         context.chunk().emitOpcode(OpCode.DUP);
 
-        final var info = context.module().variant(enumeration.variant());
+        final var info = context.owner(enumeration);
         if (info != null) {
           final var tag = info.getVariantIndex(enumeration.variant());
           context.chunk().emitOpcode(OpCode.MATCH_ENUM);
+          context.chunk().emitShort(context.module().enumeration(info.name()));
           context.chunk().emitShort(tag);
           final var patch = context.chunk().position();
           context.chunk().emitShort(0);
 
-          final var snapshot = new HashSet<>(context.slots().keySet());
+          final var snapshot = new HashMap<>(context.slots());
           if (enumeration.hasBindings()) {
             for (int index = 0; index < enumeration.bindings().size(); index++) {
               final var name = enumeration.bindings().get(index);
@@ -88,16 +89,17 @@ final class BytecodeCaseCompiler {
             context.chunk().emitOpcode(OpCode.POP);
             context.compile(branch.result());
             exits.add(context.chunk().emitJumpPlaceholder(OpCode.JUMP));
-            context.chunk().patch(guard, (context.chunk().position() - (guard + 2)) & 0xFFFF);
+            context.chunk().patch(guard, context.chunk().position());
           } else {
             context.chunk().emitOpcode(OpCode.POP);
             context.compile(branch.result());
             exits.add(context.chunk().emitJumpPlaceholder(OpCode.JUMP));
           }
 
-          context.slots().keySet().retainAll(snapshot);
+          context.slots().keySet().retainAll(snapshot.keySet());
+          context.slots().putAll(snapshot); // a name of the pattern can hide a variable
           final var miss = context.chunk().position();
-          context.chunk().patch(patch, (miss - (patch + 2)) & 0xFFFF);
+          context.chunk().patch(patch, miss);
         }
       }
     }
@@ -107,12 +109,17 @@ final class BytecodeCaseCompiler {
       context.compile(node.fallback());
     } else {
       context.chunk().emitOpcode(OpCode.POP);
+      if (context.isPartial(node)) {
+        context.chunk().emitOpcode(OpCode.PUSH_FALSE);
+        final var message = context.module().pool().addString(CaseExpressionNode.UNMATCHED);
+        context.chunk().emitOpShort(OpCode.ASSERT, message);
+      }
       context.chunk().emitOpcode(OpCode.PUSH_VOID);
     }
 
     final var end = context.chunk().position();
     for (final var exit : exits) {
-      context.chunk().patch(exit, (end - (exit + 2)) & 0xFFFF);
+      context.chunk().patch(exit, end);
     }
   }
 }

@@ -1,0 +1,5 @@
+program union_member;
+import io;
+float half(float x) { return x / 2.0; }
+int|float v = 9;
+io:println(half(v));

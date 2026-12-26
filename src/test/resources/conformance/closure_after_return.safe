@@ -1,0 +1,4 @@
+program closure_after_return;
+import io;
+int run(fn(int) -> int action, int x) { return action(x); int unused = action(x); }
+io:println(run(fn(int y) -> y + 1, 10));

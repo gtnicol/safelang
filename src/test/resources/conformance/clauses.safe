@@ -1,0 +1,28 @@
+program clauses;
+
+import io;
+import std;
+
+const int A = 10;
+const string TEXT = "outer";
+const list<int> ITEMS = [1, 2, 3];
+
+// The clauses read the constant, although the body has a variable of that name.
+int low(int n) requires(n < A) { int A = 3; return n + A; }
+int high(int n) ensures(result < A) { int A = 3; return n + A; }
+int down(int n) decreases(n + A) { int A = 3; return if (n <= 0) then A else down(n - 1); }
+string texts(string s) ensures(result == s + TEXT) { string TEXT = "outer" + ""; return s + TEXT; }
+list<int> lists(list<int> l) ensures(std:len(result) == std:len(ITEMS)) { list<int> ITEMS = l; return ITEMS; }
+void nothing(int n) ensures(n < A) { int A = 0; io:println(A); }
+
+// A clause reads the value that a parameter has at the end, but not a variable that hides it.
+int changed(int n) ensures(n == 6) { n = n + 1; return n * 2; }
+int hidden(int n) ensures(n == 5) { int n = 3; return n; }
+list<int> hiddenList(list<int> l) ensures(std:len(l) == 1) { list<int> l = [7, 8]; return l; }
+string hiddenText(string s) ensures(s == "in") { string s = s + "ner"; return s; }
+int shadowed(int n) { int result = n; const (n, m) = (result + 1, 4); return n * m; }
+int named(int n) ensures(result == 12) { int result = n * 2; return result; }
+
+io:println(`${low(5)} ${high(5)} ${down(5)} ${texts("a")} ${lists([4, 5, 6])}`);
+nothing(1);
+io:println(`${changed(5)} ${hidden(5)} ${hiddenList([1])} ${hiddenText("in")} ${shadowed(1)} ${named(6)}`);

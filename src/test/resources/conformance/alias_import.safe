@@ -1,0 +1,17 @@
+program alias_import;
+import io;
+import shapes;
+type Place = Point;
+type Mark { Text name; Number size; }
+Number twice(Number x) { return x + x; }
+Place p = Place { x: 1, y: 2.5 };
+io:println(p);
+Points all = shapes:both(p, Point { x: 2, y: 0.5 });
+io:println(all[1].x + all[0].x);
+Tagged tagged = Tagged { names: ["q"], title: "T" };
+io:println(shapes:names(tagged));
+shapes.Text dotted = "d";
+io:println(dotted + "!");
+io:println(twice(1.25));
+io:println(twice(2));
+io:println(Mark { name: "m", size: 0.5 });

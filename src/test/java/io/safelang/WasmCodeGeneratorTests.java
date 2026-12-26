@@ -24,12 +24,13 @@ class WasmCodeGeneratorTests {
   }
 
   private static String execute(final byte[] wasm) throws Exception {
-    final var temp = Files.createTempFile("safe_test_", ".wasm");
+    final var directory = Files.createTempDirectory("safe_test_");
+    final var temp = directory.resolve("test.wasm");
+    final var builtins = directory.resolve("safe_wasm_builtins.wasm");
     try {
       Files.write(temp, wasm);
       // Extract builtins module for load-time linking
-      final var builtins = temp.getParent().resolve("safe_wasm_builtins.wasm");
-      SafeMain.extractWasmBuiltins(temp.getParent());
+      SafeMain.extractWasmBuiltins(directory);
       final var process =
           new ProcessBuilder(
                   "wasmtime",
@@ -49,6 +50,8 @@ class WasmCodeGeneratorTests {
       return result.stripTrailing();
     } finally {
       Files.deleteIfExists(temp);
+      Files.deleteIfExists(builtins);
+      Files.delete(directory);
     }
   }
 

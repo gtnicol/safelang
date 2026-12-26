@@ -1,6 +1,9 @@
 package io.safelang.compiler.wasm;
 
 import io.safelang.ast.ASTNode;
+import io.safelang.ast.FieldAccessNode;
+import io.safelang.ast.TypeNode;
+import java.util.List;
 
 interface WasmObjectContext {
 
@@ -11,17 +14,13 @@ interface WasmObjectContext {
    */
   SymbolKey compile(ASTNode node);
 
+  /** Like {@link #compile}, but the value left on the stack is an owning reference. */
+  SymbolKey own(ASTNode node);
+
+  /** The type that the analyzer noted for a field behind a type parameter, or null. */
+  List<TypeNode> read(FieldAccessNode node);
+
   int local(String name);
 
-  Integer global(String name);
-
   SymbolKey value(String name);
-
-  void tag(int tag);
-
-  /**
-   * True if {@code node} is a fresh owning producer — its refs=1 allocation transfers without a
-   * retain. Delegates to {@link io.safelang.compiler.refcount.RefcountPolicy#isFreshProducer}.
-   */
-  boolean isFreshProducer(ASTNode node);
 }

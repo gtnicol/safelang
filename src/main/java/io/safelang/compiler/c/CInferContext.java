@@ -2,7 +2,9 @@ package io.safelang.compiler.c;
 
 import io.safelang.ModuleRegistry;
 import io.safelang.ast.EnumDeclarationNode;
+import io.safelang.ast.FunctionCallNode;
 import io.safelang.ast.FunctionDeclarationNode;
+import io.safelang.ast.ParameterNode;
 import io.safelang.ast.TypeDeclarationNode;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +35,9 @@ interface CInferContext {
    */
   Map<String, FunctionDeclarationNode> functions();
 
+  /** The enums that the module currently being emitted declares. */
+  Set<String> imported();
+
   /** Set of imported module names (used for resolving qualified references). */
   Set<String> modules();
 
@@ -59,6 +64,15 @@ interface CInferContext {
   /** Return the Nth element type for {@code tuple<T1, T2, ...>}. */
   String tuple(String type, io.safelang.ast.ASTNode index);
 
-  /** Split a comma-separated type list, respecting angle-bracket nesting. */
+  /** The parameter types and the result type of a function type. */
   List<String> params(String fnType);
+
+  /** Split a comma-separated type list, respecting angle-bracket nesting. */
+  List<String> split(String types);
+
+  /** True when {@code call} runs the function held by a variable. */
+  boolean closure(FunctionCallNode call);
+
+  /** The types found for lambda parameters without a declared type. */
+  Map<ParameterNode, String> parameters();
 }

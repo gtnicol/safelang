@@ -1,6 +1,7 @@
 package io.safelang.compiler;
 
 import io.safelang.SafeMain;
+import io.safelang.analyzer.Reach;
 import io.safelang.compiler.wasm.WasmPipeline;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -11,20 +12,22 @@ public final class WebAssemblyCompilerService implements SafeCompiler {
 
   @Override
   public SafeCompileResult compile(final CompileRequest request) throws Exception {
-    final var pipeline = new WasmPipeline(request.registry(), request.capabilities());
+    final var registry =
+        Reach.select(request.program(), request.registry(), request.capabilities());
+    final var pipeline = new WasmPipeline(registry, request.capabilities());
     final var compiled = pipeline.compile(request.program());
     final var directory = request.directory();
     SafeMain.extractWasmBuiltins(directory);
     final var artifacts = new ArrayList<Path>();
     artifacts.add(directory.resolve("safe_wasm_builtins.wasm"));
 
+    final var mainFile = request.withExtension(".wasm");
     for (final var entry : compiled.modules().entrySet()) {
-      final var moduleFile = directory.resolve(entry.getKey() + ".wasm");
+      final var moduleFile = WasmPipeline.file(mainFile, entry.getKey());
       Files.write(moduleFile, entry.getValue());
       artifacts.add(moduleFile);
     }
 
-    final var mainFile = request.withExtension(".wasm");
     Files.write(mainFile, compiled.main());
     artifacts.add(mainFile);
 

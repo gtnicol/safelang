@@ -5,9 +5,12 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.safelang.compiler.CompilerFrontEnd;
 import io.safelang.compiler.wasm.WasmPipeline;
 import io.safelang.interpreter.Interpreter;
+import io.safelang.runtime.Capabilities;
+import io.safelang.runtime.HostPolicy;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.file.Path;
+import java.util.List;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Nested;
@@ -53,7 +56,7 @@ class WasmParityTests {
     final var capture = new ByteArrayOutputStream();
     System.setOut(new PrintStream(capture));
     try {
-      final var interpreter = new Interpreter();
+      final var interpreter = new Interpreter(List.of(), HostPolicy.trusted());
       interpreter.setRegistry(loaded.registry());
       interpreter.interpret(loaded.program());
       return capture.toString().stripTrailing();
@@ -64,7 +67,7 @@ class WasmParityTests {
 
   private static String wasm(final String source) throws Exception {
     final var loaded = bootstrap(source);
-    final var pipeline = new WasmPipeline(loaded.registry());
+    final var pipeline = new WasmPipeline(loaded.registry(), Capabilities.all());
     return pipeline.execute(loaded.program());
   }
 
@@ -658,10 +661,9 @@ class WasmParityTests {
   }
 
   /**
-   * Phase 1B regression tests: struct field access on the result of an expression that previously
-   * did not propagate its nominal type. Two structs with a field of the same name at different
-   * offsets are used so that any silent miscompilation reads from the wrong slot and produces the
-   * wrong value.
+   * Regression tests: struct field access on the result of an expression that previously did not
+   * propagate its nominal type. Two structs with a field of the same name at different offsets are
+   * used so that any silent miscompilation reads from the wrong slot and produces the wrong value.
    */
   @Nested
   class StructFieldAccessThroughExpressions {

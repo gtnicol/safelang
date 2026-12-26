@@ -7,11 +7,16 @@ import io.safelang.bytecode.*;
 import io.safelang.compiler.bytecode.*;
 import io.safelang.interpreter.Interpreter;
 import io.safelang.parser.SAFEParser;
+import io.safelang.runtime.HostPolicy;
 import java.io.*;
 import java.nio.file.*;
+import java.util.List;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
 
 class JsonTests {
+
+  @TempDir Path directory;
 
   private static final String[] STDLIB_MODULES = {
     "io",
@@ -62,7 +67,7 @@ class JsonTests {
     }
     final var analyzer = new SemanticAnalyzer(registry);
     analyzer.analyze(program);
-    final var interpreter = new Interpreter();
+    final var interpreter = new Interpreter(List.of(), HostPolicy.trusted());
     interpreter.setRegistry(registry);
 
     final var old = System.out;
@@ -106,7 +111,7 @@ class JsonTests {
     final var buffer = new ByteArrayOutputStream();
     System.setOut(new PrintStream(buffer));
     try {
-      final var vm = new BytecodeVM(module);
+      final var vm = new BytecodeVM(module, List.of(), HostPolicy.trusted());
       vm.execute();
     } finally {
       System.setOut(old);
@@ -545,15 +550,15 @@ class JsonTests {
 
   @Test
   void loadJsonFile() throws Exception {
-    Files.writeString(Path.of("/tmp/test_junit_json.json"), "{\"x\":42}");
+    final var file = Files.writeString(directory.resolve("test.json"), "{\"x\":42}");
     final var result =
         run(
             PREAMBLE
                 + """
-                io:println(case json:load("/tmp/test_junit_json.json") of { Ok(j): json:format(j); Err(e): e; });
-                """);
+                io:println(case json:load("%s") of { Ok(j): json:format(j); Err(e): e; });
+                """
+                    .formatted(file));
     assertEquals("{\"x\":42}", result);
-    Files.deleteIfExists(Path.of("/tmp/test_junit_json.json"));
   }
 
   @Test
@@ -569,14 +574,28 @@ class JsonTests {
 
   @Test
   void loadJsonlFile() throws Exception {
-    Files.writeString(Path.of("/tmp/test_junit.jsonl"), "{\"id\":1}\n{\"id\":2}\n{\"id\":3}");
+    final var file =
+        Files.writeString(directory.resolve("test.jsonl"), "{\"id\":1}\n{\"id\":2}\n{\"id\":3}");
     final var result =
         run(
             PREAMBLE
                 + """
-                io:println(case json:load("/tmp/test_junit.jsonl", JSONL) of { Ok(j): std:str(json:count(j)); Err(e): e; });
-                """);
+                io:println(case json:load("%s", JSONL) of { Ok(j): std:str(json:count(j)); Err(e): e; });
+                """
+                    .formatted(file));
     assertEquals("3", result);
-    Files.deleteIfExists(Path.of("/tmp/test_junit.jsonl"));
+  }
+
+  @Test
+  void testDeepNesting() {
+    final var source =
+        PREAMBLE
+            + """
+            import strings;
+            for n in [400, 401, 5000] {
+                io:println(case json:parse(strings:repeat("[", n) + strings:repeat("]", n)) of { Ok(j): "ok"; Err(e): e; });
+            }
+            """;
+    assertEquals("ok\nnested too deeply\nnested too deeply", run(source));
   }
 }

@@ -5,45 +5,36 @@ import static io.safelang.compiler.wasm.WasmOpcode.*;
 import io.safelang.ModuleRegistry;
 import io.safelang.ast.*;
 import io.safelang.compiler.CompilerException;
+import io.safelang.compiler.Handover;
 import io.safelang.runtime.BuiltinRegistry;
-import io.safelang.runtime.SAFEValue;
+import io.safelang.runtime.Capabilities;
+import io.safelang.runtime.Host;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.IntPredicate;
 
 /**
  * Per-module WASM compiler — the orchestrator that walks the AST and emits a complete {@code .wasm}
  * binary.
  *
- * <p>Replaces the previous monolithic {@code WasmModuleCompiler}. This class is deliberately a thin
- * top-level visitor that delegates each concern to a dedicated helper:
- *
- * <ul>
- *   <li>{@link WasmCompilationState} — scopes, locals, lambda counter, data offset
- *   <li>{@link WasmRuntimeContext} — runtime / WASI / builtin function indices
- *   <li>{@link WasmTypeResolver} — nominal type lookup
- *   <li>{@link WasmCaseCompiler} — pattern-match emission
- *   <li>{@link WasmObjectCompiler} — struct creation / field access / assignment
- *   <li>{@link WasmLambdaPlanner} / {@link WasmLambdaCompiler} — closures
- *   <li>{@link WasmMapSupport} — map literal emission
- *   <li>{@link WasmBuiltinRegistrar} / {@link WasmBuiltinEmitter} — builtin stubs
- * </ul>
- *
- * <p>This class deliberately does <b>not</b> own state that already lives in a helper. Anything
- * per-compilation lives on {@link WasmCompilationState}; the runtime function indices live on
- * {@link WasmRuntimeContext}; the per-module symbol tables live on {@link ModuleSymbols}.
- *
- * <h2>Status</h2>
- *
- * The reconstruction is in-progress. Visit methods that have not yet been re-implemented throw a
- * clear {@link CompilerException}, so that any test that exercises an unimplemented node fails fast
- * with a useful message instead of producing silently broken bytecode.
+ * <p>Helpers do parts of the work: {@link WasmBinaryEmitter} the operators, {@link
+ * WasmCaseCompiler} the patterns, {@link WasmObjectCompiler} the structs, and {@link
+ * WasmLambdaPlanner} and {@link WasmLambdaCompiler} the closures. What belongs to one compilation
+ * is in {@link WasmCompilationState}. How values look is in {@link WasmRuntime}, and the runtime
+ * that the code calls is {@code safe_wasm_builtins.c}.
  */
 public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
 
@@ -51,30 +42,45 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
   private final TypeRegistry types;
   private final ModuleSymbols symbols;
   private final ModuleRegistry registry;
-  private final io.safelang.runtime.Capabilities capabilities;
+  private final Capabilities capabilities;
 
   // === Per-compilation state holders ===
   private final WasmCompilationState state;
-  private final WasmRuntimeContext runtime = new WasmRuntimeContext();
   private final WasmModule module = new WasmModule();
   private final WasmTypeResolver resolver;
 
-  // === Helpers (constructed lazily once runtime/module are set up) ===
-  private final io.safelang.compiler.refcount.RefcountPolicy rc =
-      new io.safelang.compiler.refcount.RefcountPolicy(Set.of(), new HashMap<>());
-  private WasmBuiltinSupport support;
-  private WasmBuiltinEmitter emitter;
-  private WasmBuiltinRegistrar registrar;
-  private WasmCaseCompiler cases;
-  private WasmObjectCompiler objects;
-  private WasmLambdaPlanner planner;
-  private WasmLambdaCompiler lambdas;
-  private WasmMapSupport maps;
-  private WasmBinaryEmitter binary;
+  // === Helpers ===
+  private final WasmCaseCompiler cases;
+  private final WasmObjectCompiler objects;
+  private final WasmLambdaPlanner planner;
+  private final WasmLambdaCompiler lambdas = new WasmLambdaCompiler();
+  private final WasmBinaryEmitter binary;
 
   // === Visitor scratch state ===
   /** The function currently being emitted into. {@code null} between functions. */
   private WasmFunction current;
+
+  /** Locals of the current function that hold a reference, innermost last. */
+  private List<WasmOperand> held = new ArrayList<>();
+
+  /** Reads of an assignment's target that may take over its reference. */
+  private Set<ASTNode> handover = Set.of();
+
+  /** The result type of the function being compiled. */
+  private TypeNode returns;
+
+  private final Map<String, WasmTyped> constants = new HashMap<>();
+
+  /** Marks a constant without a value yet. No tagged value looks like this. */
+  private static final long UNKNOWN = -1L;
+
+  /** The export of a module that calculates its constants. */
+  private static final String PREPARE = "$constants";
+
+  private final List<Integer> preparations = new ArrayList<>();
+
+  /** The variables that each function writes to. */
+  private final Map<FunctionDeclarationNode, Set<String>> writes = new IdentityHashMap<>();
 
   public WasmCompiler(
       final String name,
@@ -84,24 +90,37 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
       final ModuleRegistry registry,
       final int dataOffset,
       final int tableOffset,
-      final io.safelang.runtime.Capabilities capabilities) {
+      final Capabilities capabilities) {
     this.types = types;
     this.symbols = symbols;
     this.registry = registry;
-    this.capabilities =
-        capabilities != null ? capabilities : io.safelang.runtime.Capabilities.all();
+    this.capabilities = capabilities != null ? capabilities : Capabilities.none();
     this.state = new WasmCompilationState(name, main, dataOffset, tableOffset);
     this.resolver = new WasmTypeResolver(types, state);
+    this.objects = new WasmObjectCompiler(state, types, resolver, new ObjectAdapter());
+    this.cases = new WasmCaseCompiler(state, types, resolver, new CaseAdapter());
+    this.binary = new WasmBinaryEmitter(state, new BinaryAdapter());
+    this.planner =
+        new WasmLambdaPlanner(
+            state,
+            new LinkedHashMap<>(),
+            state.tableEntries,
+            state.funcToTableIdx,
+            state.lambdaCaptures,
+            state.lambdaCaptureTypes,
+            new LambdaHooks());
   }
 
   /** Compile the given program to a complete {@code .wasm} binary. */
   public byte[] compile(final ProgramNode program) {
-    final var builder = new WasmRuntimeBuilder(module, state, runtime);
-
-    // Phase A: all imports (host builtins + WASI + cross-module functions).
-    // Must happen before any addFunction call so the WASM import/local index
-    // boundary is stable.
-    builder.importHosts();
+    // All imports come before the first function of this module, because they are numbered
+    // together.
+    module.importMemory("builtins", "memory");
+    module.importTable("__closures", "__table");
+    for (final var host : WasmHostBuiltins.ALL) {
+      final var type = module.addType(host.parameters(), host.results());
+      state.hosts.put(host.name(), module.importFunction("builtins", host.name(), type));
+    }
     final var importedModules = new LinkedHashSet<String>();
     for (final var imported : program.imports()) {
       importModuleFunctions(imported);
@@ -118,11 +137,6 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
       importedModules.add(module);
     }
 
-    // Phase B: local helpers, wrappers, and the per-compilation helper objects.
-    this.support = builder.emitHelpersAndWrappers();
-    setupHelpers();
-
-    // Phase C: walk the AST.
     visitProgram(program);
 
     return module.assemble();
@@ -136,36 +150,6 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
   /** Final function-table offset after compilation. */
   public int tableEnd() {
     return state.tableEnd();
-  }
-
-  // ========== Setup ==========
-
-  /** Construct the per-compilation helper objects once runtime indices are known. */
-  private void setupHelpers() {
-    this.maps = new WasmMapSupport(runtime);
-    this.objects = new WasmObjectCompiler(runtime, types, resolver, new ObjectAdapter());
-    this.cases =
-        new WasmCaseCompiler(
-            runtime,
-            types,
-            new CaseAdapter(),
-            (subject, name) -> resolver.patternVariant(subject, name),
-            runtime.valuesEqual);
-    this.planner =
-        new WasmLambdaPlanner(
-            state,
-            new LinkedHashMap<>(),
-            state.tableEntries,
-            state.funcToTableIdx,
-            state.lambdaCaptures,
-            state.lambdaCaptureTypes,
-            new LambdaHooks());
-    this.lambdas = new WasmLambdaCompiler();
-    this.emitter =
-        new WasmBuiltinEmitter(
-            module, runtime, types, state.builtins, support, this::intern, capabilities);
-    this.registrar = new WasmBuiltinRegistrar(state.name, state.main, module, state, symbols);
-    this.binary = new WasmBinaryEmitter(runtime, support, state, new BinaryAdapter());
   }
 
   // ========== Phase helpers ==========
@@ -188,6 +172,10 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
       state.moduleImportArities.put(qualified, arity);
       symbols.addImport(source.module(), function.name(), index, arity);
     }
+    if (calculates()) {
+      final var type = module.addType(new int[] {}, new int[] {});
+      preparations.add(module.importFunction(source.module(), PREPARE, type));
+    }
     for (final var constant : registry.constants(source.module()).values()) {
       // Module constants are exposed as 0-arg accessor functions.
       if (source.isSelective() && !source.symbols().contains(constant.name())) continue;
@@ -199,6 +187,40 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
       state.moduleImportArities.put(qualified, 0);
       symbols.addImport(source.module(), constant.name(), index, 0);
     }
+  }
+
+  /** True when a module has a constant that is not a literal, so modules must be prepared. */
+  private boolean calculates() {
+    return registry.modules().stream()
+        .flatMap(name -> registry.program(name).declarations().stream())
+        .anyMatch(WasmCompiler::isCalculated);
+  }
+
+  private static boolean isCalculated(final ASTNode declaration) {
+    return declaration instanceof VariableDeclarationNode constant
+        && !(constant.initializer() instanceof LiteralNode);
+  }
+
+  /** Calculate the constants of the imported modules, then those of {@code program}, in order. */
+  private void prepare(final ProgramNode program) {
+    preparations.forEach(current::emitCall);
+    for (final var declaration : program.declarations()) {
+      if (!isCalculated(declaration)) continue;
+      final var constant = (VariableDeclarationNode) declaration;
+      current.emitCall(symbols.function(constant.name()).orElseThrow());
+      current.emit(DROP);
+    }
+  }
+
+  /** Export the function that importing modules call to calculate the constants of this one. */
+  private void emitPrepare(final ProgramNode program) {
+    final var type = module.addType(new int[] {}, new int[] {});
+    final var index = module.addFunction(type);
+    module.exportFunction(PREPARE, index);
+    current = new WasmFunction(index, type, 0);
+    prepare(program);
+    module.addCode(index, current.encode(module));
+    current = null;
   }
 
   /** Reserve a function slot for a module-level constant accessor. */
@@ -222,10 +244,23 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     state.pushScope();
     state.inFunction = true;
 
-    if (constant.hasInitializer()) {
+    held = new ArrayList<>();
+    if (!constant.hasInitializer()) {
+      current.emitI64Const(WasmRuntime.VOID);
+    } else if (constant.initializer() instanceof LiteralNode) {
       emit(constant.initializer());
     } else {
-      current.emitCall(runtime.tagVoid);
+      // Calculated on the first use. The global keeps the reference, and readers borrow it.
+      final var value = module.addGlobal(WasmOpcode.TYPE_I64, true, UNKNOWN);
+      current.emitGlobalGet(value);
+      current.emitI64Const(UNKNOWN);
+      current.emit(I64_EQ);
+      current.emitIf(WasmOpcode.TYPE_VOID);
+      emitOwning(constant.initializer());
+      emitExpect(constant.type(), constant.initializer());
+      current.emitGlobalSet(value);
+      current.emit(END);
+      current.emitGlobalGet(value);
     }
 
     state.inFunction = false;
@@ -281,61 +316,58 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     state.decreasesGlobal = -1;
     state.currentEnsures = null;
     state.currentFunctionName = function.name();
+    returns = function.returns();
 
-    // Bind parameters as the first locals (slots 0..arity-1).
+    // Bind parameters as the first locals (slots 0..arity-1). They are borrowed, except for those
+    // that the caller hands over (see takes), which every exit from the function releases.
+    held = new ArrayList<>();
+    // The default values belong to the call, so it counts before they are calculated.
+    descend(state.label(function.name()));
     for (var i = 0; i < function.parameters().size(); i++) {
       final var parameter = function.parameters().get(i);
+      // The caller passes void for a missing argument. The default value is evaluated before the
+      // parameter has its name, so it sees only the parameters before its own.
+      if (parameter.hasDefault()) {
+        current.emitLocalGet(i);
+        current.emitI64Const(WasmRuntime.VOID);
+        current.emit(I64_EQ);
+        current.emitIf(WasmOpcode.TYPE_VOID);
+        emitOwning(parameter.initial());
+        current.emitLocalSet(i);
+        current.emit(END);
+      }
       state.scope().put(parameter.name(), i);
       final var nominal = resolver.nominalType(parameter.type());
       if (nominal != null) {
         state.typeScope().put(parameter.name(), nominal);
       }
-      recordPrimitive(parameter.name(), parameter.type());
-    }
-
-    // Fill in default arguments for any parameter whose value is tagged void.
-    // The caller pads missing arguments with TAG_VOID; the default expression
-    // is evaluated here so it can reference earlier parameter locals.
-    for (var i = 0; i < function.parameters().size(); i++) {
-      final var parameter = function.parameters().get(i);
-      if (!parameter.hasDefault()) continue;
-      current.emitLocalGet(i);
-      current.emitI64Const(WasmRuntime.TAG_VOID);
-      current.emit(I64_EQ);
-      current.emitIf(WasmOpcode.TYPE_VOID);
-      emit(parameter.initial());
-      current.emitLocalSet(i);
-      current.emit(END);
+      state.declare(parameter.name(), new WasmTyped(state.moduleKey(), parameter.type()));
+      if (takes(function, i)) hold(parameter.name(), i);
     }
 
     // Reject NaN for any float-typed parameter. Matches the interpreter's
     // reject() and the C backend's per-parameter guard (CCodeGenerator:571).
-    // We emit the check only when the declared type is `float` or a union
-    // containing `float`; other types cannot carry a NaN payload.
+    // We emit the check only when the declared type is `float`, a union
+    // containing `float` or a type variable; other types cannot carry a NaN payload.
+    // The functions that only call a builtin take values of any type, whatever they declare.
+    final var library = state.moduleKey().equals(BuiltinRegistry.module(function.name()));
     for (var i = 0; i < function.parameters().size(); i++) {
       final var parameter = function.parameters().get(i);
-      if (!acceptsFloat(parameter.type())) continue;
-      emitNaNReject(i, function.name());
+      if (!library && !acceptsFloat(parameter.type())) continue;
+      emitNaNReject(i, state.label(function.name()));
     }
 
     // === Contract prologue ===
     // requires: trap if the precondition is false.
     if (function.hasRequires()) {
-      emit(function.requires());
-      current.emitCall(runtime.untagInt);
-      current.emit(I64_EQZ); // 1 if false (precondition failed)
-      current.emitIf(WasmOpcode.TYPE_VOID);
-      final var offset = intern("Requires contract failed for function: " + function.name());
-      current.emitI32Const(offset);
-      current.emitCall(runtime.trapWithMessage);
-      current.emit(END);
+      require(
+          function.requires(),
+          "Requires contract failed for function: " + state.label(function.name()));
     }
 
-    // ensures: allocate a local for the would-be return value, plus a name
-    // binding for `result` so the postcondition expression can reference it.
+    // ensures: allocate a local for the would-be return value.
     if (function.hasEnsures()) {
       state.resultLocal = current.addLocal(WasmOpcode.TYPE_I64);
-      state.scope().put("result", state.resultLocal);
       state.ensuresActive = true;
       state.currentEnsures = function.ensures();
     }
@@ -356,44 +388,17 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
       current.emitGlobalGet(state.decreasesGlobal);
       current.emitLocalSet(state.savedDecreasesLocal);
 
-      // Evaluate the new measure into a local so we can re-use it.
-      final var measure = current.addLocal(WasmOpcode.TYPE_I64);
-      emit(function.decreases());
-      current.emitCall(runtime.untagInt);
-      current.emitLocalSet(measure);
-
-      // Negative measure → trap.
-      current.emitLocalGet(measure);
-      current.emitI64Const(0);
-      current.emit(I64_LT_S);
-      current.emitIf(WasmOpcode.TYPE_VOID);
-      current.emitI32Const(
-          intern("Decreases measure must be non-negative for: " + function.name()));
-      current.emitCall(runtime.trapWithMessage);
-      current.emit(END);
-
-      // If a parent call is in-flight (saved >= 0), require strict decrease.
-      // Sentinel -1 means "no parent call".
+      final var measure = operand(function.decreases());
+      current.emitLocalGet(measure.slot());
       current.emitLocalGet(state.savedDecreasesLocal);
-      current.emitI64Const(0);
-      current.emit(I64_GE_S);
-      current.emitIf(WasmOpcode.TYPE_VOID);
-      current.emitLocalGet(measure);
-      current.emitLocalGet(state.savedDecreasesLocal);
-      current.emit(I64_GE_S); // new >= saved → trap
-      current.emitIf(WasmOpcode.TYPE_VOID);
-      current.emitI32Const(intern("Decreases clause not satisfied for: " + function.name()));
-      current.emitCall(runtime.trapWithMessage);
-      current.emit(END);
-      current.emit(END);
-
-      // Install the new measure as the current global value.
-      current.emitLocalGet(measure);
+      current.emitI32Const(intern(state.label(function.name())));
+      current.emitCall(state.host("safe_decrease"));
       current.emitGlobalSet(state.decreasesGlobal);
+      discard(measure);
     }
 
     // === Body emission ===
-    state.currentFunctionBody = function.body();
+    state.pushScope();
     for (final var statement : function.body()) {
       emit(statement);
     }
@@ -401,17 +406,10 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     // === Fallthrough epilogue ===
     // Functions in SAFE always return a value; if no explicit return was
     // emitted, the natural fallthrough pushes tagged void.
-    // Release body-level heap locals before returning — params stay alive
-    // for the caller (borrowed-reference convention).
-    emitFunctionBodyScopeRelease(null);
-    current.emitCall(runtime.tagVoid);
-    if (state.ensuresActive || state.decreasesActive) {
-      // With contracts active, that fallthrough goes through the same
-      // epilogue helper that visitReturn uses, so ensures/decreases
-      // handling is uniform.
-      emitFunctionEpilogue(/* alsoReturn= */ false);
-    }
-    state.currentFunctionBody = null;
+    current.emitI64Const(WasmRuntime.VOID);
+    emitFunctionEpilogue();
+    state.popScope();
+    releaseTo(0);
 
     // Clean up scratch state. The flags are reset on the next function entry,
     // but clearing here makes it impossible for stale state to leak between
@@ -421,8 +419,10 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     state.resultLocal = -1;
     state.savedDecreasesLocal = -1;
     state.decreasesGlobal = -1;
+    state.depthLocal = -1;
     state.currentEnsures = null;
     state.currentFunctionName = null;
+    returns = null;
 
     state.inFunction = false;
     state.popScope();
@@ -441,6 +441,268 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     current = null;
   }
 
+  // ========== Ownership ==========
+
+  /** Record that the local {@code slot}, holding the variable {@code name}, owns its value. */
+  private void hold(final String name, final int slot) {
+    final var kind = state.resolvePrimitive(name);
+    if (!WasmOperand.isPlain(kind)) held.add(new WasmOperand(slot, kind, true));
+  }
+
+  private boolean isHeld(final int slot) {
+    return held.stream().anyMatch(local -> local.slot() == slot);
+  }
+
+  /** Evaluate {@code node} into a local, whose value is used after {@code later} is evaluated. */
+  private WasmOperand operand(final ASTNode node, final ASTNode... later) {
+    emit(node);
+    final var kept = isChanged(node, Arrays.asList(later));
+    if (kept) WasmEmit.keep(current, state, kind(node));
+    final var slot = current.addLocal(WasmOpcode.TYPE_I64);
+    current.emitLocalSet(slot);
+    return new WasmOperand(
+        slot, kind(node), kept || !(node instanceof LiteralNode) && !borrows(node));
+  }
+
+  /** True when {@code node} borrows from a variable that code in {@code later} writes to. */
+  private boolean isChanged(final ASTNode node, final Iterable<ASTNode> later) {
+    return borrows(node) && Writes.change(node, later);
+  }
+
+  /** Release {@code operand} if it was only for one use. */
+  private void discard(final WasmOperand operand) {
+    if (operand.owned()) release(operand);
+  }
+
+  private void release(final WasmOperand operand) {
+    WasmEmit.release(current, state, operand.slot(), operand.kind());
+  }
+
+  /** Leave a scope: release the locals kept since {@code held} had {@code mark} entries. */
+  private void releaseTo(final int mark) {
+    final var scope = held.subList(mark, held.size());
+    scope.forEach(this::release);
+    scope.clear();
+  }
+
+  /**
+   * True when {@link #emit} leaves a reference that belongs to a variable or to a field of one.
+   * Every other expression leaves a reference that its user takes over.
+   */
+  private boolean borrows(final ASTNode node) {
+    return switch (node) {
+      case VariableReferenceNode reference -> isLocal(reference) || constant(reference) != null;
+      case FieldAccessNode access -> borrows(access.receiver());
+      default -> false;
+    };
+  }
+
+  /**
+   * True when {@code function} takes over the reference to an argument: when it writes to the
+   * parameter, or may put a default value in it. Other parameters are borrowed, which saves a
+   * retain and a release for each call.
+   */
+  private boolean takes(final FunctionDeclarationNode function, final int index) {
+    if (index >= function.parameters().size()) return false;
+    final var parameter = function.parameters().get(index);
+    return parameter.hasDefault()
+        || writes
+            .computeIfAbsent(function, ignored -> Writes.of(function.code()))
+            .contains(parameter.name());
+  }
+
+  /** Emit arguments and the call, and release the temporary values that the callee borrowed. */
+  private void emitCall(
+      final FunctionCallNode node, final IntPredicate taken, final Runnable call) {
+    final var arguments = node.arguments();
+    // Builtins look at the values themselves, and the parameters in their modules are only
+    // examples.
+    final var function =
+        node.hasPrefix() && node.prefix().equals(BuiltinRegistry.module(node.name()))
+            ? null
+            : declaration(node);
+    final var parameters = function == null ? List.<ParameterNode>of() : function.parameters();
+    final var temporaries = new ArrayList<WasmOperand>();
+    for (int i = 0; i < arguments.size(); i++) {
+      final var argument = arguments.get(i);
+      final var type = i < parameters.size() ? parameters.get(i).type() : null;
+      if (taken.test(i)) {
+        emitOwning(argument);
+        emitExpect(type, argument);
+        continue;
+      }
+      emit(argument);
+      emitExpect(type, argument);
+      final var kind = kind(argument);
+      if (argument instanceof LiteralNode || WasmOperand.isPlain(kind)) continue;
+      if (borrows(argument)) {
+        if (!isChanged(argument, arguments.subList(i + 1, arguments.size()))) continue;
+        WasmEmit.keep(current, state, kind);
+      }
+      final var slot = current.addLocal(WasmOpcode.TYPE_I64);
+      current.emitLocalTee(slot);
+      temporaries.add(new WasmOperand(slot, kind, true));
+    }
+    call.run();
+    temporaries.forEach(this::release);
+  }
+
+  /** Leave the old value of an assignment's target on the stack, and void in its place. */
+  private void take(final List<String> parts) {
+    if (parts.size() == 1) {
+      final var slot = state.resolveLocal(parts.getFirst());
+      current.emitLocalGet(slot);
+      current.emitI64Const(WasmRuntime.VOID);
+      current.emitLocalSet(slot);
+      return;
+    }
+    final var place = objects.place(current, parts);
+    current.emitLocalGet(place.pointer());
+    current.emitLoad(WasmOpcode.I64_LOAD, 3, place.offset());
+    current.emitLocalGet(place.pointer());
+    current.emitI64Const(WasmRuntime.VOID);
+    current.emitStore(WasmOpcode.I64_STORE, 3, place.offset());
+  }
+
+  /** True when {@code call} takes over the reference to the argument at {@code index}. */
+  private boolean takes(final FunctionCallNode call, final int index) {
+    if (isAppend(call)) return true;
+    final var function = declaration(call);
+    return function != null && takes(function, index);
+  }
+
+  private boolean isAppend(final FunctionCallNode call) {
+    return "append".equals(call.name())
+        && !registry.isClosure(call)
+        && call.arguments().size() == 2
+        && (call.hasPrefix()
+            ? call.prefix().equals(BuiltinRegistry.module("append"))
+            : !state.main || symbols.function("append").isEmpty());
+  }
+
+  /** The SAFE function that {@code call} runs, or null for builtins, constructors and closures. */
+  private FunctionDeclarationNode declaration(final FunctionCallNode call) {
+    if (call.hasPrefix()) {
+      return registry.program(call.prefix()) != null
+          ? registry.functions(call.prefix()).get(call.name())
+          : null;
+    }
+    if (registry.isClosure(call) || !state.main && BuiltinRegistry.isBuiltin(call.name()))
+      return null;
+    return symbols.declaration(call.name());
+  }
+
+  // ========== Static types ==========
+
+  /** The declared type of an expression, or null when it is not known. */
+  private WasmTyped typed(final ASTNode node) {
+    return switch (node) {
+      case VariableReferenceNode reference -> {
+        final var constant = constant(reference);
+        var type = constant != null ? constant.type() : null;
+        if (isLocal(reference)) type = state.declared(reference.parts().getFirst());
+        final var start = constant != null ? constant.parts() : 1;
+        for (final var part : reference.parts().subList(start, reference.parts().size())) {
+          type = field(type, part);
+        }
+        yield type;
+      }
+      case FieldAccessNode access -> field(typed(access.receiver()), access.field());
+      case IndexAccessNode access -> element(typed(access.container()), access.index());
+      case IfExpressionNode choice -> typed(choice.then());
+      case FunctionCallNode call -> result(call);
+      case ObjectCreationNode object ->
+          new WasmTyped(state.moduleKey(), new TypeNode(node.line(), node.column(), object.type()));
+      case ListLiteralNode list when !list.elements().isEmpty() ->
+          list(typed(list.elements().getFirst()));
+      default -> null;
+    };
+  }
+
+  private static WasmTyped list(final WasmTyped element) {
+    if (element == null) return null;
+    return new WasmTyped(
+        element.module(), TypeNode.withParameters(0, 0, "list", List.of(element.type())));
+  }
+
+  private WasmTyped field(final WasmTyped struct, final String name) {
+    if (struct == null) return null;
+    final var key = types.nominal(struct.module(), struct.type());
+    return key != null ? types.declared(key, name) : null;
+  }
+
+  private static WasmTyped element(final WasmTyped container, final ASTNode index) {
+    if (container == null) return null;
+    return switch (container.type().name()) {
+      case "list" -> container.parameter(0);
+      case "map" -> container.parameter(1);
+      case "tuple" ->
+          index instanceof LiteralNode.IntLiteral literal
+              ? container.parameter((int) literal.value())
+              : null;
+      default -> null;
+    };
+  }
+
+  private WasmTyped result(final FunctionCallNode call) {
+    if (registry.isClosure(call)) return null;
+    final var function = declaration(call);
+    final var signature = function != null ? function : BuiltinRegistry.signature(call.name());
+    if (signature == null || signature.returns() == null) return null;
+    final var name = signature.returns().fullName();
+    if (!name.contains("?")) {
+      return new WasmTyped(
+          call.hasPrefix() ? call.prefix() : state.moduleKey(), signature.returns());
+    }
+    final var known = registry.result(call);
+    if (known != null) return new WasmTyped(state.moduleKey(), known);
+    // A generic function that returns its first parameter's type, such as slice or reverse.
+    final var parameters = signature.parameters();
+    return !parameters.isEmpty()
+            && !call.arguments().isEmpty()
+            && name.equals(parameters.getFirst().type().fullName())
+        ? typed(call.arguments().getFirst())
+        : null;
+  }
+
+  /** The name of the type of an expression, or null when it is not known. */
+  private String kind(final ASTNode node) {
+    return switch (node) {
+      case LiteralNode.IntLiteral ignored -> "int";
+      case LiteralNode.UintLiteral ignored -> "uint";
+      case LiteralNode.FloatLiteral ignored -> "float";
+      case LiteralNode.StringLiteral ignored -> "string";
+      case LiteralNode.BoolLiteral ignored -> "boolean";
+      case StringInterpolationNode ignored -> "string";
+      case BinaryExpressionNode expression -> {
+        final var operator = expression.operator();
+        if (WasmBinaryEmitter.isTest(operator)) yield "boolean";
+        final var left = kind(expression.left());
+        if ("<<".equals(operator) || ">>".equals(operator)) {
+          yield WasmOperand.isNumber(left) ? left : null;
+        }
+        final var right = kind(expression.right());
+        if ("+".equals(operator) && ("string".equals(left) || "string".equals(right))) {
+          yield "string";
+        }
+        if (!WasmOperand.isNumber(left) || !WasmOperand.isNumber(right)) yield null;
+        if ("float".equals(left) || "float".equals(right)) yield "float";
+        yield left.equals(right) ? left : "uint";
+      }
+      case UnaryExpressionNode expression ->
+          "!".equals(expression.operator()) ? "boolean" : kind(expression.operand());
+      default -> {
+        if (registry.owner(node) != null) yield registry.owner(node).name();
+        final var type = typed(node);
+        yield type == null ? null : type.type().fullName();
+      }
+    };
+  }
+
+  private SymbolKey nominal(final WasmTyped type) {
+    return type != null ? types.nominal(type.module(), type.type()) : null;
+  }
+
   /**
    * Emit the contract epilogue for the function currently being compiled. The would-be return value
    * must be on top of the stack on entry; this helper:
@@ -451,25 +713,21 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
    *       postcondition is false.
    *   <li>Restores the parent call's decreases measure (if active).
    *   <li>Pushes {@code __result__} back onto TOS.
-   *   <li>If {@code alsoReturn} is true, emits a {@code RETURN} opcode.
    * </ol>
    */
-  private void emitFunctionEpilogue(final boolean alsoReturn) {
+  private void emitFunctionEpilogue() {
     if (state.ensuresActive) {
       current.emitLocalSet(state.resultLocal);
-      // Evaluate the ensures expression. `result` is already bound in the
-      // current scope to point at state.resultLocal (set in emitFunctionBody),
-      // so a VariableReferenceNode("result") inside the ensures expression
-      // resolves correctly.
-      emit(state.currentEnsures);
-      current.emitCall(runtime.untagInt);
-      current.emit(I64_EQZ); // 1 if false (postcondition failed)
-      current.emitIf(WasmOpcode.TYPE_VOID);
-      final var offset =
-          intern("Ensures contract failed for function: " + state.currentFunctionName);
-      current.emitI32Const(offset);
-      current.emitCall(runtime.trapWithMessage);
-      current.emit(END);
+      // The clause sees the parameters and `result`, but not the variables of the body.
+      final var body = state.leaveScope();
+      state.pushScope();
+      state.scope().put("result", state.resultLocal);
+      state.declare("result", new WasmTyped(state.moduleKey(), returns));
+      require(
+          state.currentEnsures,
+          "Ensures contract failed for function: " + state.label(state.currentFunctionName));
+      state.popScope();
+      state.enterScope(body);
       current.emitLocalGet(state.resultLocal);
     }
     if (state.decreasesActive) {
@@ -478,9 +736,44 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
       current.emitLocalGet(state.savedDecreasesLocal);
       current.emitGlobalSet(state.decreasesGlobal);
     }
-    if (alsoReturn) {
-      current.emit(RETURN);
-    }
+    ascend();
+  }
+
+  /** The runtime counts the calls that are inside each other. */
+  private void descend(final String label) {
+    final var depth = current.addLocal(WasmOpcode.TYPE_I32);
+    state.depthLocal = depth;
+    current.emitI32Const(WasmRuntime.DEPTH);
+    current.emitI32Const(WasmRuntime.DEPTH);
+    current.emitLoad(I32_LOAD, 2, 0);
+    current.emitLocalTee(depth);
+    current.emitI32Const(1);
+    current.emit(I32_ADD);
+    current.emitStore(I32_STORE, 2, 0);
+    current.emitLocalGet(depth);
+    current.emitI32Const(WasmRuntime.LIMIT);
+    current.emitLoad(I32_LOAD, 2, 0);
+    current.emit(I32_GE_S);
+    current.emitIf(WasmOpcode.TYPE_VOID);
+    current.emitI32Const(intern(label));
+    current.emitCall(state.host("safe_deep"));
+    current.emit(END);
+  }
+
+  private void ascend() {
+    current.emitI32Const(WasmRuntime.DEPTH);
+    current.emitLocalGet(state.depthLocal);
+    current.emitStore(I32_STORE, 2, 0);
+  }
+
+  /** Stop the program with {@code message} if {@code condition} is false. */
+  private void require(final ASTNode condition, final String message) {
+    test(condition);
+    current.emit(I32_EQZ);
+    current.emitIf(WasmOpcode.TYPE_VOID);
+    current.emitI32Const(intern(message));
+    current.emitCall(state.host("safe_stop"));
+    current.emit(END);
   }
 
   /**
@@ -493,31 +786,29 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     module.exportFunction("_start", index);
 
     current = new WasmFunction(index, type, 0);
+    held = new ArrayList<>();
     state.pushScope();
     state.inFunction = true;
 
-    // safe_set_heap(dataEnd) — initialise the bump allocator past our data.
-    current.emitI32Const(state.dataEnd());
-    current.emitCall(state.builtins.get("safe_set_heap"));
+    // The heap starts after the texts of the program, whose end is only known when all code exists.
+    final var heap = module.addGlobal(WasmOpcode.TYPE_I32, false, 0);
+    state.heap = heap;
+    current.emitGlobalGet(heap);
+    current.emitCall(state.host("safe_set_heap"));
 
-    // Phase 6.1: interned string literals have SAFE_REFS_IMMORTAL +
-    // SAFE_KIND_STRING baked into the data-section SAFEHeader by
-    // intern(), so retain/release on them short-circuit without needing
-    // a runtime init loop here (which wouldn't reach stdlib modules'
-    // data sections anyway — they have no _start).
+    // The names of structs and enums, for printing.
+    current.emitI32Const(intern(types.structNames()));
+    current.emitI32Const(intern(types.enumNames()));
+    current.emitCall(state.host("safe_describe"));
+
+    prepare(program);
 
     // Emit each top-level statement (declarations are handled separately).
     for (final var statement : program.statements()) {
       emit(statement);
     }
 
-    // Reclaim any cyclic garbage before exit (mirrors the native backend's
-    // shutdown collection). No-op when the roots buffer is empty.
-    current.emitCall(state.builtins.get("safe_collect_cycles"));
-
-    // Phase 0 instrumentation: report peak heap bytes at program end. The
-    // builtin is a no-op unless SAFE_HEAP_REPORT is set in the environment.
-    current.emitCall(state.builtins.get("safe_heap_report"));
+    current.emitCall(state.host("safe_finish"));
 
     state.inFunction = false;
     state.popScope();
@@ -535,49 +826,89 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
   }
 
   /**
-   * Intern a string literal into the data section. Layout: [8-byte SAFEHeader][4-byte length][UTF-8
-   * bytes] The returned offset points at the length prefix — the same pointer shape the C runtime
-   * expects — so {@code safe_header(body)} reads the eight bytes before it and finds a valid
-   * SAFEHeader stamped with SAFE_REFS_IMMORTAL and SAFE_KIND_STRING.
-   *
-   * <p>The header is baked into the data section at compile time so it works across modules: stdlib
-   * preloads (strings.wasm, std.wasm, etc.) don't run a _start init routine, so we can't rely on a
-   * runtime init loop to stamp the immortal magic. Writing the magic directly makes every module's
-   * intern pool consistent on the first retain/release.
-   *
-   * <p>SAFEHeader bytes 0..3 (refs) = 0xFFFFFFFF little-endian (SAFE_REFS_IMMORTAL), byte 4 (kind)
-   * = SAFE_KIND_STRING (8), rest zero.
+   * Put a text into the data section, and return the address of its first character. There is a
+   * zero byte after it, so it is also a C string. In front of it is what {@code SAFEString} has
+   * there: the length, the room for characters, and a header whose count never changes.
    */
   private int intern(final String text) {
     final var existing = state.strings.get(text);
-    if (existing != null) {
-      return existing;
-    }
-    // Prepend 8 bytes for SAFEHeader. The returned "body" is the length-
-    // prefix offset so it keeps the same semantics as before.
-    final var headerOffset = state.dataOffset;
-    final var bodyOffset = headerOffset + 8;
+    if (existing != null) return existing;
     final var bytes = text.getBytes(StandardCharsets.UTF_8);
-    final var payload = new byte[8 + 4 + bytes.length];
-    // SAFEHeader at 0..7: refs=0xFFFFFFFF (IMMORTAL), kind=SAFE_KIND_STRING(8),
-    // meta=0, size_class=0.
-    payload[0] = (byte) 0xFF;
-    payload[1] = (byte) 0xFF;
-    payload[2] = (byte) 0xFF;
-    payload[3] = (byte) 0xFF;
-    payload[4] = (byte) 8; // SAFE_KIND_STRING
-    // payload[5..7] stay zero
-    payload[8] = (byte) (bytes.length & 0xFF);
-    payload[9] = (byte) ((bytes.length >> 8) & 0xFF);
-    payload[10] = (byte) ((bytes.length >> 16) & 0xFF);
-    payload[11] = (byte) ((bytes.length >> 24) & 0xFF);
-    System.arraycopy(bytes, 0, payload, 12, bytes.length);
-    module.addData(headerOffset, payload);
-    state.strings.put(text, bodyOffset);
-    state.dataOffset = headerOffset + payload.length;
-    // Round up to 8-byte alignment so subsequent allocations stay aligned.
-    state.dataOffset = (state.dataOffset + 7) & ~7;
-    return bodyOffset;
+    final var ascii = bytes.length == text.length();
+    final var block =
+        ByteBuffer.allocate(16 + bytes.length + 1)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(bytes.length)
+            .putInt(bytes.length)
+            .put(header(WasmRuntime.KIND_STRING, ascii ? 1 : 0))
+            .put(bytes);
+    final var address = data(block.array()) + 16;
+    state.strings.put(text, address);
+    return address;
+  }
+
+  /** The header of a block that exists as long as the program. */
+  private static byte[] header(final int kind, final int meta) {
+    return ByteBuffer.allocate(8)
+        .order(ByteOrder.LITTLE_ENDIAN)
+        .putInt(-1)
+        .put((byte) kind)
+        .put((byte) 0)
+        .putShort((short) meta)
+        .array();
+  }
+
+  private int data(final byte[] content) {
+    final var address = state.dataOffset;
+    module.addData(address, content);
+    state.dataOffset = (address + content.length + 7) & ~7;
+    return address;
+  }
+
+  /** The value of a literal. Texts and large numbers are in the data section. */
+  private long literal(final LiteralNode node) {
+    return switch (node) {
+      case LiteralNode.IntLiteral number -> integer(number.value());
+      case LiteralNode.UintLiteral number ->
+          number.value() >>> 60 == 0
+              ? number.value() << WasmRuntime.TAG_BITS | WasmRuntime.TAG_UINT
+              : number(number.value(), WasmRuntime.KIND_UINT);
+      case LiteralNode.FloatLiteral number -> decimal(number.value());
+      case LiteralNode.BoolLiteral bool -> bool.value() ? WasmRuntime.TRUE : WasmRuntime.FALSE;
+      case LiteralNode.StringLiteral string -> text(string.value());
+    };
+  }
+
+  private long text(final String value) {
+    return WasmRuntime.address(intern(value), WasmRuntime.TAG_STRING);
+  }
+
+  private long integer(final long value) {
+    final var word = WasmRuntime.tagged(value);
+    return word == WasmRuntime.VOID ? number(value, WasmRuntime.KIND_INT) : word;
+  }
+
+  private long decimal(final double value) {
+    final var word = WasmRuntime.tagged(value);
+    return word == WasmRuntime.VOID
+        ? number(Double.doubleToRawLongBits(value), WasmRuntime.KIND_FLOAT)
+        : word;
+  }
+
+  /** The value of a number that does not fit into a value itself. */
+  private long number(final long bits, final int kind) {
+    final var address =
+        state.numbers.computeIfAbsent(
+            List.of((long) kind, bits),
+            ignored ->
+                data(
+                        ByteBuffer.allocate(16)
+                            .order(ByteOrder.LITTLE_ENDIAN)
+                            .put(header(kind, 0))
+                            .putLong(bits)
+                            .array())
+                    + 8);
+    return WasmRuntime.address(address, WasmRuntime.TAG_NUMBER);
   }
 
   // ========== Visitor entry helper ==========
@@ -599,7 +930,7 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
   /** True when {@code type} is {@code float} or a union that includes {@code float}. */
   private static boolean acceptsFloat(final TypeNode type) {
     if (type == null) return false;
-    if ("float".equals(type.fullName())) return true;
+    if (type.isVariable() || "float".equals(type.fullName())) return true;
     if (type.isUnion() && type.members() != null) {
       for (final var member : type.members()) {
         if ("float".equals(member.fullName())) return true;
@@ -608,34 +939,39 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     return false;
   }
 
-  /**
-   * Emit a NaN guard for the parameter at {@code slot}. The parameter is a tagged i64; if the tag
-   * is {@code TAG_FLOAT} and the payload is NaN ({@code f != f}), trap with a diagnostic message.
-   */
+  /** Stop the program if the local {@code slot}, an argument of {@code name}, is NaN. */
   private void emitNaNReject(final int slot, final String name) {
-    // if ((v & 0xF) == TAG_FLOAT) { ... }
     current.emitLocalGet(slot);
-    current.emitI64Const(WasmRuntime.TAG_MASK);
-    current.emit(I64_AND);
-    current.emitI64Const(WasmRuntime.TAG_FLOAT);
+    current.emitI64Const(WasmRuntime.NAN);
     current.emit(I64_EQ);
     current.emitIf(WasmOpcode.TYPE_VOID);
-
-    // f = reinterpret((v & ~TAG_MASK)); if (f != f) trap
-    final var raw = current.addLocal(WasmOpcode.TYPE_F64);
-    current.emitLocalGet(slot);
-    current.emitI64Const(~WasmRuntime.TAG_MASK);
-    current.emit(I64_AND);
-    current.emit(F64_REINTERPRET_I64);
-    current.emitLocalTee(raw);
-    current.emitLocalGet(raw);
-    current.emit(F64_NE); // NaN != NaN → 1
-    current.emitIf(WasmOpcode.TYPE_VOID);
-    current.emitI32Const(intern("NaN is not allowed as an argument to function '" + name + "'"));
-    current.emitCall(runtime.trapWithMessage);
+    current.emitI32Const(intern(name));
+    current.emitCall(state.host("safe_reject"));
     current.emit(END);
+  }
 
-    current.emit(END);
+  /** Leave 1 on the stack if the condition {@code node} holds, otherwise 0. */
+  private void test(final ASTNode node) {
+    switch (node) {
+      case LiteralNode.BoolLiteral literal -> current.emitI32Const(literal.value() ? 1 : 0);
+      case BinaryExpressionNode expression when WasmBinaryEmitter.isTest(expression.operator()) ->
+          binary.test(expression);
+      case UnaryExpressionNode expression when "!".equals(expression.operator()) -> {
+        test(expression.operand());
+        current.emit(I32_EQZ);
+      }
+      default -> {
+        final var value = operand(node);
+        current.emitLocalGet(value.slot());
+        if (value.is("boolean")) {
+          current.emitI64Const(WasmRuntime.TRUE);
+          current.emit(I64_EQ);
+        } else {
+          current.emitCall(state.host("safe_truth"));
+        }
+        discard(value);
+      }
+    }
   }
 
   // ========== AST visitor methods ==========
@@ -658,30 +994,9 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
         registerFunction(function);
       } else if (declaration instanceof VariableDeclarationNode constant) {
         registerConstant(constant);
+        constants.put(constant.name(), new WasmTyped(state.moduleKey(), constant.type()));
       }
     }
-
-    // Phase 3: ask the registrar to allocate a stub function for every builtin
-    // referenced in this program. The stub bodies are emitted by the deferred
-    // queue once all user functions have been registered.
-    registrar.register(
-        node,
-        (name, index, type, arity) -> {
-          try {
-            emitter.compile(name, index, type, arity);
-          } catch (final RuntimeException error) {
-            throw new CompilerException(
-                "WASM backend: failed to emit builtin stub '"
-                    + name
-                    + "' (index "
-                    + index
-                    + ") in module '"
-                    + state.name
-                    + "': "
-                    + error.getMessage(),
-                error);
-          }
-        });
 
     // Phase 4: emit each user function body and constant accessor body.
     for (final var declaration : node.declarations()) {
@@ -695,6 +1010,8 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     // Phase 5: emit the main entry point if this is the top-level program.
     if (state.main) {
       emitStart(node);
+    } else if (calculates()) {
+      emitPrepare(node);
     }
 
     // Phase 6: drain the deferred queue (builtin stub bodies, lambdas, etc.).
@@ -715,6 +1032,8 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
       }
     }
 
+    if (state.main) module.patchGlobal(state.heap, state.dataEnd());
+
     // Phase 7: install the lambda function table entries. Each entry binds a
     // table slot to the WASM function index of a planned lambda body.
     for (var i = 0; i < state.tableEntries.size(); i++) {
@@ -734,308 +1053,192 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
   @Override
   public SymbolKey visitVariableDeclaration(final VariableDeclarationNode node) {
     if (node.hasInitializer()) {
-      // Heap locals take ownership via emitOwning (handles mixed-arm
-      // ternaries). Scalar locals just emit the initializer; retain on
-      // scalar tags is a cheap tag-dispatch no-op but the branch into
-      // runtime is still worth avoiding.
-      if (WasmRefcount.isHeapType(typeFullName(node.type()))) {
-        emitOwning(node.initializer());
-      } else {
-        emit(node.initializer());
-      }
+      emitOwning(node.initializer());
+      emitExpect(node.type(), node.initializer());
     } else {
-      current.emitCall(runtime.tagVoid);
+      current.emitI64Const(WasmRuntime.VOID);
     }
     final var slot = state.allocLocal(current, node.name(), resolver.nominalType(node.type()));
     current.emitLocalSet(slot);
-    recordPrimitive(node.name(), node.type());
+    state.declare(node.name(), new WasmTyped(state.moduleKey(), node.type()));
+    hold(node.name(), slot);
     return null;
-  }
-
-  /** Extract SAFE type name from a TypeNode, null-safe. */
-  private static String typeFullName(final TypeNode type) {
-    return type == null ? null : type.fullName();
-  }
-
-  /**
-   * Track the SAFE primitive type (if any) for a variable so binary expressions can dispatch on it.
-   * Nominal types are tracked separately via {@link WasmCompilationState#typeScope()}.
-   */
-  private void recordPrimitive(final String name, final TypeNode type) {
-    if (type == null) return;
-    final var full = type.fullName();
-    if (full == null || full.isBlank()) return;
-    // Only track simple primitive names; leave compound/generic types alone.
-    switch (full) {
-      case "int", "uint", "float", "string", "bool", "boolean", "void", "bytes" ->
-          state.primitiveScope().put(name, full);
-      default -> {}
-    }
   }
 
   @Override
   public SymbolKey visitAssignment(final AssignmentNode node) {
-    if (node.parts().size() == 1) {
-      final var name = node.parts().getFirst();
-      final var local = state.resolveLocal(name);
-      if (local < 0) {
-        throw new CompilerException("WASM backend: unresolved assignment target '" + name + "'");
-      }
-      if (mayBeHeap(name)) {
-        emitHeapReassignment(local, node.value());
-      } else {
-        emit(node.value());
-        current.emitLocalSet(local);
-      }
+    final var parts = node.parts();
+    final var name = parts.getFirst();
+    final var local = state.resolveLocal(name);
+    if (local < 0) {
+      throw new CompilerException("WASM backend: unresolved assignment target '" + name + "'");
+    }
+    final var declared = parts.size() == 1 ? state.declared(name) : null;
+    final var type = declared == null ? null : declared.type();
+    final var kind =
+        parts.size() == 1
+            ? state.resolvePrimitive(name)
+            : kind(new VariableReferenceNode(node.line(), node.column(), parts));
+    if (parts.size() == 1 && WasmOperand.isPlain(kind)) {
+      emit(node.value());
+      emitExpect(type, node.value());
+      current.emitLocalSet(local);
       return null;
     }
-    // Nested field assignment (e.g. `foo.bar = value`) delegates to the
-    // object compiler which knows how to walk the field chain.
-    objects.assignment(current, node);
+    final var outer = handover;
+    handover =
+        WasmOperand.isNumber(kind)
+            ? Set.of()
+            : "string".equals(kind)
+                ? extended(node.value(), parts)
+                : Handover.of(node.value(), parts, this::takes);
+    emitOwning(node.value());
+    emitExpect(type, node.value());
+    handover = outer;
+    final var value = current.addLocal(WasmOpcode.TYPE_I64);
+    current.emitLocalSet(value);
+    if (parts.size() == 1) {
+      release(new WasmOperand(local, kind, true));
+      current.emitLocalGet(value);
+      current.emitLocalSet(local);
+    } else {
+      objects.store(current, objects.place(current, parts), value);
+    }
     return null;
   }
 
-  /**
-   * True when the named local might hold a heap-tagged value that needs RC bookkeeping on
-   * reassignment. Skipped for known scalars (int/uint/float/ bool/void); a missing primitive record
-   * is assumed heap so RC discipline stays correct even for types we haven't classified statically.
-   */
-  private boolean mayBeHeap(final String name) {
-    final var primitive = state.resolvePrimitive(name);
-    if (primitive == null) return true;
-    return switch (primitive) {
-      case "int", "uint", "float", "bool", "boolean", "void" -> false;
-      default -> true;
-    };
+  /** The read of {@code target} in {@code target = target + ...}, whose text can grow in place. */
+  private Set<ASTNode> extended(final ASTNode value, final List<String> target) {
+    var node = value;
+    while (node instanceof BinaryExpressionNode sum
+        && "+".equals(sum.operator())
+        && "string".equals(kind(sum.left()))
+        && Handover.mentions(sum.right(), target.getFirst()) == 0) {
+      node = sum.left();
+    }
+    return node != value && Handover.reads(node, target)
+        ? Set.of(node)
+        : Handover.of(value, target, this::takes);
   }
 
   /**
-   * Emit refcount-balanced reassignment {@code local = rhs}.
-   *
-   * <p>Strategy depends on rhs shape:
-   *
-   * <ul>
-   *   <li>Ternary — recurse into each arm with the full assignment, so the fresh-vs-aliased
-   *       decision matches the branch actually taken.
-   *   <li>Fresh producer (function call, constructor) — no retain; guarded release (skip when rhs
-   *       returned the same pointer, as happens with {@code list_append} mutating in place).
-   *   <li>Aliased expression (variable ref, field access, etc.) — retain, unconditional release.
-   *       Self-assign {@code x = x} balances because retain and release cancel.
-   * </ul>
+   * Emit {@code node} so the value left on the stack is a reference that the code using it takes
+   * over, and return its nominal type.
    */
-  private void emitHeapReassignment(final int local, final ASTNode rhs) {
-    if (rhs instanceof IfExpressionNode ifExpr) {
-      emit(ifExpr.condition());
-      current.emitCall(runtime.untagInt);
-      current.emit(I32_WRAP_I64);
-      current.emitIf(WasmOpcode.TYPE_VOID);
-      emitHeapReassignment(local, ifExpr.then());
-      current.emit(ELSE);
-      if (ifExpr.hasOtherwise()) {
-        emitHeapReassignment(local, ifExpr.otherwise());
-      }
-      current.emit(END);
-      return;
+  private SymbolKey emitOwning(final ASTNode node) {
+    if (handover.contains(node)) {
+      final var parts = ((VariableReferenceNode) node).parts();
+      take(parts);
+      return nominal(typed(node));
     }
-    emit(rhs);
-    final var tmp = current.addLocal(WasmOpcode.TYPE_I64);
-    if (rc.isFreshProducer(rhs)) {
-      // Fresh RHS owns its +1; pointer-guard so a mutation-in-place
-      // producer (same pointer) doesn't free data we just wrote.
-      current.emitLocalSet(tmp);
-      current.emitLocalGet(tmp);
-      current.emitLocalGet(local);
-      current.emit(I64_NE);
-      current.emitIf(WasmOpcode.TYPE_VOID);
-      current.emitLocalGet(local);
-      current.emitCall(runtime.releaseTagged);
-      current.emit(END);
-    } else {
-      // Aliased RHS: retain then unconditional release. Self-assign
-      // (x = x) balances because retain+release cancel on the same block.
-      current.emitCall(runtime.retainTagged);
-      current.emitLocalSet(tmp);
-      current.emitLocalGet(local);
-      current.emitCall(runtime.releaseTagged);
-    }
-    current.emitLocalGet(tmp);
-    current.emitLocalSet(local);
-  }
-
-  /**
-   * Emit {@code node} so the value left on the stack is an owning reference. Used by
-   * container/struct construction and variable declaration. Ternaries recurse per-arm so each
-   * branch yields owning.
-   */
-  private void emitOwning(final ASTNode node) {
     if (node instanceof IfExpressionNode ifExpr) {
-      emit(ifExpr.condition());
-      current.emitCall(runtime.untagInt);
-      current.emit(I32_WRAP_I64);
+      test(ifExpr.condition());
       current.emitIf(WasmOpcode.TYPE_I64);
-      emitOwning(ifExpr.then());
+      final var type = emitOwning(ifExpr.then());
       current.emit(ELSE);
       if (ifExpr.hasOtherwise()) {
         emitOwning(ifExpr.otherwise());
       } else {
-        current.emitCall(runtime.tagVoid);
+        current.emitI64Const(WasmRuntime.VOID);
       }
       current.emit(END);
-      return;
+      return type;
     }
-    emit(node);
-    if (!rc.isFreshProducer(node)) {
-      current.emitCall(runtime.retainTagged);
+    if (node instanceof CaseExpressionNode branches) {
+      return emitCase(branches);
     }
+    if (node instanceof DoExpressionNode block) {
+      return emitDo(block);
+    }
+    final var type = emit(node);
+    if (borrows(node)) WasmEmit.keep(current, state, kind(node));
+    return type;
   }
 
   @Override
   public SymbolKey visitForStatement(final ForStatementNode node) {
-    // Compile the iterable and save it to a local (tagged).
-    emit(node.iterable());
+    // The loop holds its own reference, so writes in the body do not change what it iterates.
+    emitOwning(node.iterable());
+    current.emitCall(state.host("safe_iterate"));
     final var iterable = current.addLocal(WasmOpcode.TYPE_I64);
-    current.emitLocalSet(iterable);
+    current.emitLocalTee(iterable);
+    WasmEmit.pointer(current);
+    final var list = current.addLocal(WasmOpcode.TYPE_I32);
+    current.emitLocalSet(list);
+    final var mark = held.size();
+    held.add(new WasmOperand(iterable, "list", true));
 
-    // If the iterable is a map, replace it with its key list so the loop
-    // below can iterate over the keys uniformly.
-    current.emitLocalGet(iterable);
-    current.emitCall(runtime.tag);
-    current.emitI32Const(WasmRuntime.TAG_MAP);
-    current.emit(I32_EQ);
-    current.emitIf(WasmOpcode.TYPE_VOID);
-    current.emitLocalGet(iterable);
-    current.emitCall(support.mapKeys());
-    current.emitLocalSet(iterable);
-    current.emit(END);
-
-    // If the iterable is a string, expand it to a list of single-character
-    // strings via safe_str_chars so the same loop body works.
-    current.emitLocalGet(iterable);
-    current.emitCall(runtime.tag);
-    current.emitI32Const(WasmRuntime.TAG_STRING);
-    current.emit(I32_EQ);
-    current.emitIf(WasmOpcode.TYPE_VOID);
-    current.emitLocalGet(iterable);
-    current.emitCall(runtime.untagPointer);
-    current.emitCall(state.builtins.get("safe_str_chars"));
-    WasmEmit.retagPointer(current, WasmRuntime.TAG_LIST);
-    current.emitLocalSet(iterable);
-    current.emit(END);
-
-    // length = listLength(iterable) (raw i64 after untag)
-    current.emitLocalGet(iterable);
-    current.emitCall(support.listLength());
-    current.emitCall(runtime.untagInt);
-    final var length = current.addLocal(WasmOpcode.TYPE_I64);
-    current.emitLocalSet(length);
-
-    // index = 0 (raw i64)
-    final var index = current.addLocal(WasmOpcode.TYPE_I64);
-    current.emitI64Const(0);
-    current.emitLocalSet(index);
+    // The address of the next element, and the one after the last.
+    final var next = current.addLocal(WasmOpcode.TYPE_I32);
+    current.emitLocalGet(list);
+    current.emitI32Const(WasmRuntime.FIELDS);
+    current.emit(I32_ADD);
+    current.emitLocalSet(next);
+    final var end = current.addLocal(WasmOpcode.TYPE_I32);
+    current.emitLocalGet(next);
+    current.emitLocalGet(list);
+    current.emitLoad(I32_LOAD, 2, 0);
+    current.emitI32Const(3);
+    current.emit(I32_SHL);
+    current.emit(I32_ADD);
+    current.emitLocalSet(end);
 
     // Push a fresh scope for the loop variable.
     state.pushScope();
-    final var loopVar = state.allocLocal(current, node.variable(), null);
+    final var source = typed(node.iterable());
+    final var item =
+        source != null
+            ? source.parameter(0)
+            : node.iterable() instanceof RangeNode
+                ? new WasmTyped(state.moduleKey(), new TypeNode(node.line(), node.column(), "int"))
+                : null;
+    final var loopVar = state.allocLocal(current, node.variable(), nominal(item));
+    state.declare(node.variable(), item);
+    hold(node.variable(), loopVar);
 
-    // block { loop { br_if 1 (index >= length); body; index++; br 0 } }
     current.emitBlock(WasmOpcode.TYPE_VOID);
     current.emitLoop(WasmOpcode.TYPE_VOID);
+    current.emitLocalGet(next);
+    current.emitLocalGet(end);
+    current.emit(I32_GE_U);
+    current.emitBrIf(1);
 
-    current.emitLocalGet(index);
-    current.emitLocalGet(length);
-    current.emit(I64_GE_S);
-    current.emitBrIf(1); // exit outer block if index >= length
-
-    // loopVar = listGet(iterable, tagged_index)
-    current.emitLocalGet(iterable);
-    current.emitLocalGet(index);
-    current.emitCall(runtime.tagInt);
-    current.emitCall(support.listGet());
+    current.emitLocalGet(next);
+    current.emitLoad(WasmOpcode.I64_LOAD, 3, 0);
+    WasmEmit.keep(current, state, state.resolvePrimitive(node.variable()));
     current.emitLocalSet(loopVar);
 
     for (final var statement : node.body()) {
       emit(statement);
     }
 
-    // Scope-release: drop heap-tagged body locals at iteration end so
-    // per-iteration allocations don't leak across iterations. The loop
-    // variable itself was retain-on-alias when written via listGet (which
-    // returns an owning ref), so release here balances.
-    emitIterationScopeRelease(node.body(), node.variable());
+    // Drop what this iteration kept: the loop variable and the variables the body declares.
+    releaseTo(mark + 1);
 
-    // index = index + 1; continue
-    current.emitLocalGet(index);
-    current.emitI64Const(1);
-    current.emit(I64_ADD);
-    current.emitLocalSet(index);
+    current.emitLocalGet(next);
+    current.emitI32Const(8);
+    current.emit(I32_ADD);
+    current.emitLocalSet(next);
     current.emitBr(0);
 
     current.emit(END); // loop
     current.emit(END); // block
 
+    releaseTo(mark);
     state.popScope();
     return null;
-  }
-
-  /**
-   * Release every heap-tagged local declared directly in a loop body, plus (if non-null) the loop
-   * variable itself. safe_rc_release_tagged is tag- dispatched so scalar locals (int counters etc.)
-   * slip through as a cheap no-op. Only direct {@link VariableDeclarationNode} children of the body
-   * list are released — nested scopes (case bindings, inner {@code do} blocks) manage their own
-   * lifetimes.
-   */
-  private void emitIterationScopeRelease(final List<ASTNode> body, final String loopVar) {
-    for (final var stmt : body) {
-      if (stmt instanceof VariableDeclarationNode decl) {
-        final var slot = state.resolveLocal(decl.name());
-        if (slot >= 0 && mayBeHeap(decl.name())) {
-          current.emitLocalGet(slot);
-          current.emitCall(runtime.releaseTagged);
-        }
-      }
-    }
-    if (loopVar != null) {
-      final var slot = state.resolveLocal(loopVar);
-      if (slot >= 0) {
-        current.emitLocalGet(slot);
-        current.emitCall(runtime.releaseTagged);
-      }
-    }
   }
 
   @Override
   public SymbolKey visitWhileStatement(final WhileStatementNode node) {
     // Constrained while: the bound is pre-evaluated and decremented each
     // iteration; exit when the bound hits zero or the user condition is false.
-    emit(node.bound());
-    current.emitCall(runtime.untagInt);
+    final var bound = operand(node.bound());
+    current.emitLocalGet(bound.slot());
+    current.emitCall(state.host("safe_bound"));
     final var remaining = current.addLocal(WasmOpcode.TYPE_I64);
     current.emitLocalSet(remaining);
-
-    // Negative bound → trap. The other backends (Interpreter:595,
-    // BytecodeVM, CCodeGenerator:934) all reject this; silently exiting
-    // with zero iterations would hide user errors.
-    current.emitLocalGet(remaining);
-    current.emitI64Const(0);
-    current.emit(I64_LT_S);
-    current.emitIf(WasmOpcode.TYPE_VOID);
-    current.emitI32Const(intern("While loop bound must be non-negative"));
-    current.emitCall(runtime.trapWithMessage);
-    current.emit(END);
-
-    // Bounds over MAX_WHILE_BOUND trap too — mirror the interpreter/bytecode/JVM/C so a
-    // user-controlled bound cannot burn CPU on this backend either.
-    current.emitLocalGet(remaining);
-    current.emitI64Const(io.safelang.runtime.SAFEValue.MAX_WHILE_BOUND);
-    current.emit(I64_GT_S);
-    current.emitIf(WasmOpcode.TYPE_VOID);
-    current.emitI32Const(
-        intern(
-            "While loop bound exceeds the maximum of "
-                + io.safelang.runtime.SAFEValue.MAX_WHILE_BOUND));
-    current.emitCall(runtime.trapWithMessage);
-    current.emit(END);
+    discard(bound);
 
     current.emitBlock(WasmOpcode.TYPE_VOID);
     current.emitLoop(WasmOpcode.TYPE_VOID);
@@ -1047,18 +1250,17 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     current.emitBrIf(1);
 
     // if !condition, exit
-    emit(node.condition());
-    current.emitCall(runtime.untagInt);
-    current.emit(I64_EQZ);
+    test(node.condition());
+    current.emit(I32_EQZ);
     current.emitBrIf(1);
 
+    final var mark = held.size();
+    state.pushScope();
     for (final var statement : node.body()) {
       emit(statement);
     }
-
-    // Same iteration-end scope-release discipline as visitForStatement;
-    // no loop variable for while-loops, so pass null.
-    emitIterationScopeRelease(node.body(), null);
+    state.popScope();
+    releaseTo(mark);
 
     // remaining = remaining - 1; continue
     current.emitLocalGet(remaining);
@@ -1073,75 +1275,37 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
 
   @Override
   public SymbolKey visitReturn(final ReturnNode node) {
-    if (node.hasExpression()) {
-      emit(node.expression());
+    // Callers own the result. A returned variable hands its reference over, so it is not released.
+    var returned = -1;
+    if (!node.hasExpression()) {
+      current.emitI64Const(WasmRuntime.VOID);
     } else {
-      current.emitCall(runtime.tagVoid);
-    }
-    // Stash the return value in a scratch local so we can release body
-    // locals (which might alias something on the stack) without corrupting
-    // the returned value. Skip releasing the returned variable's slot so
-    // ownership transfers cleanly to the caller.
-    final var returnValue = current.addLocal(WasmOpcode.TYPE_I64);
-    current.emitLocalSet(returnValue);
-    emitFunctionBodyScopeRelease(returnedVariableName(node));
-    current.emitLocalGet(returnValue);
-    // If the surrounding function has ensures/decreases, route through the
-    // epilogue helper so the contract checks fire before every return path.
-    if (state.ensuresActive || state.decreasesActive) {
-      emitFunctionEpilogue(/* alsoReturn= */ true);
-    } else {
-      current.emit(RETURN);
-    }
-    return null;
-  }
-
-  /**
-   * Extract the variable name from a simple {@code return identifier} return; null for other return
-   * forms. Used to skip the returned slot when emitting function-body scope-release so ownership
-   * transfers cleanly without a spurious release.
-   */
-  private static String returnedVariableName(final ReturnNode node) {
-    if (!node.hasExpression()) return null;
-    if (node.expression() instanceof VariableReferenceNode ref
-        && !ref.hasPrefix()
-        && ref.parts().size() == 1) {
-      return ref.parts().getFirst();
-    }
-    return null;
-  }
-
-  /**
-   * Release heap-tagged body locals of the function currently being emitted. Parameters are NOT
-   * released — WASM follows a borrowed- reference calling convention: callers retain before the
-   * call (where needed for struct-field aliasing) and callees leave parameters untouched on return.
-   *
-   * <p>Only direct {@link VariableDeclarationNode} children of the function body are considered;
-   * nested scopes (case bindings, loop bodies) manage their own releases.
-   */
-  private void emitFunctionBodyScopeRelease(final String skipName) {
-    final var body = state.currentFunctionBody;
-    if (body == null) return;
-    for (final var stmt : body) {
-      if (stmt instanceof VariableDeclarationNode decl) {
-        if (skipName != null && skipName.equals(decl.name())) continue;
-        if (mayBeHeap(decl.name())) {
-          final var slot = state.resolveLocal(decl.name());
-          if (slot >= 0) {
-            current.emitLocalGet(slot);
-            current.emitCall(runtime.releaseTagged);
-          }
-        }
+      if (node.expression() instanceof VariableReferenceNode reference
+          && reference.parts().size() == 1
+          && isHeld(state.resolveLocal(reference.parts().getFirst()))) {
+        returned = state.resolveLocal(reference.parts().getFirst());
+        current.emitLocalGet(returned);
+      } else {
+        emitOwning(node.expression());
+        emitExpect(returns, node.expression());
       }
     }
+    emitFunctionEpilogue();
+    for (final var local : held) if (local.slot() != returned) release(local);
+    current.emit(RETURN);
+    return null;
   }
 
   @Override
   public SymbolKey visitExpressionStatement(final ExpressionStatementNode node) {
-    emit(node.expression());
     // Every expression leaves a tagged i64 on the stack; an expression
     // statement discards it.
-    current.emit(DROP);
+    emit(node.expression());
+    if (borrows(node.expression())) {
+      current.emit(DROP);
+    } else {
+      current.emitCall(state.host("safe_drop"));
+    }
     return null;
   }
 
@@ -1151,60 +1315,23 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     return null;
   }
 
-  /** Best-effort static type lookup, for primitive operator dispatch only. */
-  private String typeOf(final ASTNode node) {
-    if (node instanceof LiteralNode literal) {
-      return switch (literal) {
-        case LiteralNode.IntLiteral ignored -> "int";
-        case LiteralNode.UintLiteral ignored -> "uint";
-        case LiteralNode.FloatLiteral ignored -> "float";
-        case LiteralNode.StringLiteral ignored -> "string";
-        case LiteralNode.BoolLiteral ignored -> "bool";
-      };
-    }
-    if (node instanceof StringInterpolationNode) {
-      return "string";
-    }
-    if (node instanceof VariableReferenceNode reference && reference.parts().size() == 1) {
-      return state.resolvePrimitive(reference.parts().getFirst());
-    }
-    if (node instanceof BinaryExpressionNode binary) {
-      // String + anything is a string under SAFE's implicit-stringify rule.
-      if ("+".equals(binary.operator())
-          && ("string".equals(typeOf(binary.left())) || "string".equals(typeOf(binary.right())))) {
-        return "string";
-      }
-    }
-    return null;
-  }
-
-  private boolean isStringExpression(final ASTNode node) {
-    return "string".equals(typeOf(node));
-  }
-
   @Override
   public SymbolKey visitUnaryExpression(final UnaryExpressionNode node) {
     switch (node.operator()) {
       case "-" -> {
-        current.emitI64Const(0);
-        emit(node.operand());
-        current.emitCall(runtime.untagInt);
-        current.emit(I64_SUB);
-        current.emitCall(runtime.tagInt);
+        if (node.operand() instanceof LiteralNode.IntLiteral literal) {
+          current.emitI64Const(integer(-literal.value()));
+        } else if (node.operand() instanceof LiteralNode.FloatLiteral literal) {
+          current.emitI64Const(decimal(-literal.value()));
+        } else {
+          apply("safe_negate", node.operand());
+        }
       }
       case "!" -> {
-        emit(node.operand());
-        current.emitCall(runtime.untagInt);
-        current.emit(I64_EQZ);
-        WasmEmit.retagBool(current);
+        test(node);
+        WasmEmit.bool(current);
       }
-      case "~" -> {
-        emit(node.operand());
-        current.emitCall(runtime.untagInt);
-        current.emitI64Const(-1);
-        current.emit(I64_XOR);
-        current.emitCall(runtime.tagInt);
-      }
+      case "~" -> apply("safe_invert", node.operand());
       default ->
           throw new CompilerException(
               "WASM backend: unsupported unary operator '" + node.operator() + "'");
@@ -1212,44 +1339,105 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     return null;
   }
 
+  /** Call a function of the runtime that borrows one value and returns another. */
+  private void apply(final String function, final ASTNode node) {
+    final var value = operand(node);
+    current.emitLocalGet(value.slot());
+    current.emitCall(state.host(function));
+    discard(value);
+  }
+
   @Override
   public SymbolKey visitIfExpression(final IfExpressionNode node) {
-    emit(node.condition());
-    current.emitCall(runtime.untagInt);
-    current.emit(I32_WRAP_I64);
-    current.emitIf(WasmOpcode.TYPE_I64);
-    final var thenType = emit(node.then());
-    current.emit(ELSE);
-    if (node.hasOtherwise()) {
-      emit(node.otherwise());
-    } else {
-      current.emitCall(runtime.tagVoid);
-    }
-    current.emit(END);
-    // Both branches have the same static type per the type checker; the then
-    // branch is the canonical answer.
-    return thenType;
+    return emitOwning(node);
   }
 
   @Override
   public SymbolKey visitCaseExpression(final CaseExpressionNode node) {
+    return emitOwning(node);
+  }
+
+  /** Emit a case expression. The result is owned, whichever arm is taken. */
+  private SymbolKey emitCase(final CaseExpressionNode node) {
     // Evaluate the subject once and save it in a local; the case compiler
     // re-reads it for every pattern test.
-    final var subjectType = emit(node.subject());
+    final var type = emit(node.subject());
+    final var kept = isChanged(node.subject(), node.arms());
+    if (kept) WasmEmit.keep(current, state, kind(node.subject()));
     final var subject = current.addLocal(WasmOpcode.TYPE_I64);
     current.emitLocalSet(subject);
-    return cases.compile(current, node.branches(), subject, subjectType, node.fallback());
+    // A temporary value lives until the end, because the variables of the patterns borrow from it.
+    final var mark = held.size();
+    if (kept || !borrows(node.subject()) && !(node.subject() instanceof LiteralNode)) {
+      held.add(new WasmOperand(subject, kind(node.subject()), true));
+    }
+    final var result =
+        cases.compile(current, node, node.branches(), subject, type, this::emitOwning);
+    releaseTo(mark);
+    return result;
   }
 
   @Override
   public SymbolKey visitFunctionCall(final FunctionCallNode node) {
-    // Enum variant construction: `Ok(x)`, `Some(v)`, etc.
-    // These parse as FunctionCallNode but resolve to a variant in TypeRegistry.
-    if (!node.hasPrefix()) {
-      final var variant = types.variant(state.moduleKey(), node.name());
-      if (variant != null) {
-        return emitVariantConstruction(variant, node.arguments());
-      }
+    final var known = emitFunctionCall(node);
+    final var type = registry.result(node);
+    return known != null || type == null ? known : resolver.unambiguous(type);
+  }
+
+  /**
+   * Stop the program if {@code node}, whose value is on the stack, does not give a {@code type}.
+   * Only generic code can cause that, and the operators on declared variables do not look again.
+   */
+  private void emitExpect(final TypeNode type, final ASTNode node) {
+    final var tag = type == null ? -1 : WasmRuntime.tag(type.name());
+    if (tag < 0 || !generic(node)) return;
+    final var value = current.addLocal(WasmOpcode.TYPE_I64);
+    // The runtime looks again, because not all numbers have the tag of their type.
+    current.emitLocalTee(value);
+    current.emitI64Const(WasmRuntime.TAG_MASK);
+    current.emit(I64_AND);
+    current.emitI64Const(tag);
+    current.emit(I64_NE);
+    current.emitIf(WasmOpcode.TYPE_VOID);
+    current.emitLocalGet(value);
+    current.emitI32Const(tag);
+    current.emitI32Const(intern(type.fullName()));
+    current.emitCall(state.host("safe_expect"));
+    current.emit(END);
+    current.emitLocalGet(value);
+  }
+
+  /** True if the value may come from generic code, which can give another type than expected. */
+  private boolean generic(final ASTNode node) {
+    return switch (node) {
+      case FunctionCallNode call -> registry.result(call) != null;
+      case IfExpressionNode choice -> generic(choice.then()) || generic(choice.otherwise());
+      case CaseExpressionNode choice ->
+          choice.hasFallback() && generic(choice.fallback())
+              || choice.branches().stream()
+                  .anyMatch(
+                      branch ->
+                          branch.pattern() instanceof EnumPatternNode pattern
+                                  && pattern.hasBindings()
+                              || generic(branch.result()));
+      case DoExpressionNode block -> generic(block.expression());
+      case FieldAccessNode access -> registry.read(access) != null;
+        // The variables of patterns are not declared.
+      case VariableReferenceNode reference ->
+          registry.read(reference) != null
+              || isLocal(reference)
+                  && reference.parts().size() == 1
+                  && state.declared(reference.parts().getFirst()) == null;
+      case null, default -> false;
+    };
+  }
+
+  private SymbolKey emitFunctionCall(final FunctionCallNode node) {
+    if (registry.isClosure(node)) return emitClosure(node);
+
+    final var owner = registry.owner(node);
+    if (owner != null) {
+      return emitVariantConstruction(types.variant(owner, node.name()), node.arguments());
     }
 
     // Struct construction: `Point(3, 4)`. These also parse as FunctionCallNode.
@@ -1267,83 +1455,129 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
       if (prefixedVariant != null) {
         return emitVariantConstruction(prefixedVariant, node.arguments());
       }
-      for (final var argument : node.arguments()) {
-        emit(argument);
-      }
+      if (isAppend(node)) return emitAppend(node, true);
       final var qualified = node.prefix() + "$" + node.name();
       final var imported = state.moduleImports.get(qualified);
       if (imported == null) {
-        // Qualified module-owned builtin with no SAFE trampoline (e.g. std:range): dispatch to
-        // the builtin stub, mirroring the unqualified builtin path. Args are already on the stack.
-        final var stub = state.stubs.get(node.name());
-        if (stub != null
-            && BuiltinRegistry.isBuiltin(node.name())
+        // A builtin that its module has no function for, such as std:range.
+        if (BuiltinRegistry.isBuiltin(node.name())
             && node.prefix().equals(BuiltinRegistry.module(node.name()))) {
-          padArgs(node.arguments().size(), state.stubArities.get(node.name()));
-          current.emitCall(stub);
-          return null;
+          return emitBuiltin(node);
         }
         throw new CompilerException(
             "WASM backend: unresolved module call '" + node.prefix() + ":" + node.name() + "'");
       }
-      padArgs(node.arguments().size(), state.moduleImportArities.get(qualified));
-      current.emitCall(imported);
+      emitCall(
+          node,
+          index -> takes(node, index),
+          () -> {
+            padArgs(node.arguments().size(), state.moduleImportArities.get(qualified));
+            current.emitCall(imported);
+          });
       return returnTypeOfModuleFunction(node.prefix(), node.name());
     }
+
+    if (isAppend(node)) return emitAppend(node, false);
 
     // Inside a module, builtins shadow user-defined functions of the same
     // name (so io.safe's `println(s)` calls the builtin, not itself).
     if (!state.main && BuiltinRegistry.isBuiltin(node.name())) {
-      final var stub = state.stubs.get(node.name());
-      if (stub != null) {
-        for (final var argument : node.arguments()) emit(argument);
-        padArgs(node.arguments().size(), state.stubArities.get(node.name()));
-        current.emitCall(stub);
-        return null;
-      }
+      return emitBuiltin(node);
     }
 
     // User-defined function in this module.
     final var local = symbols.function(node.name());
     if (local.isPresent()) {
-      for (final var argument : node.arguments()) emit(argument);
-      padArgs(node.arguments().size(), symbols.arity(node.name()).orElse(0));
-      current.emitCall(local.getAsInt());
+      emitCall(
+          node,
+          index -> takes(node, index),
+          () -> {
+            padArgs(node.arguments().size(), symbols.arity(node.name()).orElse(0));
+            current.emitCall(local.getAsInt());
+          });
       return returnTypeOf(node.name());
     }
 
-    // Top-level main may also reach builtins via stdlib wrappers.
-    final var stub = state.stubs.get(node.name());
-    if (stub != null) {
-      for (final var argument : node.arguments()) emit(argument);
-      padArgs(node.arguments().size(), state.stubArities.get(node.name()));
-      current.emitCall(stub);
-      return null;
+    if (BuiltinRegistry.isBuiltin(node.name())) {
+      return emitBuiltin(node);
     }
 
-    // Closure invocation: the name binds a local or global holding a tagged
-    // closure value. Push the closure followed by the args, then call the
-    // appropriate __callN trampoline imported from the __closures module.
-    final var localSlot = state.resolveLocal(node.name());
-    if (localSlot >= 0) {
-      current.emitLocalGet(localSlot);
-      for (final var argument : node.arguments()) emit(argument);
-      final var arity = node.arguments().size();
-      if (arity > 8) {
-        throw new CompilerException(
-            "WASM backend: closure arity " + arity + " exceeds MAX_ARITY=8");
-      }
-      current.emitCall(state.callImports[arity]);
-      return null;
-    }
+    // Calls in a module that was not analyzed are not recorded.
+    if (state.resolveLocal(node.name()) >= 0) return emitClosure(node);
+    final var variant = types.variant(state.moduleKey(), node.name());
+    if (variant != null) return emitVariantConstruction(variant, node.arguments());
+
     throw new CompilerException("WASM backend: unresolved function call '" + node.name() + "'");
+  }
+
+  /** Call the function held by a variable. Its first argument is the block with the captures. */
+  private SymbolKey emitClosure(final FunctionCallNode node) {
+    final var function = operand(node.reference(), node.arguments().toArray(ASTNode[]::new));
+    current.emitLocalGet(function.slot());
+    WasmEmit.pointer(current);
+    final var closure = current.addLocal(WasmOpcode.TYPE_I32);
+    current.emitLocalTee(closure);
+    final var parameters = new int[1 + node.arguments().size()];
+    Arrays.fill(parameters, WasmOpcode.TYPE_I64);
+    parameters[0] = WasmOpcode.TYPE_I32;
+    final var type = module.addType(parameters, new int[] {WasmOpcode.TYPE_I64});
+    emitCall(
+        node,
+        index -> false,
+        () -> {
+          current.emitLocalGet(closure);
+          current.emitLoad(I32_LOAD, 2, 0);
+          current.emitCallIndirect(type, 0);
+        });
+    discard(function);
+    return null;
+  }
+
+  /** Call a builtin, which only reads its arguments. */
+  private SymbolKey emitBuiltin(final FunctionCallNode node) {
+    final var name = node.name();
+    for (final var capability : BuiltinRegistry.capabilities(name)) {
+      if (capabilities.granted(capability)) continue;
+      throw new CompilerException(
+          "builtin '"
+              + name
+              + "' requires capability "
+              + capability
+              + ", which this build did not grant; rebuild with --allow "
+              + capability.name().toLowerCase(Locale.ROOT));
+    }
+    final var function = state.host(WasmHostBuiltins.function(name));
+    emitCall(
+        node,
+        index -> false,
+        () -> {
+          padArgs(node.arguments().size(), BuiltinRegistry.signature(name).parameters().size());
+          for (final var type : WasmHostBuiltins.results(name)) {
+            final var struct = types.object("file", type);
+            current.emitI32Const(struct >= 0 ? struct : types.type("file", type));
+          }
+          current.emitCall(function);
+        });
+    return nominal(result(node));
+  }
+
+  /** Append takes over both arguments, so a list that nothing else holds grows in place. */
+  private SymbolKey emitAppend(final FunctionCallNode node, final boolean checked) {
+    for (final var argument : node.arguments()) emitOwning(argument);
+    if (checked) {
+      final var element = current.addLocal(WasmOpcode.TYPE_I64);
+      current.emitLocalTee(element);
+      emitNaNReject(element, node.prefix() + ":" + node.name());
+    }
+    current.emitCall(state.host("safe_add"));
+    return null;
   }
 
   /** Pad missing arguments with tagged VOID up to the callee's declared arity. */
   private void padArgs(final int provided, final Integer arity) {
     if (arity == null) return;
     for (var i = provided; i < arity; i++) {
-      current.emitI64Const(WasmRuntime.TAG_VOID);
+      current.emitI64Const(WasmRuntime.VOID);
     }
   }
 
@@ -1370,111 +1604,139 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
   @Override
   public SymbolKey visitVariableReference(final VariableReferenceNode node) {
     final var name = node.parts().getFirst();
+    final var owner = registry.owner(node);
+    if (owner != null) return emitVariantConstruction(types.variant(owner, name), List.of());
 
     // Single-part reference may resolve as a zero-arity enum variant
     // (e.g. `None`, `Blue`) before any lexical lookup.
-    if (node.parts().size() == 1) {
+    if (node.parts().size() == 1 && !isLocal(node)) {
       final var variant = types.variant(state.moduleKey(), name);
       if (variant != null && variant.arity() == 0) {
         return emitVariantConstruction(variant, List.of());
       }
     }
 
-    final var local = state.resolveLocal(name);
-    if (local >= 0) {
-      current.emitLocalGet(local);
+    if (isLocal(node)) {
+      current.emitLocalGet(state.resolveLocal(name));
       // Walk any trailing parts as field accesses (struct field chain).
-      return walkFieldChain(state.resolveValueType(name), node.parts(), 1);
+      return walkFieldChain(state.resolveValueType(name), node, 1);
     }
 
-    // Qualified reference: `module.CONST` — look up as a module constant.
-    if (node.parts().size() == 2) {
-      final var qualified = node.parts().get(0) + "$" + node.parts().get(1);
-      final var imported = state.moduleImports.get(qualified);
-      if (imported != null) {
-        // Module constants are exposed as zero-arg imported functions.
-        current.emitCall(imported);
-        return null;
-      }
+    final var constant = constant(node);
+    if (constant != null) {
+      current.emitCall(constant.accessor());
+      final var type = types.nominal(constant.type().module(), constant.type().type());
+      return walkFieldChain(type, node, constant.parts());
     }
 
-    // Reference to a module-local constant: it was registered as a 0-arg
-    // accessor function during the module's own compilation.
-    if (node.parts().size() == 1 && symbols.arity(name).orElse(-1) == 0) {
-      final var function = symbols.function(name);
-      if (function.isPresent()) {
-        current.emitCall(function.getAsInt());
-        return null;
-      }
+    // A function used as a value.
+    if (node.parts().size() == 1) {
+      final var function =
+          node.hasPrefix() ? registry.function(node.prefix(), name) : symbols.declaration(name);
+      if (function != null) return visitLambda(LambdaNode.of(node.prefix(), function));
     }
 
+    if (!node.hasPrefix() && node.parts().size() == 1 && emitSystemVariable(name)) return null;
     throw new CompilerException("WASM backend: unresolved variable '" + name + "'");
   }
+
+  /** Emits the value of a system variable. */
+  private boolean emitSystemVariable(final String name) {
+    if (name.equals("MAX_LIST_SIZE")) {
+      current.emitCall(state.host("safe_list_limit"));
+      return true;
+    }
+    if (BuiltinRegistry.isHost(name)) {
+      current.emitI64Const(text(Host.WASI.value(name)));
+      return true;
+    }
+    final var value = BuiltinRegistry.variables().get(name);
+    if (value == null) return false;
+    current.emitI64Const(
+        value.isString()
+            ? text(value.asString())
+            : value.isFloat() ? decimal(value.asFloat()) : integer(value.asInt()));
+    return true;
+  }
+
+  private boolean isLocal(final VariableReferenceNode node) {
+    return !node.hasPrefix() && state.resolveLocal(node.parts().getFirst()) >= 0;
+  }
+
+  /** The constant that {@code node} refers to, or null when it refers to something else. */
+  private Constant constant(final VariableReferenceNode node) {
+    if (isLocal(node)) return null;
+    final var name = node.parts().getFirst();
+    if (node.hasPrefix()) return constant(node.prefix(), name, 1);
+    if (constants.containsKey(name)) {
+      return new Constant(symbols.function(name).orElseThrow(), constants.get(name), 1);
+    }
+    if (registry.isQualified(node)) {
+      return constant(name, node.parts().get(1), 2);
+    }
+    final var imported = symbols.importedFunction(name);
+    return imported != null ? constant(imported.module(), name, 1) : null;
+  }
+
+  private Constant constant(final String module, final String name, final int parts) {
+    final var declaration = registry.constant(module, name);
+    final var accessor = state.moduleImports.get(module + "$" + name);
+    return declaration != null && accessor != null
+        ? new Constant(accessor, new WasmTyped(module, declaration.type()), parts)
+        : null;
+  }
+
+  /**
+   * A constant that an expression refers to.
+   *
+   * @param accessor the function that returns its value, which the caller borrows
+   * @param parts how many parts of the reference name the constant; the rest are fields
+   */
+  private record Constant(int accessor, WasmTyped type, int parts) {}
 
   /**
    * Walk trailing parts of a {@code VariableReferenceNode} as struct fields, starting from a known
    * receiver type. Returns the type of the final field.
    */
   private SymbolKey walkFieldChain(
-      final SymbolKey receiverType, final List<String> parts, final int start) {
-    var type = receiverType;
+      final SymbolKey receiverType, final VariableReferenceNode node, final int start) {
+    final var parts = node.parts();
+    final var types = registry.read(node); // known only if a type parameter is on the way
+    var type = types == null ? receiverType : resolver.unambiguous(types.get(start - 1));
     for (var i = start; i < parts.size(); i++) {
       final var field = parts.get(i);
-      current.emitCall(runtime.untagPointer);
+      WasmEmit.pointer(current);
       final var offset = resolver.fieldOffset(type, field);
       if (offset < 0) {
         throw new CompilerException(
             "WASM backend: cannot resolve field '" + field + "' on " + type);
       }
       current.emitLoad(WasmOpcode.I64_LOAD, 3, 8 + offset * 8);
-      type = resolver.fieldType(type, field);
+      type = types == null ? resolver.fieldType(type, field) : resolver.unambiguous(types.get(i));
     }
     return type;
   }
 
   /**
    * Emit a struct construction given positional arguments. Matches the layout used by {@link
-   * WasmObjectCompiler#creation}: an i32 type-id header followed by i64 field slots.
+   * WasmObjectCompiler#creation}: an i32 type-id and an i32 field count followed by i64 field
+   * slots.
    */
   private SymbolKey emitStructConstruction(
       final SymbolKey structKey, final List<ASTNode> arguments) {
     final var count = arguments.size();
-    final var size = 8 + count * 8;
-    // Allocate with a SAFEHeader so the block can participate in RC.
-    // meta = heap-field bitmap so dispose knows which slots to release.
-    final var struct = types.struct(structKey);
-    final var meta = struct != null ? WasmRefcount.bitmapOverFields(struct.fields()) : 0;
-    current.emitI32Const(size);
-    current.emitI32Const(5 /* SAFE_KIND_OBJECT */);
-    current.emitI32Const(meta);
-    current.emitCall(runtime.rcAlloc);
-    final var pointer = current.addLocal(WasmOpcode.TYPE_I32);
-    current.emitLocalSet(pointer);
+    final var pointer = WasmEmit.block(current, state, 8 + count * 8, WasmRuntime.KIND_OBJECT);
+    WasmEmit.store(current, pointer, 0, types.object(structKey));
+    WasmEmit.store(current, pointer, 4, count);
 
-    final var object = types.object(structKey);
-    current.emitLocalGet(pointer);
-    current.emitI32Const(object >= 0 ? object : 0);
-    current.emitStore(WasmOpcode.I32_STORE, 2, 0);
-
-    final var structFields = struct != null ? struct.fields() : null;
     for (var i = 0; i < count; i++) {
       current.emitLocalGet(pointer);
-      final var arg = arguments.get(i);
-      emit(arg);
-      // Retain aliased heap-field values so the struct owns its own ref.
-      // Fresh producers (function calls, constructors, etc.) transfer
-      // ownership of their refs=1 allocation without a retain.
-      if (structFields != null
-          && i < structFields.size()
-          && WasmRefcount.isHeapType(structFields.get(i).type().fullName())
-          && !rc.isFreshProducer(arg)) {
-        current.emitCall(runtime.retainTagged);
-      }
+      emitOwning(arguments.get(i));
       current.emitStore(WasmOpcode.I64_STORE, 3, 8 + i * 8);
     }
 
     current.emitLocalGet(pointer);
-    WasmEmit.retagPointer(current, WasmRuntime.TAG_OBJECT);
+    WasmEmit.value(current, WasmRuntime.TAG_OBJECT);
     return structKey;
   }
 
@@ -1485,22 +1747,14 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
   private SymbolKey emitVariantConstruction(
       final TypeRegistry.Variant variant, final List<ASTNode> fields) {
     // Compile each field argument first and stash them in locals so we can
-    // write them into the allocated block in any order. Aliased heap-RC
-    // fields get a retain so the variant owns its own reference; fresh
-    // producers transfer ownership. dispose_enum walks every slot at
-    // teardown (its meta bitmap is "all slots"), so the retain here
-    // balances the eventual release.
+    // write them into the allocated block in any order.
     final var values = new int[fields.size()];
     for (var i = 0; i < fields.size(); i++) {
-      final var field = fields.get(i);
-      emit(field);
-      if (!rc.isFreshProducer(field)) {
-        current.emitCall(runtime.retainTagged);
-      }
+      emitOwning(fields.get(i));
       values[i] = current.addLocal(WasmOpcode.TYPE_I64);
       current.emitLocalSet(values[i]);
     }
-    WasmEmit.emitVariant(current, runtime, variant.type(), variant.index(), values);
+    WasmEmit.variant(current, state, variant, values);
     return variant.owner();
   }
 
@@ -1519,328 +1773,208 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
 
   @Override
   public SymbolKey visitLiteral(final LiteralNode node) {
-    switch (node) {
-      case LiteralNode.IntLiteral i -> current.emitI64Const(i.value() << WasmRuntime.TAG_BITS);
-      case LiteralNode.UintLiteral u ->
-          current.emitI64Const((u.value() << WasmRuntime.TAG_BITS) | WasmRuntime.TAG_UINT);
-      case LiteralNode.FloatLiteral f -> {
-        final var bits = Double.doubleToRawLongBits(f.value());
-        current.emitI64Const((bits & ~WasmRuntime.TAG_MASK) | WasmRuntime.TAG_FLOAT);
-      }
-      case LiteralNode.BoolLiteral b ->
-          current.emitI64Const(
-              ((b.value() ? 1L : 0L) << WasmRuntime.TAG_BITS) | WasmRuntime.TAG_BOOL);
-      case LiteralNode.StringLiteral s -> {
-        final var offset = intern(s.value());
-        current.emitI64Const(((long) offset << WasmRuntime.TAG_BITS) | WasmRuntime.TAG_STRING);
-      }
-    }
+    current.emitI64Const(literal(node));
     return null;
   }
 
   @Override
   public SymbolKey visitListLiteral(final ListLiteralNode node) {
-    // Allocate an empty list, then append each element (leaves tagged list).
-    current.emitCall(support.listCreate());
-    for (final var element : node.elements()) {
-      emit(element);
-      current.emitCall(support.listAppend());
+    emitList(node.elements());
+    return null;
+  }
+
+  private void emitList(final List<ASTNode> elements) {
+    current.emitI32Const(elements.size());
+    current.emitCall(state.host("safe_list"));
+    for (final var element : elements) {
+      emitOwning(element);
+      current.emitCall(state.host("safe_add"));
+    }
+  }
+
+  @Override
+  public SymbolKey visitMapLiteral(final MapLiteralNode node) {
+    current.emitI32Const(0);
+    current.emitCall(state.host("safe_map"));
+    for (final var entry : node.entries()) {
+      emitOwning(entry.key());
+      emitOwning(entry.value());
+      current.emitCall(state.host("safe_put"));
     }
     return null;
   }
 
   @Override
-  public SymbolKey visitMapLiteral(final MapLiteralNode node) {
-    maps.compileLiteral(current, node, this);
-    return null;
-  }
-
-  @Override
   public SymbolKey visitAssert(final AssertNode node) {
-    // if (!condition) { trap }
-    emit(node.condition());
-    current.emitCall(runtime.untagInt);
-    current.emit(I64_EQZ);
+    if (!node.hasMessage()) {
+      require(node.condition(), "Assertion failed");
+      return null;
+    }
+    test(node.condition());
+    current.emit(I32_EQZ);
     current.emitIf(WasmOpcode.TYPE_VOID);
-    current.emit(WasmOpcode.UNREACHABLE);
+    emit(node.message());
+    current.emitCall(state.host("safe_assert_fail"));
     current.emit(END);
     return null;
   }
 
   @Override
   public SymbolKey visitIndexAccess(final IndexAccessNode node) {
-    // container[index] — dispatch based on the container's tag at runtime.
-    // We evaluate the container once, stash it in a local, then branch on
-    // the tag so we can call the correct runtime wrapper.
-    emit(node.container());
-    final var container = current.addLocal(WasmOpcode.TYPE_I64);
-    current.emitLocalSet(container);
+    final var container = operand(node.container(), node.index());
+    final var index = operand(node.index());
+    final var type = typed(node.container());
+    final var direct = type != null && "list".equals(type.type().name()) && index.is("int");
+    if (direct) {
+      current.emitBlock(WasmOpcode.TYPE_I64);
+      current.emitBlock(WasmOpcode.TYPE_VOID);
+      emitElement(container.slot(), index.slot(), kind(node));
+      current.emitBr(1);
+      current.emit(END);
+    }
+    current.emitLocalGet(container.slot());
+    current.emitLocalGet(index.slot());
+    current.emitCall(state.host("safe_at"));
+    if (direct) current.emit(END);
+    discard(index);
+    discard(container);
+    return nominal(typed(node));
+  }
 
+  /** Leave an element of a list on the stack, or leave the block if the runtime must find it. */
+  private void emitElement(final int container, final int index, final String kind) {
     current.emitLocalGet(container);
-    current.emitCall(runtime.tag);
-    current.emitI32Const(WasmRuntime.TAG_MAP);
-    current.emit(I32_EQ);
-    current.emitIf(WasmOpcode.TYPE_I64);
-    // Map: mapGet(untag(container), taggedKey)
+    current.emitI64Const(WasmRuntime.TAG_MASK);
+    current.emit(I64_AND);
+    current.emitI64Const(WasmRuntime.TAG_LIST);
+    current.emit(I64_NE);
+    current.emitBrIf(0);
+    // An index with another tag, or a negative one, is too large as an unsigned number.
+    final var position = current.addLocal(WasmOpcode.TYPE_I64);
+    current.emitLocalGet(index);
+    current.emitI64Const(WasmRuntime.TAG_BITS);
+    current.emit(I64_ROTR);
+    current.emitLocalTee(position);
     current.emitLocalGet(container);
-    current.emitCall(runtime.untagPointer);
-    emit(node.index());
-    current.emitCall(runtime.mapGet);
-    current.emit(ELSE);
-    current.emitLocalGet(container);
-    current.emitCall(runtime.tag);
-    current.emitI32Const(WasmRuntime.TAG_STRING);
-    current.emit(I32_EQ);
-    current.emitIf(WasmOpcode.TYPE_I64);
-    // String: charat(untag(container), untag(index)) → tagged string
-    current.emitLocalGet(container);
-    current.emitCall(runtime.untagPointer);
-    emit(node.index());
-    current.emitCall(runtime.untagInt);
+    WasmEmit.pointer(current);
+    final var list = current.addLocal(WasmOpcode.TYPE_I32);
+    current.emitLocalTee(list);
+    current.emitLoad(I32_LOAD, 2, 0);
+    current.emit(I64_EXTEND_I32_U);
+    current.emit(I64_GE_U);
+    current.emitBrIf(0);
+    current.emitLocalGet(list);
+    current.emitLocalGet(position);
     current.emit(I32_WRAP_I64);
-    current.emitCall(state.builtins.get("safe_str_charat"));
-    WasmEmit.retagPointer(current, WasmRuntime.TAG_STRING);
-    current.emit(ELSE);
-    // List: listGet(container_tagged, index_tagged)
-    current.emitLocalGet(container);
-    emit(node.index());
-    current.emitCall(support.listGet());
-    current.emit(END);
-    current.emit(END);
-    return null;
+    current.emitI32Const(3);
+    current.emit(I32_SHL);
+    current.emit(I32_ADD);
+    current.emitLoad(WasmOpcode.I64_LOAD, 3, WasmRuntime.FIELDS);
+    WasmEmit.keep(current, state, kind);
   }
 
   @Override
   public SymbolKey visitIndexAssignment(final IndexAssignmentNode node) {
-    // container[idx] = value — currently only supports single-level map/list
-    // updates via listSet/mapPut.
-    emit(node.container());
-    final var container = current.addLocal(WasmOpcode.TYPE_I64);
-    current.emitLocalSet(container);
-
-    // Support only single-index form for now.
-    if (node.indices().size() != 1) {
-      throw new CompilerException("WASM backend: multi-index assignment not yet supported");
+    // Indices run left to right, then the value. The container is read last.
+    final var indices = new ArrayList<Integer>();
+    for (final var index : node.indices()) {
+      emitOwning(index);
+      indices.add(current.addLocal(WasmOpcode.TYPE_I64));
+      current.emitLocalSet(indices.getLast());
     }
+    emitOwning(node.value());
+    final var value = current.addLocal(WasmOpcode.TYPE_I64);
+    current.emitLocalSet(value);
 
-    current.emitLocalGet(container);
-    current.emitCall(runtime.tag);
-    current.emitI32Const(WasmRuntime.TAG_MAP);
-    current.emit(I32_EQ);
-    current.emitIf(WasmOpcode.TYPE_VOID);
-    // mapPut(map, key, value)
-    current.emitLocalGet(container);
-    emit(node.indices().getFirst());
-    emit(node.value());
-    current.emitCall(runtime.mapPut);
-    current.emit(DROP); // discard the map pointer result
-    current.emit(ELSE);
-    // listSet(list_ptr, index, value) — returns void
-    current.emitLocalGet(container);
-    current.emitCall(runtime.untagPointer);
-    emit(node.indices().getFirst());
-    current.emitCall(runtime.untagInt);
-    current.emit(I32_WRAP_I64);
-    emit(node.value());
-    current.emitCall(runtime.listSet);
-    current.emit(END);
+    if (!(node.container() instanceof VariableReferenceNode root)) {
+      throw new CompilerException("WASM backend: cannot write to this expression");
+    }
+    if (root.parts().size() == 1) {
+      final var slot = state.resolveLocal(root.parts().getFirst());
+      current.emitLocalGet(slot);
+      current.emitCall(state.host("safe_own"));
+      current.emitLocalTee(slot);
+    } else {
+      objects.own(current, objects.place(current, root.parts()));
+    }
+    for (final var index : indices.subList(0, indices.size() - 1)) {
+      current.emitLocalGet(index);
+      current.emitCall(state.host("safe_own_at"));
+    }
+    current.emitLocalGet(indices.getLast());
+    current.emitLocalGet(value);
+    current.emitCall(state.host("safe_store"));
     return null;
   }
 
   @Override
   public SymbolKey visitStringInterpolation(final StringInterpolationNode node) {
-    if (node.parts().isEmpty()) {
-      final var offset = intern("");
-      current.emitI64Const(((long) offset << WasmRuntime.TAG_BITS) | WasmRuntime.TAG_STRING);
-      return null;
-    }
-    // Compile and stringify the first part.
-    pushAsString(node.parts().getFirst());
-    for (var i = 1; i < node.parts().size(); i++) {
-      pushAsString(node.parts().get(i));
-      current.emitCall(support.stringConcat());
+    current.emitI64Const(text(""));
+    for (final var part : node.parts()) {
+      final var value = operand(part);
+      current.emitLocalGet(value.slot());
+      current.emitCall(state.host("safe_append_text"));
+      discard(value);
     }
     return null;
   }
 
-  /** Compile {@code node} and convert it to a tagged string on the stack. */
-  private void pushAsString(final ASTNode node) {
-    emit(node);
-    if (!isStringExpression(node)) {
-      current.emitCall(support.stringify());
-    }
-  }
-
   @Override
   public SymbolKey visitFieldAccess(final FieldAccessNode node) {
-    return objects.access(current, node);
+    return objects.access(current, node, borrows(node));
   }
 
   @Override
   public SymbolKey visitRange(final RangeNode node) {
-    // A SAFE range `a..b` (optional `step s`) lowers to a fresh list:
-    // build an empty list, then loop from start to end appending each value.
-    // Unlike Python, SAFE ranges are INCLUSIVE of the end.
-    emit(node.start());
-    final var start = current.addLocal(WasmOpcode.TYPE_I64);
-    current.emitCall(runtime.untagInt);
-    current.emitLocalSet(start);
-
-    emit(node.end());
-    final var end = current.addLocal(WasmOpcode.TYPE_I64);
-    current.emitCall(runtime.untagInt);
-    current.emitLocalSet(end);
-
-    final var step = current.addLocal(WasmOpcode.TYPE_I64);
-    if (node.hasStep()) {
-      emit(node.step());
-      current.emitCall(runtime.untagInt);
-      current.emitLocalSet(step);
-    } else {
-      current.emitI64Const(1);
-      current.emitLocalSet(step);
-    }
-
-    // Zero step would spin forever; match Interpreter:423 / BytecodeVM:865
-    // / CCodeGenerator:798 by trapping.
-    current.emitLocalGet(step);
-    current.emit(I64_EQZ);
-    current.emitIf(WasmOpcode.TYPE_VOID);
-    current.emitI32Const(intern("Range step cannot be zero"));
-    current.emitCall(runtime.trapWithMessage);
-    current.emit(END);
-
-    // list = listCreate()
-    current.emitCall(support.listCreate());
-    final var list = current.addLocal(WasmOpcode.TYPE_I64);
-    current.emitLocalSet(list);
-
-    // Running size counter; capped at MAX_LIST_SIZE to match
-    // Interpreter:433 / BytecodeVM:880.
-    final var size = current.addLocal(WasmOpcode.TYPE_I64);
-    current.emitI64Const(0);
-    current.emitLocalSet(size);
-
-    // index = start
-    final var index = current.addLocal(WasmOpcode.TYPE_I64);
-    current.emitLocalGet(start);
-    current.emitLocalSet(index);
-
-    current.emitBlock(WasmOpcode.TYPE_VOID);
-    current.emitLoop(WasmOpcode.TYPE_VOID);
-    // Loop exit: ascending step exits when index > end (inclusive end),
-    // descending step exits when index < end.
-    current.emitLocalGet(step);
-    current.emitI64Const(0);
-    current.emit(I64_GT_S);
-    current.emitIf(WasmOpcode.TYPE_I32);
-    current.emitLocalGet(index);
-    current.emitLocalGet(end);
-    current.emit(I64_GT_S);
-    current.emit(ELSE);
-    current.emitLocalGet(index);
-    current.emitLocalGet(end);
-    current.emit(I64_LT_S);
-    current.emit(END);
-    current.emitBrIf(1);
-
-    // size >= MAX_LIST_SIZE → trap before growing the list.
-    current.emitLocalGet(size);
-    current.emitI64Const(SAFEValue.MAX_LIST_SIZE);
-    current.emit(I64_GE_S);
-    current.emitIf(WasmOpcode.TYPE_VOID);
-    current.emitI32Const(intern("range size exceeds maximum of " + SAFEValue.MAX_LIST_SIZE));
-    current.emitCall(runtime.trapWithMessage);
-    current.emit(END);
-
-    // list = listAppend(list, tagInt(index))
-    current.emitLocalGet(list);
-    current.emitLocalGet(index);
-    current.emitCall(runtime.tagInt);
-    current.emitCall(support.listAppend());
-    current.emitLocalSet(list);
-
-    // size += 1
-    current.emitLocalGet(size);
-    current.emitI64Const(1);
-    current.emit(I64_ADD);
-    current.emitLocalSet(size);
-
-    // next = index + step, detecting signed overflow. Matches
-    // Interpreter:440-442 which breaks out rather than wrapping.
-    // Rule: with step > 0 a correct step increases index (new > index); if
-    // new < index signed, the add wrapped. With step < 0 the opposite holds.
-    final var next = current.addLocal(WasmOpcode.TYPE_I64);
-    current.emitLocalGet(index);
-    current.emitLocalGet(step);
-    current.emit(I64_ADD);
-    current.emitLocalSet(next);
-
-    final var overflow = intern("range index overflow");
-    current.emitLocalGet(step);
-    current.emitI64Const(0);
-    current.emit(I64_GT_S);
-    current.emitIf(WasmOpcode.TYPE_VOID);
-    current.emitLocalGet(next);
-    current.emitLocalGet(index);
-    current.emit(I64_LT_S);
-    current.emitIf(WasmOpcode.TYPE_VOID);
-    current.emitI32Const(overflow);
-    current.emitCall(runtime.trapWithMessage);
-    current.emit(END);
-    current.emit(ELSE);
-    current.emitLocalGet(next);
-    current.emitLocalGet(index);
-    current.emit(I64_GT_S);
-    current.emitIf(WasmOpcode.TYPE_VOID);
-    current.emitI32Const(overflow);
-    current.emitCall(runtime.trapWithMessage);
-    current.emit(END);
-    current.emit(END);
-
-    current.emitLocalGet(next);
-    current.emitLocalSet(index);
-
-    current.emitBr(0);
-    current.emit(END); // loop
-    current.emit(END); // block
-
-    current.emitLocalGet(list);
+    // The list of the numbers from the start to the end, which is included.
+    final var start = operand(node.start(), node.end(), node.step());
+    final var end = operand(node.end(), node.step());
+    final var step = node.hasStep() ? operand(node.step()) : null;
+    current.emitLocalGet(start.slot());
+    current.emitLocalGet(end.slot());
+    if (step == null) current.emitI64Const(WasmRuntime.VOID);
+    else current.emitLocalGet(step.slot());
+    current.emitCall(state.host("safe_range"));
+    discard(start);
+    discard(end);
+    if (step != null) discard(step);
     return null;
   }
 
   @Override
   public SymbolKey visitDoExpression(final DoExpressionNode node) {
+    return emitOwning(node);
+  }
+
+  /** Emit a do block. Its result is owned, because its variables are released at the end. */
+  private SymbolKey emitDo(final DoExpressionNode node) {
+    final var mark = held.size();
     state.pushScope();
     for (final var statement : node.statements()) {
       emit(statement);
     }
-    final var resultType = emit(node.expression());
+    final var resultType = emitOwning(node.expression());
+    releaseTo(mark);
     state.popScope();
     return resultType;
   }
 
   @Override
   public SymbolKey visitTupleLiteral(final TupleLiteralNode node) {
-    // Tuples are laid out like lists internally on the WASM backend.
-    current.emitCall(support.listCreate());
-    for (final var element : node.elements()) {
-      emit(element);
-      current.emitCall(support.listAppend());
-    }
+    // Tuples are laid out like lists internally on the WASM backend, with a mark for printing.
+    emitList(node.elements());
+    current.emitCall(state.host("safe_tuple"));
     return null;
   }
 
   @Override
   public SymbolKey visitSetLiteral(final SetLiteralNode node) {
-    // Set literals build a fresh list via listCreate, add each element via
-    // safe_set_add (from the C runtime), and retag as a set pointer.
-    current.emitCall(support.listCreate());
+    current.emitI32Const(1);
+    current.emitCall(state.host("safe_map"));
     for (final var element : node.elements()) {
-      current.emitCall(runtime.untagPointer);
-      emit(element);
-      current.emitCall(state.builtins.get("safe_set_add"));
-      WasmEmit.retagPointer(current, WasmRuntime.TAG_SET);
+      emitOwning(element);
+      current.emitI64Const(WasmRuntime.VOID);
+      current.emitCall(state.host("safe_put"));
     }
     return null;
   }
@@ -1852,25 +1986,12 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     // the table slot to embed as the closure's code pointer.
     final var plan = planner.plan(module, node);
 
-    // Allocate a closure struct: [i32 table_index][i32 unused][i64 env_fields...]
+    // [i32 position in the table][i32 number of captures][i64 captures...]
     final var captureCount = plan.captures().size();
-    final var size = 8 + captureCount * 8;
-    // Allocate with SAFE_KIND_CLOSURE and an "all captures heap" meta
-    // bitmap so dispose-with-children releases each capture. Scalar
-    // captures are a no-op via the tag dispatch.
-    final var captureLimit = captureCount < 8 ? captureCount : 8;
-    final var closureMeta = captureLimit == 0 ? 0 : (1 << captureLimit) - 1;
-    current.emitI32Const(size);
-    current.emitI32Const(7 /* SAFE_KIND_CLOSURE */);
-    current.emitI32Const(closureMeta);
-    current.emitCall(runtime.rcAlloc);
-    final var pointer = current.addLocal(WasmOpcode.TYPE_I32);
-    current.emitLocalSet(pointer);
-
-    // Store the table slot at offset 0.
-    current.emitLocalGet(pointer);
-    current.emitI32Const(plan.table());
-    current.emitStore(WasmOpcode.I32_STORE, 2, 0);
+    final var pointer =
+        WasmEmit.block(current, state, 8 + captureCount * 8, WasmRuntime.KIND_CLOSURE);
+    WasmEmit.store(current, pointer, 0, plan.table());
+    WasmEmit.store(current, pointer, 4, captureCount);
 
     // Copy each captured value from the current scope into the closure env.
     // Captures are aliased references into the outer scope, so retain each
@@ -1884,62 +2005,131 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
         throw new CompilerException("WASM backend: cannot capture '" + capture + "'");
       }
       current.emitLocalGet(local);
-      current.emitCall(runtime.retainTagged);
+      WasmEmit.keep(current, state, state.resolvePrimitive(capture));
       current.emitStore(WasmOpcode.I64_STORE, 3, 8 + i * 8);
     }
 
     // Tag the pointer as a closure.
     current.emitLocalGet(pointer);
-    WasmEmit.retagPointer(current, WasmRuntime.TAG_CLOSURE);
+    WasmEmit.value(current, WasmRuntime.TAG_CLOSURE);
     return null;
   }
 
   @Override
   public SymbolKey visitDestructure(final DestructureNode node) {
     // const (a, b, c) = expr;  — evaluate once, then unpack into locals.
-    emit(node.initializer());
-    final var source = current.addLocal(WasmOpcode.TYPE_I64);
-    current.emitLocalSet(source);
+    final var source = operand(node.initializer());
+    current.emitLocalGet(source.slot());
+    current.emitI32Const(node.names().size());
+    current.emitCall(state.host("safe_unpack"));
 
+    final var tuple = new WasmTyped(state.moduleKey(), node.type());
+    final var declared = node.type() != null && node.type().isTuple();
+    final var outer = typed(node.initializer());
     for (var i = 0; i < node.names().size(); i++) {
-      current.emitLocalGet(source);
-      current.emitI64Const(i);
-      current.emitCall(runtime.tagInt);
-      current.emitCall(support.listGet());
-      final var slot = state.allocLocal(current, node.names().get(i), null);
+      final var type = declared ? tuple.parameter(i) : outer != null ? outer.parameter(i) : null;
+      final var name = node.names().get(i);
+      current.emitLocalGet(source.slot());
+      current.emitI64Const(integer(i));
+      current.emitCall(state.host("safe_at"));
+      final var slot = state.allocLocal(current, name, nominal(type));
       current.emitLocalSet(slot);
+      state.declare(name, type);
+      hold(name, slot);
     }
+    discard(source);
     return null;
   }
 
   // ========== Context adapters ==========
 
-  private void compileLambdaBody(final String name, final LambdaNode node, final int index) {
+  private void compileLambdaBody(
+      final LambdaNode node, final int index, final Map<String, WasmTyped> captured) {
     final var saved = current;
-    lambdas.compile(new LambdaCompilerContext(), node, index, () -> emit(node.body()));
+    lambdas.compile(
+        new LambdaCompilerContext(),
+        node,
+        index,
+        () -> {
+          held = new ArrayList<>();
+          if (!node.isReference()) descend("lambda");
+          captured.forEach(state::declare);
+          for (final var parameter : node.parameters()) {
+            final var type = parameter.type();
+            state.declare(
+                parameter.name(), type != null ? new WasmTyped(state.moduleKey(), type) : null);
+          }
+          // Parameters and captures are borrowed. One that the body writes to needs its own
+          // reference, so that the caller and the next call still see the old value.
+          for (final var name : Writes.of(node.body())) {
+            final var slot = state.resolveLocal(name);
+            if (slot < 0) continue;
+            current.emitLocalGet(slot);
+            WasmEmit.keep(current, state, state.resolvePrimitive(name));
+            current.emitLocalSet(slot);
+            hold(name, slot);
+          }
+          for (final var parameter : node.parameters()) {
+            final var type = parameter.type();
+            if (parameter.isPassed() || type != null && !acceptsFloat(type)) continue;
+            emitNaNReject(state.resolveLocal(parameter.name()), "lambda");
+          }
+          emitOwning(node.body());
+          releaseTo(0);
+          if (!node.isReference()) ascend();
+        });
     current = saved;
   }
 
   /** Adapter passed to {@link WasmCaseCompiler} so it can recurse into the visitor. */
   private final class CaseAdapter implements WasmCaseContext {
+    private final Deque<Integer> marks = new ArrayDeque<>();
+
     @Override
-    public SymbolKey compile(final ASTNode node) {
-      return emit(node);
+    public void unmatched(final CaseExpressionNode node) {
+      if (registry.isPartial(node)) {
+        current.emitI32Const(intern(CaseExpressionNode.UNMATCHED));
+        current.emitCall(state.host("safe_stop"));
+      }
+      current.emitI64Const(WasmRuntime.VOID);
+    }
+
+    @Override
+    public void test(final ASTNode node) {
+      WasmCompiler.this.test(node);
+    }
+
+    @Override
+    public long literal(final LiteralNode node) {
+      return WasmCompiler.this.literal(node);
+    }
+
+    @Override
+    public TypeRegistry.Variant variant(final EnumPatternNode pattern) {
+      final var owner = registry.owner(pattern);
+      return owner != null ? types.variant(owner, pattern.variant()) : null;
     }
 
     @Override
     public void push() {
+      marks.push(held.size());
       state.pushScope();
     }
 
     @Override
     public void pop() {
+      releaseTo(marks.pop());
       state.popScope();
     }
 
     @Override
-    public int allocate(final String name, final SymbolKey type) {
-      return state.allocLocal(current, name, type);
+    public void bind(
+        final String name, final SymbolKey type, final WasmTyped declared, final boolean written) {
+      final var slot = state.allocLocal(current, name, type);
+      state.declare(name, declared);
+      if (written) WasmEmit.keep(current, state, state.resolvePrimitive(name));
+      current.emitLocalSet(slot);
+      if (written) hold(name, slot);
     }
   }
 
@@ -1951,32 +2141,23 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     }
 
     @Override
+    public SymbolKey own(final ASTNode node) {
+      return emitOwning(node);
+    }
+
+    @Override
+    public List<TypeNode> read(final FieldAccessNode node) {
+      return registry.read(node);
+    }
+
+    @Override
     public int local(final String name) {
       return state.resolveLocal(name);
     }
 
     @Override
-    public Integer global(final String name) {
-      // The WASM backend has no module-level globals; everything is either a
-      // local, an imported function, or a constant accessor function.
-      return null;
-    }
-
-    @Override
     public SymbolKey value(final String name) {
       return state.resolveValueType(name);
-    }
-
-    @Override
-    public void tag(final int tag) {
-      // Convert the raw i32 pointer that the object compiler just pushed
-      // into a tagged i64 of the requested kind.
-      WasmEmit.retagPointer(current, tag);
-    }
-
-    @Override
-    public boolean isFreshProducer(final ASTNode node) {
-      return rc.isFreshProducer(node);
     }
   }
 
@@ -1994,6 +2175,11 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     }
 
     @Override
+    public boolean closure(final FunctionCallNode call) {
+      return registry.isClosure(call);
+    }
+
+    @Override
     public SymbolKey value(final String name) {
       return state.resolveValueType(name);
     }
@@ -2002,7 +2188,11 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     public void schedule(final String name, final LambdaNode node, final int index) {
       // Lambda body compilation is deferred until the surrounding function
       // finishes emitting; the deferred queue lives on the compilation state.
-      state.deferred.add(() -> compileLambdaBody(name, node, index));
+      final var captured = new HashMap<String, WasmTyped>();
+      for (final var capture : state.lambdaCaptures.get(index)) {
+        captured.put(capture, state.declared(capture));
+      }
+      state.deferred.add(() -> compileLambdaBody(node, index, captured));
     }
   }
 
@@ -2094,8 +2284,28 @@ public final class WasmCompiler extends AbstractASTVisitor<SymbolKey> {
     }
 
     @Override
-    public void emit(final ASTNode node) {
-      WasmCompiler.this.emit(node);
+    public WasmOperand operand(final ASTNode node, final ASTNode... later) {
+      return WasmCompiler.this.operand(node, later);
+    }
+
+    @Override
+    public void discard(final WasmOperand operand) {
+      WasmCompiler.this.discard(operand);
+    }
+
+    @Override
+    public void own(final ASTNode node) {
+      emitOwning(node);
+    }
+
+    @Override
+    public void test(final ASTNode node) {
+      WasmCompiler.this.test(node);
+    }
+
+    @Override
+    public String kind(final ASTNode node) {
+      return WasmCompiler.this.kind(node);
     }
   }
 }

@@ -2,117 +2,75 @@ package io.safelang.interpreter.builtins;
 
 import io.safelang.interpreter.InterpreterException;
 import io.safelang.runtime.BuiltinExecutors;
+import io.safelang.runtime.PersistentList;
+import io.safelang.runtime.Regex;
 import io.safelang.runtime.SAFEValue;
+import io.safelang.runtime.Size;
+import io.safelang.runtime.Text;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
 
 public final class StringBuiltins {
 
-  // Step budget for a single regex evaluation. The Java regex engine reads the input via charAt
-  // during (back)tracking, so a pathological pattern like (a+)+b trips this and traps instead of
-  // hanging the host. Package-private and non-final so tests can shrink it.
-  static long MAX_REGEX_STEPS = 10_000_000L;
-
   // Compiled patterns are reused across calls (they were recompiled every invocation before).
-  private static final Map<String, Pattern> PATTERNS =
+  private static final Map<String, Regex> PATTERNS =
       Collections.synchronizedMap(
           new LinkedHashMap<>(64, 0.75f, true) {
             @Override
-            protected boolean removeEldestEntry(final Map.Entry<String, Pattern> eldest) {
+            protected boolean removeEldestEntry(final Map.Entry<String, Regex> eldest) {
               return size() > 256;
             }
           });
 
   private StringBuiltins() {}
 
-  private static Pattern pattern(final String regex) {
-    return PATTERNS.computeIfAbsent(regex, Pattern::compile);
-  }
-
-  /** Wrap {@code input} so the regex engine trips {@link #MAX_REGEX_STEPS} instead of hanging. */
-  private static CharSequence bounded(final String input) {
-    return new BoundedCharSequence(input, new long[] {MAX_REGEX_STEPS});
-  }
-
-  /** Thrown when a regex evaluation exceeds the step budget (catastrophic backtracking guard). */
-  private static final class RegexBudgetExceeded extends RuntimeException {}
-
-  private static final class BoundedCharSequence implements CharSequence {
-    private final CharSequence inner;
-    private final long[] budget; // shared across subSequence views
-
-    BoundedCharSequence(final CharSequence inner, final long[] budget) {
-      this.inner = inner;
-      this.budget = budget;
-    }
-
-    @Override
-    public int length() {
-      return inner.length();
-    }
-
-    @Override
-    public char charAt(final int index) {
-      if (--budget[0] < 0) {
-        throw new RegexBudgetExceeded();
-      }
-      return inner.charAt(index);
-    }
-
-    @Override
-    public CharSequence subSequence(final int start, final int end) {
-      return new BoundedCharSequence(inner.subSequence(start, end), budget);
-    }
-
-    @Override
-    public String toString() {
-      return inner.toString();
-    }
+  /** The pattern in the second argument. */
+  private static Regex pattern(final List<SAFEValue> args) {
+    return PATTERNS.computeIfAbsent(args.get(1).asString(), Regex::new);
   }
 
   public static void register(final BuiltinExecutors executors) {
     executors.register(
         "substring",
         args -> {
-          final var source = args.getFirst().asString();
-          final var start = (int) args.get(1).asInt();
-          final var end = (int) args.get(2).asInt();
-          if (start < 0 || end < start || end > source.length()) {
+          final var source = SAFEValue.text(args.getFirst());
+          final var start = args.get(1).asInt();
+          final var end = args.get(2).asInt();
+          if (start < 0 || end < start || end > source.size()) {
             throw new InterpreterException(
                 "substring: index out of bounds (start="
                     + start
                     + ", end="
                     + end
                     + ", length="
-                    + source.length()
+                    + source.size()
                     + ")");
           }
-          return SAFEValue.ofString(source.substring(start, end));
+          return source.part((int) start, (int) end);
         });
 
     executors.register(
         "indexOf",
         args -> {
-          final var source = args.getFirst().asString();
-          final var target = args.get(1).asString();
-          return SAFEValue.ofInt(source.indexOf(target));
+          final var source = SAFEValue.text(args.getFirst());
+          return SAFEValue.ofInt(source.find(args.get(1).asString()));
         });
 
     executors.register(
         "charAt",
         args -> {
-          final var source = args.getFirst().asString();
-          final var position = (int) args.get(1).asInt();
-          if (position < 0 || position >= source.length()) {
+          final var source = SAFEValue.text(args.getFirst());
+          final var position = args.get(1).asInt();
+          if (position < 0 || position >= source.size()) {
             throw new InterpreterException(
-                "charAt: index out of bounds (" + position + ", length=" + source.length() + ")");
+                "charAt: index out of bounds (" + position + ", length=" + source.size() + ")");
           }
-          return SAFEValue.ofString(String.valueOf(source.charAt(position)));
+          return source.part((int) position, (int) position + 1);
         });
 
     executors.register(
@@ -120,6 +78,12 @@ public final class StringBuiltins {
         args -> {
           final var source = args.getFirst().asString();
           final var delimiter = args.get(1).asString();
+          if (delimiter.isEmpty()) {
+            // Every character, and the empty text after the last one.
+            final var characters = SAFEValue.text(args.getFirst()).characters();
+            characters.add(SAFEValue.ofString(""));
+            return SAFEValue.ofList(characters);
+          }
           final var parts = source.split(Pattern.quote(delimiter), -1);
           final List<SAFEValue> result = new ArrayList<>();
           for (final var part : parts) {
@@ -131,10 +95,14 @@ public final class StringBuiltins {
     executors.register("trim", args -> SAFEValue.ofString(args.getFirst().asString().trim()));
 
     executors.register(
-        "upper", args -> SAFEValue.ofString(args.getFirst().asString().toUpperCase()));
+        "upper", args -> SAFEValue.ofString(args.getFirst().asString().toUpperCase(Locale.ROOT)));
 
+    // Each character by itself: Java has a special rule for a sigma at the end of a word.
     executors.register(
-        "lower", args -> SAFEValue.ofString(args.getFirst().asString().toLowerCase()));
+        "lower",
+        args ->
+            SAFEValue.ofString(
+                args.getFirst().asString().replace('\u03A3', '\u03C3').toLowerCase(Locale.ROOT)));
 
     executors.register(
         "replace",
@@ -142,7 +110,7 @@ public final class StringBuiltins {
           final var source = args.getFirst().asString();
           final var target = args.get(1).asString();
           final var replacement = args.get(2).asString();
-          return SAFEValue.ofString(source.replace(target, replacement));
+          return SAFEValue.ofString(replace(source, target, replacement));
         });
 
     executors.register(
@@ -158,7 +126,7 @@ public final class StringBuiltins {
         args -> {
           final var list = args.getFirst().asList();
           final var delimiter = args.get(1).asString();
-          final var builder = new StringBuilder();
+          final var builder = new Text();
           for (int i = 0; i < list.size(); i++) {
             if (i > 0) builder.append(delimiter);
             builder.append(list.get(i).asString());
@@ -169,71 +137,104 @@ public final class StringBuiltins {
     executors.register(
         "chars",
         args -> {
-          final var source = args.getFirst().asString();
-          final List<SAFEValue> result = new ArrayList<>();
-          for (int i = 0; i < source.length(); i++) {
-            result.add(SAFEValue.ofString(String.valueOf(source.charAt(i))));
-          }
-          return SAFEValue.ofList(result);
+          return SAFEValue.ofList(SAFEValue.text(args.getFirst()).characters());
         });
 
-    // B4 — Regex. Each match runs against a step-bounded view of the input so a pathological
-    // pattern (catastrophic backtracking) traps instead of hanging the host.
+    // B4 — Regex
     executors.register(
         "matches",
         args -> {
-          try {
-            return SAFEValue.ofBoolean(
-                pattern(args.get(1).asString())
-                    .matcher(bounded(args.getFirst().asString()))
-                    .matches());
-          } catch (final PatternSyntaxException exception) {
-            throw new InterpreterException(
-                "Invalid regex pattern: " + exception.getMessage(), exception);
-          } catch (final RegexBudgetExceeded exceeded) {
-            throw new InterpreterException(
-                "Regex evaluation exceeded the " + MAX_REGEX_STEPS + "-step budget");
-          }
+          final var search = pattern(args).new Search(args.getFirst().asString(), false);
+          return SAFEValue.ofBoolean(search.find(0) != null);
         });
 
     executors.register(
         "findall",
         args -> {
-          try {
-            final var matcher =
-                pattern(args.get(1).asString()).matcher(bounded(args.getFirst().asString()));
-            final List<SAFEValue> results = new ArrayList<>();
-            final int limit = 100_000;
-            int found = 0;
-            while (matcher.find() && found < limit) {
-              results.add(SAFEValue.ofString(matcher.group()));
-              found++;
-            }
-            return SAFEValue.ofList(results);
-          } catch (final PatternSyntaxException exception) {
-            throw new InterpreterException(
-                "Invalid regex pattern: " + exception.getMessage(), exception);
-          } catch (final RegexBudgetExceeded exceeded) {
-            throw new InterpreterException(
-                "Regex evaluation exceeded the " + MAX_REGEX_STEPS + "-step budget");
+          final var text = args.getFirst().asString();
+          final var search = pattern(args).new Search(text, false);
+          PersistentList<SAFEValue> results = PersistentList.empty(); // it checks the limit
+          for (var match = search.step(); match != null; match = search.step()) {
+            results = results.append(SAFEValue.ofString(text.substring(match[0], match[1])));
           }
+          return SAFEValue.ofList(results);
         });
 
     executors.register(
         "replaceall",
         args -> {
-          try {
-            return SAFEValue.ofString(
-                pattern(args.get(1).asString())
-                    .matcher(bounded(args.getFirst().asString()))
-                    .replaceAll(args.get(2).asString()));
-          } catch (final PatternSyntaxException exception) {
-            throw new InterpreterException(
-                "Invalid regex pattern: " + exception.getMessage(), exception);
-          } catch (final RegexBudgetExceeded exceeded) {
-            throw new InterpreterException(
-                "Regex evaluation exceeded the " + MAX_REGEX_STEPS + "-step budget");
+          final var text = args.getFirst().asString();
+          final var builder = new Text();
+          var end = 0;
+          final var search = pattern(args).new Search(text, true);
+          for (var match = search.step(); match != null; match = search.step()) {
+            builder.append(text.substring(end, match[0]));
+            expand(builder, args.get(2).asString(), text, match);
+            end = match[1];
           }
+          return SAFEValue.ofString(builder.append(text.substring(end)).toString());
         });
+  }
+
+  /**
+   * Adds the replacement of one match: $1 is the first group, and a backslash makes the next
+   * character plain.
+   */
+  private static void expand(
+      final Text builder, final String replacement, final String text, final int[] match) {
+    final var groups = match.length / 2 - 1;
+    for (int i = 0; i < replacement.length(); i++) {
+      final var letter = replacement.charAt(i);
+      if (letter == '\\') {
+        if (++i == replacement.length()) {
+          throw new InterpreterException("character to be escaped is missing");
+        }
+        builder.append(replacement.substring(i, i + 1));
+      } else if (letter == '$') {
+        if (++i == replacement.length()) {
+          throw new InterpreterException("Illegal group reference: group index is missing");
+        }
+        var group = digit(replacement, i);
+        if (group < 0) throw new InterpreterException("Illegal group reference");
+        if (group > groups) throw new InterpreterException("No group " + group);
+        // More digits belong to the number as long as there is such a group.
+        while (digit(replacement, i + 1) >= 0 && group * 10 + digit(replacement, i + 1) <= groups) {
+          group = group * 10 + digit(replacement, ++i);
+        }
+        if (match[2 * group] >= 0) {
+          builder.append(text.substring(match[2 * group], match[2 * group + 1]));
+        }
+      } else {
+        builder.append(replacement.substring(i, i + 1));
+      }
+    }
+  }
+
+  private static int digit(final String text, final int index) {
+    final var letter = index < text.length() ? text.charAt(index) : ' ';
+    return letter >= '0' && letter <= '9' ? letter - '0' : -1;
+  }
+
+  /** Calculates the size first, since the result can be far too long. */
+  private static String replace(
+      final String source, final String target, final String replacement) {
+    final var growth = (long) replacement.length() - target.length();
+    if (growth > 0) {
+      var count = target.isEmpty() ? source.codePointCount(0, source.length()) + 1L : 0;
+      if (!target.isEmpty()) {
+        for (int i = source.indexOf(target); i >= 0; i = source.indexOf(target, i)) {
+          count++;
+          i += target.length();
+        }
+      }
+      Size.check("string", source.length() + count * growth);
+    }
+    if (target.isEmpty()) {
+      // Before every character and at the end. Java would also take emojis apart.
+      final var builder = new StringBuilder(replacement);
+      source.codePoints().forEach(point -> builder.appendCodePoint(point).append(replacement));
+      return builder.toString();
+    }
+    return source.replace(target, replacement);
   }
 }

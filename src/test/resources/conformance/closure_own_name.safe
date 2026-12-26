@@ -1,0 +1,4 @@
+program closure_own_name;
+import io;
+int same(fn(int) -> int same, int x) { return same(x); }
+io:println(same(fn(int y) -> y + 1, 10));

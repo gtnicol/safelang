@@ -1,0 +1,49 @@
+program union_values;
+import io;
+type P { int x; }
+type Box { int|float value; string name; }
+enum Shape { Dot(int|float), None }
+int|float same(int|float x) { return x; }
+int|float twice(int|float x) { return x + x; }
+int|string pick(int|string b) { int|string c = b; return c; }
+P|int two(P|int b) { return b; }
+string|list<int> some(string|list<int> n) { return n; }
+io:println(same(1.5));
+io:println(same(2));
+int|float v = 2.5;
+io:println(v);
+v = 3;
+io:println(v);
+io:println(same(1.5) + 1);
+io:println(twice(2));
+io:println(twice(v) + twice(1.25));
+Box b = Box { value: 1.5, name: "n" };
+io:println(b);
+io:println(b.value);
+b.value = 2;
+io:println(b);
+float f = 2.5;
+int|float w = f;
+io:println(w + 1);
+io:println(w > 2);
+io:println(`v ${w}`);
+io:println(w == 2.5);
+io:println(two(P { x: 1 }));
+io:println(two(2));
+io:println(some([1]));
+io:println(some("none"));
+Shape d = Dot(1.5);
+io:println(d);
+io:println(case d of { Dot(v): v; None: 0.0; });
+map<string, int|float> m = {"a": 1, "b": 2};
+io:println(m["b"]);
+m["b"] = 2.5;
+io:println(m);
+int|string word = pick("one");
+io:println(word);
+io:println(pick(1));
+fn(int|float) -> int|float g = fn(x) -> x;
+io:println(g(2.5));
+list<int|float> items = [1.5, 2.5];
+io:println(items);
+for i in items { io:println(i); }

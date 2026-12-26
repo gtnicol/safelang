@@ -1,0 +1,1 @@
+rejected: Cannot assign to an element of type tuple<int, list<int>> (at line 6, column 2)

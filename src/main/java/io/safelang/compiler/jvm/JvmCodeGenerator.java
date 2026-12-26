@@ -35,13 +35,16 @@ import io.safelang.ast.VariableDeclarationNode;
 import io.safelang.ast.VariableReferenceNode;
 import io.safelang.ast.WhileStatementNode;
 import io.safelang.runtime.BuiltinRegistry;
+import io.safelang.runtime.Capability;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -62,6 +65,10 @@ import java.util.Set;
  */
 final class JvmCodeGenerator {
 
+  /** The types whose values are never a float. */
+  private static final Set<String> WHOLE =
+      Set.of("int", "uint", "string", "boolean", "bytes", "list", "map", "set", "tuple", "fn");
+
   private static final String VALUE = "Lio/safelang/runtime/SAFEValue;";
   private static final String VALUE_CLASS = "io/safelang/runtime/SAFEValue";
   private static final String RUNTIME = "io/safelang/compiler/jvm/JvmRuntime";
@@ -72,6 +79,7 @@ final class JvmCodeGenerator {
   private final ClassWriter writer;
   private final ModuleRegistry registry;
   private final Map<String, FunctionDeclarationNode> programFunctions = new HashMap<>();
+  private final Set<String> programConstants = new HashSet<>();
   private final List<EnumDeclarationNode> programEnums = new ArrayList<>();
   private final Map<String, List<String>> fields = new HashMap<>();
   private final Map<String, Map<String, FunctionDeclarationNode>> moduleFunctions = new HashMap<>();
@@ -80,6 +88,8 @@ final class JvmCodeGenerator {
   private final Deque<Pending> worklist = new ArrayDeque<>();
   private final Set<String> queued = new HashSet<>();
   private final Deque<LambdaPending> lambdas = new ArrayDeque<>();
+  private final Deque<Constant> constants = new ArrayDeque<>();
+  private final Deque<Partial> partials = new ArrayDeque<>();
   private ProgramNode main;
   private MethodEmitter emitter;
   private ConstantPool pool;
@@ -87,11 +97,10 @@ final class JvmCodeGenerator {
   private int slot;
   private int epilogue;
   private String module; // null while compiling the main program; module name otherwise
-  private boolean isTopLevel; // true only while compiling main's top-level statements
   private int lambdaCount;
-  // AOT capability set, fixed at build time. Default grants everything; a restricted build refuses
-  // to emit a call to a builtin whose capability was not granted (so the jar cannot use it).
-  private io.safelang.runtime.Capabilities capabilities = io.safelang.runtime.Capabilities.all();
+  // AOT capability set, fixed at build time. Default permits nothing; a build refuses to emit a
+  // call to a builtin whose capability it was not given (so the jar cannot use it).
+  private io.safelang.runtime.Capabilities capabilities = io.safelang.runtime.Capabilities.none();
 
   JvmCodeGenerator(final String name, final ModuleRegistry registry) {
     this.name = name;
@@ -122,6 +131,7 @@ final class JvmCodeGenerator {
     for (final var declaration : program.declarations()) {
       switch (declaration) {
         case FunctionDeclarationNode function -> programFunctions.put(function.name(), function);
+        case VariableDeclarationNode constant -> programConstants.add(constant.name());
         case EnumDeclarationNode enumeration -> programEnums.add(enumeration);
         case TypeDeclarationNode type -> {
           final var names = new ArrayList<String>();
@@ -140,13 +150,22 @@ final class JvmCodeGenerator {
     }
     program(program);
     // Drain transitively-referenced module functions and lambdas discovered during compilation.
-    while (!worklist.isEmpty() || !lambdas.isEmpty()) {
+    while (!worklist.isEmpty()
+        || !lambdas.isEmpty()
+        || !constants.isEmpty()
+        || !partials.isEmpty()) {
       while (!worklist.isEmpty()) {
         final var pending = worklist.poll();
         function(pending.declaration(), pending.module(), pending.mangled());
       }
       while (!lambdas.isEmpty()) {
         lambda(lambdas.poll());
+      }
+      while (!constants.isEmpty()) {
+        constant(constants.poll());
+      }
+      while (!partials.isEmpty()) {
+        partial(partials.poll());
       }
     }
     return writer.toBytes();
@@ -156,7 +175,6 @@ final class JvmCodeGenerator {
       final FunctionDeclarationNode function, final String owner, final String mangled) {
     final var parameters = function.parameters();
     this.module = owner;
-    this.isTopLevel = false;
     begin(new MethodEmitter(parameters.size()));
     for (var index = 0; index < parameters.size(); index++) {
       scopes.peek().put(parameters.get(index).name(), index);
@@ -166,36 +184,48 @@ final class JvmCodeGenerator {
     runtime("nothing", "()" + VALUE);
     emitter.storeReference(slot);
 
+    final var label = owner != null ? owner + ":" + function.name() : function.name();
     // Bound recursion depth (matches interpreter/VM/C). enter() at the prologue, leave() at the
     // single epilogue — same shape as the decreases push/pop below.
-    emitter.loadConstant(pool.string(function.name()));
+    emitter.loadConstant(pool.string(label));
     runtime("enter", "(Ljava/lang/String;)V");
 
+    // The functions that only call a builtin take values of any type, whatever they declare.
+    final var library = owner != null && owner.equals(BuiltinRegistry.module(function.name()));
+    for (final var parameter : parameters) {
+      if (!library && WHOLE.contains(parameter.type().name())) continue;
+      emitter.loadReference(scopes.peek().get(parameter.name()));
+      emitter.loadConstant(pool.string(label));
+      runtime("reject", "(" + VALUE + "Ljava/lang/String;)V");
+    }
     if (function.hasRequires()) {
       value(function.requires());
-      emitter.loadConstant(pool.string(function.name()));
+      emitter.loadConstant(pool.string(label));
       runtime("requires", "(" + VALUE + "Ljava/lang/String;)V");
     }
     if (function.hasDecreases()) {
-      emitter.loadConstant(pool.string(function.name()));
+      emitter.loadConstant(pool.string(label));
       value(function.decreases());
       runtime("measureOf", "(" + VALUE + ")J");
       runtime("pushMeasure", "(Ljava/lang/String;J)V");
     }
 
+    // The clauses see the parameters, but not the variables of the body.
+    scopes.push(new HashMap<>());
     for (final var statement : function.body()) {
       exec(statement);
     }
+    scopes.pop();
 
     emitter.mark(epilogue);
     if (function.hasEnsures()) {
       scopes.peek().put("result", slot);
       value(function.ensures());
-      emitter.loadConstant(pool.string(function.name()));
+      emitter.loadConstant(pool.string(label));
       runtime("ensures", "(" + VALUE + "Ljava/lang/String;)V");
     }
     if (function.hasDecreases()) {
-      emitter.loadConstant(pool.string(function.name()));
+      emitter.loadConstant(pool.string(label));
       runtime("popMeasure", "(Ljava/lang/String;)V");
     }
     runtime("leave", "()V");
@@ -210,8 +240,12 @@ final class JvmCodeGenerator {
 
   private void lambda(final LambdaPending pending) {
     this.module = pending.module();
-    this.isTopLevel = false;
     begin(new MethodEmitter(2)); // slot 0: captures array, slot 1: args array
+    final var counted = !pending.node().isReference();
+    if (counted) {
+      emitter.loadConstant(pool.string("lambda"));
+      runtime("enter", "(Ljava/lang/String;)V");
+    }
     final var captures = pending.captures();
     for (var index = 0; index < captures.size(); index++) {
       emitter.loadReference(0);
@@ -226,7 +260,15 @@ final class JvmCodeGenerator {
       emitter.arrayLoadReference();
       emitter.storeReference(define(parameters.get(index).name()));
     }
+    for (final var parameter : parameters) {
+      final var type = parameter.type();
+      if (parameter.isPassed() || type != null && WHOLE.contains(type.name())) continue;
+      emitter.loadReference(lookup(parameter.name()));
+      emitter.loadConstant(pool.string("lambda"));
+      runtime("reject", "(" + VALUE + "Ljava/lang/String;)V");
+    }
     value(pending.node().body());
+    if (counted) runtime("leave", "()V");
     emitter.returnReference();
     writer.method(
         ClassWriter.ACC_PUBLIC | ClassWriter.ACC_STATIC,
@@ -237,15 +279,28 @@ final class JvmCodeGenerator {
 
   private void program(final ProgramNode program) {
     this.module = null;
-    this.isTopLevel = true;
     begin(new MethodEmitter(1));
+    final var start = emitter.label();
+    emitter.mark(start);
     emitter.loadConstant(pool.classDefinition(name));
     runtime("program", "(Ljava/lang/Class;)V");
     emitter.loadReference(0);
     runtime("arguments", "([Ljava/lang/String;)V");
+    if (registry != null) {
+      for (final var imported : registry.modules()) {
+        for (final var constant : moduleConstants(imported).values()) {
+          if (!constant.hasInitializer() || constant.initializer() instanceof LiteralNode) continue;
+          constant(imported, constant);
+          emitter.pop();
+        }
+      }
+    }
     for (final var declaration : program.declarations()) {
-      if (declaration instanceof VariableDeclarationNode) {
-        exec(declaration);
+      if (declaration instanceof VariableDeclarationNode constant) {
+        exec(constant);
+        emitter.loadConstant(pool.string(constant.name()));
+        emitter.loadReference(lookup(constant.name()));
+        runtime("keep", "(Ljava/lang/String;" + VALUE + ")V");
       }
     }
     for (final var statement : program.statements()) {
@@ -253,6 +308,9 @@ final class JvmCodeGenerator {
     }
     runtime("cleanup", "()V");
     emitter.returnVoid();
+    emitter.handle(start);
+    runtime("cleanup", "()V");
+    emitter.rethrow();
     writer.method(
         ClassWriter.ACC_PUBLIC | ClassWriter.ACC_STATIC, "main", "([Ljava/lang/String;)V", emitter);
   }
@@ -298,18 +356,18 @@ final class JvmCodeGenerator {
         }
       }
       case AssignmentNode assignment -> {
-        if (assignment.parts().size() != 1) {
-          throw new JvmCompileException("Field assignment is not yet supported in the JVM backend");
+        if (assignment.parts().size() == 1) {
+          value(assignment.value());
+          emitter.storeReference(lookup(assignment.parts().getFirst()));
+        } else {
+          write(assignment.parts(), List.of(), assignment.value());
         }
-        value(assignment.value());
-        emitter.storeReference(lookup(assignment.parts().getFirst()));
       }
-      case IndexAssignmentNode assignment -> {
-        value(assignment.container());
-        array(assignment.indices());
-        value(assignment.value());
-        runtime("store", "(" + VALUE + "[" + VALUE + VALUE + ")V");
-      }
+      case IndexAssignmentNode assignment ->
+          write(
+              ((VariableReferenceNode) assignment.container()).parts(),
+              assignment.indices(),
+              assignment.value());
       case ForStatementNode loop -> forLoop(loop);
       case WhileStatementNode loop -> whileLoop(loop);
       case ExpressionStatementNode statement -> {
@@ -321,6 +379,22 @@ final class JvmCodeGenerator {
         emitter.pop();
       }
     }
+  }
+
+  /** Writes to a field or element below the variable {@code parts.getFirst()}. */
+  private void write(final List<String> parts, final List<ASTNode> indices, final ASTNode value) {
+    final var path = new ArrayList<ASTNode>();
+    for (final var field : parts.subList(1, parts.size())) {
+      path.add(new LiteralNode.StringLiteral(value.line(), value.column(), field));
+    }
+    path.addAll(indices);
+    array(path);
+    value(value);
+    // The root is read last, because evaluating the value may write to it.
+    final var slot = lookup(parts.getFirst());
+    emitter.loadReference(slot);
+    runtime("write", "([" + VALUE + VALUE + VALUE + ")" + VALUE);
+    emitter.storeReference(slot);
   }
 
   private void forLoop(final ForStatementNode loop) {
@@ -523,7 +597,7 @@ final class JvmCodeGenerator {
     if (expression.hasFallback()) {
       value(expression.fallback());
     } else {
-      runtime("nothing", "()" + VALUE);
+      runtime(registry.isPartial(expression) ? "unmatched" : "nothing", "()" + VALUE);
     }
     emitter.mark(end);
   }
@@ -605,12 +679,13 @@ final class JvmCodeGenerator {
 
   private void reference(final VariableReferenceNode reference) {
     final var parts = reference.parts();
+    final var enumeration = registry != null ? registry.owner(reference) : null;
+    if (enumeration != null) {
+      construct(enumeration.name(), parts.getFirst(), List.of());
+      return;
+    }
     // Dotted module access: `math.PI` parses as parts=[math, PI] with no colon prefix.
-    if (!reference.hasPrefix()
-        && parts.size() > 1
-        && registry != null
-        && registry.has(parts.get(0))
-        && !isLocal(parts.get(0))) {
+    if (registry != null && registry.isQualified(reference)) {
       loadSingle(parts.get(0), parts.get(1), true);
       for (var index = 2; index < parts.size(); index++) {
         emitter.loadConstant(pool.string(parts.get(index)));
@@ -626,7 +701,7 @@ final class JvmCodeGenerator {
     }
   }
 
-  /** Load a single named value: a local, a module constant, or a unit enum variant. */
+  /** Load a single named value: a local, a constant, a unit enum variant, or a function. */
   private void loadSingle(final String owner, final String name, final boolean prefixed) {
     if (!prefixed && isLocal(name)) {
       emitter.loadReference(lookup(name));
@@ -634,30 +709,68 @@ final class JvmCodeGenerator {
     }
     final var constant = constantOf(owner, name);
     if (constant != null && constant.hasInitializer()) {
-      inline(owner, constant.initializer());
+      constant(owner, constant);
       return;
     }
     if (enumTypeOf(owner, name) != null && isUnitVariant(owner, name)) {
       construct(enumTypeOf(owner, name), name, List.of());
       return;
     }
+    if (!prefixed && module == null && programConstants.contains(name)) {
+      emitter.loadConstant(pool.string(name));
+      runtime("constant", "(Ljava/lang/String;)" + VALUE);
+      return;
+    }
+    if (!prefixed && localFunction(name) != null) {
+      lambdaValue(LambdaNode.of(null, localFunction(name)));
+      return;
+    }
+    if (!prefixed && !isLocal(name) && BuiltinRegistry.variables().containsKey(name)) {
+      permit("variable", name, BuiltinRegistry.variableCapability(name));
+      emitter.loadConstant(pool.string(name));
+      runtime("variable", "(Ljava/lang/String;)" + VALUE);
+      return;
+    }
     if (!prefixed) {
       emitter.loadReference(lookup(name));
+      return;
+    }
+    final var function = registry == null ? null : registry.function(owner, name);
+    if (function != null) {
+      lambdaValue(LambdaNode.of(owner, function));
       return;
     }
     throw new JvmCompileException(
         "Unsupported module reference in JVM backend: " + owner + ":" + name);
   }
 
-  /** Inline a module constant's initializer, resolved in that module's namespace. */
-  private void inline(final String owner, final ASTNode initializer) {
-    final var saved = module;
-    module = owner;
-    try {
-      value(initializer);
-    } finally {
-      module = saved;
+  private void constant(final String owner, final VariableDeclarationNode constant) {
+    if (constant.initializer() instanceof LiteralNode literal) {
+      literal(literal);
+      return;
     }
+    final var mangled = owner + "$" + constant.name() + "$";
+    if (queued.add(mangled)) constants.add(new Constant(owner, constant, mangled));
+    emitter.invokeStatic(pool.method(name, mangled, descriptor(0)), descriptor(0));
+  }
+
+  /** A method that calculates a constant of a module on its first use. */
+  private void constant(final Constant pending) {
+    this.module = pending.module();
+    begin(new MethodEmitter(0));
+    final var known = emitter.label();
+    emitter.loadConstant(pool.string(pending.mangled()));
+    runtime("known", "(Ljava/lang/String;)Z");
+    emitter.ifNotEqual(known);
+    emitter.loadConstant(pool.string(pending.mangled()));
+    value(pending.declaration().initializer());
+    runtime("keep", "(Ljava/lang/String;" + VALUE + ")V");
+    emitter.mark(known);
+    emitter.loadConstant(pool.string(pending.mangled()));
+    runtime("constant", "(Ljava/lang/String;)" + VALUE);
+    emitter.returnReference();
+    writer.method(
+        ClassWriter.ACC_PUBLIC | ClassWriter.ACC_STATIC, pending.mangled(), descriptor(0), emitter);
   }
 
   private void binary(final BinaryExpressionNode binary) {
@@ -713,6 +826,11 @@ final class JvmCodeGenerator {
   private void call(final FunctionCallNode call) {
     final var name = call.name();
     final var arguments = call.arguments();
+    final var enumeration = registry != null ? registry.owner(call) : null;
+    if (enumeration != null) {
+      construct(enumeration.name(), name, arguments);
+      return;
+    }
 
     if (call.hasPrefix()) {
       final var prefix = call.prefix();
@@ -734,11 +852,15 @@ final class JvmCodeGenerator {
           "Unsupported module call in JVM backend: " + prefix + ":" + name);
     }
 
-    // Unprefixed call, resolved in the current module's namespace. Inside a function body builtins
-    // take precedence over same-named functions (mirroring the interpreter at call depth > 0); at
-    // the top level a user/module function may shadow a builtin.
+    if (registry != null && registry.isClosure(call)) {
+      closure(call);
+      return;
+    }
+
+    // Unprefixed call, resolved in the current module's namespace. In a module, builtins
+    // take precedence over functions of the same name. In the program, functions do.
     final var declaration = localFunction(name);
-    if (isTopLevel && declaration != null) {
+    if (module == null && declaration != null) {
       invokeUser(module, declaration, arguments);
       return;
     }
@@ -755,14 +877,14 @@ final class JvmCodeGenerator {
       construct(enumType, name, arguments);
       return;
     }
-    if (isLocal(name)) {
-      // Call-through-value: `name` holds a function value (lambda or passed-in callback).
-      emitter.loadReference(lookup(name));
-      array(arguments);
-      runtime("invoke", "(" + VALUE + "[" + VALUE + ")" + VALUE);
-      return;
-    }
     throw new JvmCompileException("Unsupported call in JVM backend: " + name);
+  }
+
+  /** Call the function held by a variable. */
+  private void closure(final FunctionCallNode call) {
+    loadSingle(module, call.name(), false);
+    array(call.arguments());
+    runtime("invoke", "(" + VALUE + "[" + VALUE + ")" + VALUE);
   }
 
   private void invokeUser(
@@ -793,29 +915,75 @@ final class JvmCodeGenerator {
     for (final var argument : arguments) {
       value(argument);
     }
-    // Fill defaults, evaluated in the callee's module namespace (a default may reference that
-    // module's enums/constants, e.g. `Format mode = JSON`).
-    for (var index = arguments.size(); index < parameters.size(); index++) {
-      inline(owner, parameters.get(index).initial());
+    final var count = arguments.size();
+    final var target = count < parameters.size() ? partial(owner, declaration, count) : mangled;
+    final var signature = descriptor(count);
+    emitter.invokeStatic(pool.method(name, target, signature), signature);
+  }
+
+  /**
+   * The method that calls {@code declaration} with default values after {@code count} arguments.
+   */
+  private String partial(
+      final String owner, final FunctionDeclarationNode declaration, final int count) {
+    final var target = enqueue(owner, declaration);
+    final var mangled = target + "$" + count;
+    if (queued.add(mangled)) partials.add(new Partial(owner, declaration, mangled, target, count));
+    return mangled;
+  }
+
+  private void partial(final Partial partial) {
+    this.module = partial.module();
+    begin(new MethodEmitter(partial.count()));
+    final var parameters = partial.declaration().parameters();
+    // The default values belong to the call, which counts again when it starts.
+    final var function = partial.declaration().name();
+    emitter.loadConstant(pool.string(module != null ? module + ":" + function : function));
+    runtime("enter", "(Ljava/lang/String;)V");
+    for (var index = 0; index < parameters.size(); index++) {
+      final var parameter = parameters.get(index);
+      if (index < partial.count()) {
+        scopes.peek().put(parameter.name(), index);
+      } else {
+        value(parameter.initial());
+        emitter.storeReference(define(parameter.name()));
+      }
+    }
+    runtime("leave", "()V");
+    for (final var parameter : parameters) {
+      emitter.loadReference(lookup(parameter.name()));
     }
     final var signature = descriptor(parameters.size());
-    emitter.invokeStatic(pool.method(name, mangled, signature), signature);
+    emitter.invokeStatic(pool.method(name, partial.target(), signature), signature);
+    emitter.returnReference();
+    writer.method(
+        ClassWriter.ACC_PUBLIC | ClassWriter.ACC_STATIC,
+        partial.mangled(),
+        descriptor(partial.count()),
+        emitter);
   }
 
   private void builtin(final String name, final List<ASTNode> arguments) {
-    final var capability = io.safelang.runtime.BuiltinRegistry.capability(name);
-    if (capability != null && !capabilities.granted(capability)) {
-      throw new io.safelang.SAFEException(
-          "builtin '"
-              + name
-              + "' requires capability "
-              + capability
-              + ", which this build did not grant; rebuild with --allow "
-              + capability.name().toLowerCase());
+    for (final var capability : BuiltinRegistry.capabilities(name)) {
+      permit("builtin", name, capability);
     }
     emitter.loadConstant(pool.string(name));
     array(arguments);
     runtime("call", "(Ljava/lang/String;[" + VALUE + ")" + VALUE);
+  }
+
+  /** Refuses a builtin or a system variable that needs a capability which this build lacks. */
+  private void permit(final String kind, final String name, final Capability capability) {
+    if (capability != null && !capabilities.granted(capability)) {
+      throw new io.safelang.SAFEException(
+          kind
+              + " '"
+              + name
+              + "' requires capability "
+              + capability
+              + ", which this build did not grant; rebuild with --allow "
+              + capability.name().toLowerCase(Locale.ROOT));
+    }
   }
 
   private void construct(final String enumType, final String variant, final List<ASTNode> data) {
@@ -940,7 +1108,7 @@ final class JvmCodeGenerator {
     return moduleConstants.computeIfAbsent(
         owner,
         key -> {
-          final var map = new HashMap<String, VariableDeclarationNode>();
+          final var map = new LinkedHashMap<String, VariableDeclarationNode>();
           final var program = registry == null ? null : registry.program(key);
           if (program != null) {
             for (final var declaration : program.declarations()) {
@@ -972,8 +1140,14 @@ final class JvmCodeGenerator {
     if (owner == null) {
       return fields.get(type);
     }
-    final var declaration = registry == null ? null : registry.types(owner).get(type);
-    return declaration == null ? null : fields(declaration);
+    final var program = registry == null ? null : registry.program(owner);
+    if (program == null) return null;
+    for (final var declaration : program.declarations()) {
+      if (declaration instanceof TypeDeclarationNode struct && struct.name().equals(type)) {
+        return fields(struct);
+      }
+    }
+    return null;
   }
 
   private String enumTypeOf(final String owner, final String variant) {
@@ -1048,6 +1222,15 @@ final class JvmCodeGenerator {
   }
 
   private record Pending(String module, FunctionDeclarationNode declaration, String mangled) {}
+
+  private record Constant(String module, VariableDeclarationNode declaration, String mangled) {}
+
+  private record Partial(
+      String module,
+      FunctionDeclarationNode declaration,
+      String mangled,
+      String target,
+      int count) {}
 
   private record EnumMatch(String type, io.safelang.ast.EnumVariantNode variant) {}
 

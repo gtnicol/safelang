@@ -1,0 +1,18 @@
+module shadow;
+
+public int builtin(fn(int) -> int size, int x) { return size(x); }
+
+public int capture(fn(int) -> int size, int x) {
+    fn(int) -> int outer = fn(int y) -> size(y);
+    return outer(x);
+}
+
+public int function(fn(int) -> int twice, int x) { return twice(x); }
+
+public int text(string replace) { return len(replace(replace, "b", "")); }
+
+private int twice(int x) { return x * 2; }
+
+const fn(int) -> int next = fn(int y) -> y + 1;
+
+public int constant(int x) { return next(x); }

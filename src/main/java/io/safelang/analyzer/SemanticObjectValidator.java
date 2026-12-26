@@ -3,6 +3,8 @@ package io.safelang.analyzer;
 import io.safelang.ast.ASTNode;
 import io.safelang.ast.ObjectCreationNode;
 import io.safelang.ast.TypeDeclarationNode;
+import io.safelang.ast.TypeNode;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.function.BiConsumer;
@@ -34,6 +36,7 @@ final class SemanticObjectValidator {
     }
 
     final var provided = new HashSet<String>();
+    final var bindings = new HashMap<String, TypeNode>();
     for (final var field : node.fields()) {
       if (!provided.add(field.field())) {
         error.accept("Duplicate field '" + field.field() + "' in " + name + " literal", node);
@@ -44,14 +47,17 @@ final class SemanticObjectValidator {
         error.accept("Unknown field '" + field.field() + "' in type '" + name + "'", node);
       } else {
         final var resolved = resolver.resolve(field.value());
-        if (resolved != null && !resolver.matches(expected.type(), resolved)) {
+        final var needed = resolver.check(expected.type(), resolved, bindings);
+        if (needed == null) {
+          resolver.accepts(expected.type(), resolved, field.value(), node);
+        } else {
           error.accept(
               "Field '"
                   + field.field()
                   + "' of type '"
                   + name
                   + "': expected "
-                  + expected.type().fullName()
+                  + needed.fullName()
                   + " but got "
                   + resolved.fullName(),
               node);

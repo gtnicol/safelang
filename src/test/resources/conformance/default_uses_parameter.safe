@@ -1,0 +1,8 @@
+program default_uses_parameter;
+import io;
+int second(int x, int y = x) { return y; }
+int third(int x, int y = x + 1, int z = y * 2) { return z; }
+int caller(int x) { return second(7); }
+io:println(second(7));
+io:println(third(4));
+io:println(caller(1));

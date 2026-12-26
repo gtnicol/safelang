@@ -1,0 +1,21 @@
+settings
+true
+3
+5
+inner6
+true
+3
+text
+true
+2
+7
+Pair { x: 7, PI: text }
+true
+8
+15
+7
+[8, 9]
+[9, 2]
+9
+Pair { x: 4, PI: text }
+4

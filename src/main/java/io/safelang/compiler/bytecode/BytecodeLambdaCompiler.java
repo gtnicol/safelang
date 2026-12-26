@@ -13,6 +13,7 @@ final class BytecodeLambdaCompiler {
   private final BytecodeLambdaContext context;
   private final Set<String> names;
   private final Set<String> functions;
+  private final Set<String> called = new HashSet<>(); // variables that the lambda calls
 
   BytecodeLambdaCompiler(
       final BytecodeLambdaContext context, final Set<String> names, final Set<String> functions) {
@@ -25,6 +26,7 @@ final class BytecodeLambdaCompiler {
     final var enclosed = new HashMap<>(context.slots());
 
     final var referenced = new LinkedHashSet<String>();
+    called.clear();
     collect(node.body(), referenced);
 
     final var params = new HashSet<String>();
@@ -47,7 +49,7 @@ final class BytecodeLambdaCompiler {
           && !enclosed.containsKey(reference)
           && !captures.contains(reference)
           && names.contains(reference)
-          && !functions.contains(reference)) {
+          && (called.contains(reference) || !functions.contains(reference))) {
         globals.add(reference);
       }
     }
@@ -60,7 +62,6 @@ final class BytecodeLambdaCompiler {
     final var position = context.reserve();
     context.register(name, position);
     final var arity = node.parameters().size();
-    final var locals = arity + captures.size() + globals.size() + context.count(body);
 
     context.push();
     try {
@@ -81,7 +82,7 @@ final class BytecodeLambdaCompiler {
       context.define(
           position,
           new FunctionDefinition(
-              name, index, arity, locals, context.chunk().bytes(), null, null, null));
+              name, index, arity, context.locals(), context.chunk().bytes(), null, null, null));
     } finally {
       context.pop();
     }
@@ -90,7 +91,7 @@ final class BytecodeLambdaCompiler {
       context.chunk().emitOpShort(OpCode.LOAD_LOCAL, origin);
     }
     for (final var capture : globals) {
-      context.chunk().emitOpShort(OpCode.LOAD_GLOBAL, context.add(capture));
+      context.chunk().emitOpShort(OpCode.LOAD_GLOBAL, context.global(capture));
     }
 
     context.chunk().emitOpcode(OpCode.CLOSURE);
@@ -110,6 +111,10 @@ final class BytecodeLambdaCompiler {
       }
       case UnaryExpressionNode unary -> collect(unary.operand(), names);
       case FunctionCallNode call -> {
+        if (context.closure(call)) {
+          called.add(call.name());
+          names.add(call.name());
+        }
         for (final var arg : call.arguments()) {
           collect(arg, names);
         }

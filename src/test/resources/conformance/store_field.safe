@@ -1,0 +1,20 @@
+program store_field;
+import io;
+
+type Bag { list<int> items; }
+
+void go() {
+  Bag a = Bag { items: [0] };
+  list<int> r = [1];
+  a.items = r;
+  r[0] = 9;
+  io:println(a.items[0]);
+  io:println(r[0]);
+  list<int> s = [1];
+  a.items = s;
+  a.items[0] = 5;
+  io:println(s[0]);
+  io:println(a.items[0]);
+}
+
+go();

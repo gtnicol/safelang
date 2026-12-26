@@ -1,0 +1,50 @@
+program program_constant;
+import io;
+import functional;
+
+type Point { int x; }
+
+enum Color { Red, Mix(int) }
+
+const int K = 7;
+const int NEXT = K + 1;
+const int CALLED = add(NEXT);
+const list<int> ITEMS = [1, 2, 3];
+const map<string, int> TABLE = {"a": 1};
+const string NAME = "hi";
+const Color COLOR = Mix(4);
+const fn(int) -> int TRIPLE = fn(int x) -> x * 3;
+
+int add(int n) { return n + K; }
+
+int called() { return CALLED; }
+
+int total() { int sum = 0; for item in ITEMS { sum = sum + item; } return sum + ITEMS[1]; }
+
+string text(string key) { return `${NAME} ${TABLE[key]}`; }
+
+int color() { return case COLOR of { Red: 0; Mix(n): n + K; }; }
+
+int through(int n) { return TRIPLE(n) + functional:map([n], TRIPLE)[0]; }
+
+int lambda(int n) { fn(int) -> int action = fn(int x) -> x + K; return action(n); }
+
+int fallback(int n = K) { return n; }
+
+int checked(int n) requires(n < K) ensures(result > K) { return n + K; }
+
+int hidden(int K) { return K; }
+
+int local() { const int K = 9; return K; }
+
+io:println(add(1));
+io:println(called());
+io:println(total());
+io:println(text("a"));
+io:println(color());
+io:println(through(2));
+io:println(lambda(1));
+io:println(fallback());
+io:println(checked(1));
+io:println(hidden(1) + local() + K);
+io:println(functional:map([1], fn(int x) -> x + K));

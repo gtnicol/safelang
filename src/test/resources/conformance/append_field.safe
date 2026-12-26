@@ -1,0 +1,15 @@
+program append_field;
+import io;
+import collections;
+
+type Bag { list<int> items; }
+
+void go() {
+  Bag a = Bag { items: [1, 2] };
+  Bag b = a;
+  b.items = collections:append(b.items, 3);
+  io:println(collections:size(a.items));
+  io:println(collections:size(b.items));
+}
+
+go();

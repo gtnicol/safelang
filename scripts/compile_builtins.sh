@@ -40,7 +40,7 @@ done
 if [ -z "$LLVM_CLANG" ]; then
   for bin in gcc clang cc; do
     if command -v "$bin" >/dev/null 2>&1; then
-      if "$bin" --target=wasm32-wasip1 -x c /dev/null -o /dev/null 2>/dev/null; then
+      if "$bin" --target=wasm32-wasip1 -c -x c /dev/null -o /dev/null 2>/dev/null; then
         LLVM_CLANG="$bin"
         break
       fi
@@ -81,9 +81,8 @@ echo "Compiling $SRC -> $OUT using $LLVM_CLANG"
   $EXTRA_LINK_FLAGS \
   -Wl,--no-entry \
   -Wl,--export-dynamic \
-  -Wl,--allow-undefined \
   -Wl,--stack-first \
-  -Wl,-z,stack-size=65536 \
+  -Wl,-z,stack-size=1048576 \
   -Wl,--global-base=1048576 \
   -Wl,--initial-memory=67108864 \
   -o "$OUT" \

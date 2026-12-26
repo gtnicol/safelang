@@ -1,0 +1,39 @@
+Opt.Has(a)
+Opt.Nothing
+a
+1.5
+Opt.Has(1)
+true
+false
+a!
+Pair { left: k, right: 2.5 }
+Pair { left: 2.5, right: k }
+k
+true
+Pair { left: [1], right: Point { x: 1, name: n } }
+Pair { left: 7, right: 2.5 }
+Pair { left: k, right: 2.5 }
+3.5
+Bag { items: [a, b], size: 2 }
+[1, 2]
+3
+Bag { items: [1, 2], size: 2 }
+Seq.More(1, Seq.More(2, Seq.More(3, Seq.Stop)))
+3
+[3, 2, 1]
+1
+[Point { x: 1, name: a }]
+q
+1
+text
+1.5
+2.5
+true
+false
+3
+8
+3
+[Opt.Has(1), Opt.Nothing, Opt.Has(x)]
+1
+-
+x

@@ -3,6 +3,7 @@ package io.safelang.analyzer;
 import io.safelang.ModuleRegistry;
 import io.safelang.ast.*;
 import io.safelang.runtime.BuiltinRegistry;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -33,11 +34,19 @@ final class SemanticCallChecker {
   }
 
   void check(final FunctionCallNode node) {
+    expect(node);
     for (final var argument : node.arguments()) {
       hooks.analyze(argument);
     }
 
     final var name = node.name();
+    final var closure = resolver.closure(node);
+    if (closure != null) {
+      registry.record(node);
+      hooks.scope().markUsed(name);
+      value(node, name, closure.parameterTypes());
+      return;
+    }
     track(node, name);
 
     if (node.hasPrefix()) {
@@ -45,23 +54,19 @@ final class SemanticCallChecker {
       return;
     }
 
-    // If the assignment/declaration target pins a specific enum type, prefer that enum's
-    // variant. This disambiguates collisions like mod_a.Status.Ok vs mod_b.Outcome.Ok when
-    // the user wrote `mod_b.Outcome s = Ok("hello")`. Expected type names may carry a module
-    // qualifier ("mod_b.Outcome") — strip it to match the enum's unqualified identifier.
-    final var expected = hooks.expected();
-    EnumVariantNode variant = null;
-    if (expected != null) {
-      final var fullName = expected.name();
-      final var enumName =
-          fullName.contains(".") ? fullName.substring(fullName.lastIndexOf('.') + 1) : fullName;
-      variant = resolver.findVariant(enumName, name);
+    final var enumeration = resolver.constructed(node, name, node.arguments());
+    if (enumeration != null) {
+      variant(node, name, enumeration);
+      return;
     }
-    if (variant == null) {
-      variant = resolver.findVariant(name);
-    }
-    if (variant != null) {
-      variant(node, name, variant);
+
+    if (unknown(name) && (functions.containsKey(name) || builtin(name))) {
+      hooks.error(
+          "Cannot call '"
+              + name
+              + "': the type of this variable is unknown and a function has the same name. "
+              + "Declare the type of the variable",
+          node);
       return;
     }
 
@@ -82,12 +87,6 @@ final class SemanticCallChecker {
           return;
         }
       }
-    }
-
-    final var value = hooks.scope().variable(name);
-    if (value != null && value.isFunction()) {
-      value(node, name, value.parameterTypes());
-      return;
     }
 
     final var function = functions.get(name);
@@ -116,10 +115,39 @@ final class SemanticCallChecker {
     }
 
     resolver.validateArguments(function, name, node);
-    if (hooks.strict() && hooks.impure(function)) {
-      hooks.error("Impure function '" + name + "' not allowed in strict mode", node);
+    hooks.deterministic(function, null, node);
+  }
+
+  /** Note the types that the arguments must have. */
+  private void expect(final FunctionCallNode node) {
+    final var name = node.name();
+    final var closure = resolver.closure(node);
+    if (closure != null) {
+      resolver.expect(closure.parameterTypes(), node.arguments());
+      return;
     }
-    impure(node.arguments());
+    final var enumeration =
+        node.hasPrefix()
+            ? registry.variant(node.prefix(), name)
+            : resolver.constructed(node, name, node.arguments());
+    if (enumeration != null) {
+      resolver.expect(resolver.findVariant(enumeration, name).fields(), node.arguments());
+      return;
+    }
+    final var declared =
+        node.hasPrefix() ? registry.function(node.prefix(), name) : functions.get(name);
+    final var function = declared != null ? declared : BuiltinRegistry.signature(name);
+    if (function != null) resolver.expect(function, node.arguments());
+  }
+
+  private boolean unknown(final String name) {
+    final var type = hooks.scope().variable(name);
+    return hooks.scope().has(name)
+        && (type == null || type.isVariable() || "?".equals(type.name()));
+  }
+
+  private boolean builtin(final String name) {
+    return hooks.module() && BuiltinRegistry.isBuiltin(name);
   }
 
   private void track(final FunctionCallNode node, final String name) {
@@ -146,7 +174,7 @@ final class SemanticCallChecker {
       // Allow qualified enum variant construction (mod:Ok(...)) even when the enum's name isn't
       // in the selective set — the variant's owning enum is the gate, and the user is explicit
       // by qualifying.
-      final var qualifiedVariant = findVariant(module, name);
+      final var qualifiedVariant = registry.variant(module, name);
       if (qualifiedVariant == null) {
         hooks.error(
             "Function '"
@@ -166,7 +194,7 @@ final class SemanticCallChecker {
       // Before erroring, check if the name refers to an enum variant exported by the module.
       // WasmCompiler.java:1054 already supports qualified variant construction but the analyzer
       // previously rejected it. This path unblocks mod:Ok(42) end-to-end.
-      final var variant = findVariant(module, name);
+      final var variant = registry.variant(module, name);
       if (variant != null) {
         variant(node, name, variant);
         return;
@@ -208,29 +236,8 @@ final class SemanticCallChecker {
       return;
     }
 
-    if (hooks.strict()) {
-      if (BuiltinRegistry.isBuiltin(name)
-          && module.equals(BuiltinRegistry.module(name))
-          && !BuiltinRegistry.isStrictAllowed(name)) {
-        hooks.error("Impure builtin '" + name + "' not allowed in strict mode", node);
-      } else if (hooks.impure(function, module)) {
-        // Use the module-aware overload so unqualified calls inside the
-        // called module's body resolve against THAT module's namespace, not
-        // main's. This catches the audit's reproducer:
-        //   strict main → mod:public → mod:private → time()
-        // which the non-module-aware check missed because mod:private was
-        // unresolvable in main's function map.
-        hooks.error(
-            "Function '"
-                + module
-                + ":"
-                + name
-                + "' calls impure builtins and is not allowed in strict mode",
-            node);
-      }
-    }
+    hooks.deterministic(function, module, node);
 
-    impure(node.arguments());
     final var builtin = BuiltinRegistry.signature(name);
     final var typed =
         (builtin != null
@@ -241,25 +248,10 @@ final class SemanticCallChecker {
     resolver.validateArguments(typed, name, node);
   }
 
-  private EnumVariantNode findVariant(final String module, final String name) {
-    if (!registry.has(module)) {
-      return null;
-    }
-    for (final var enumeration : registry.enums(module).values()) {
-      if (!enumeration.isPublic()) {
-        continue;
-      }
-      for (final var variant : enumeration.variants()) {
-        if (variant.name().equals(name)) {
-          return variant;
-        }
-      }
-    }
-    return null;
-  }
-
   private void variant(
-      final FunctionCallNode node, final String name, final EnumVariantNode variant) {
+      final FunctionCallNode node, final String name, final EnumDeclarationNode enumeration) {
+    registry.record(node, enumeration);
+    final var variant = resolver.findVariant(enumeration, name);
     final var expected = variant.fields().size();
     final var actual = node.arguments().size();
     if (expected != actual) {
@@ -268,16 +260,21 @@ final class SemanticCallChecker {
           node);
       return;
     }
+    final var bindings = new HashMap<String, TypeNode>();
     for (var index = 0; index < expected; index++) {
+      final var declared = variant.fields().get(index);
       final var resolved = resolver.resolve(node.arguments().get(index));
-      if (resolved != null && !resolver.matches(variant.fields().get(index), resolved)) {
+      final var needed = resolver.check(declared, resolved, bindings);
+      if (needed == null) {
+        resolver.accepts(declared, resolved, node.arguments().get(index), node);
+      } else {
         hooks.error(
             "Enum variant '"
                 + name
                 + "' argument "
                 + (index + 1)
                 + ": expected "
-                + variant.fields().get(index).fullName()
+                + needed.fullName()
                 + " but got "
                 + resolved.fullName(),
             node);
@@ -296,10 +293,7 @@ final class SemanticCallChecker {
     }
     for (var index = 0; index < actual; index++) {
       final var resolved = resolver.resolve(node.arguments().get(index));
-      if (resolved != null
-          && index < params.size()
-          && params.get(index) != null
-          && !resolver.matches(params.get(index), resolved)) {
+      if (!resolver.accepts(params.get(index), resolved, node.arguments().get(index), node)) {
         hooks.error(
             "Function value '"
                 + name
@@ -326,16 +320,5 @@ final class SemanticCallChecker {
       return false;
     }
     return true;
-  }
-
-  private void impure(final List<ASTNode> arguments) {
-    if (hooks.strict()) {
-      for (final var argument : arguments) {
-        if (argument instanceof LambdaNode && hooks.impure(argument)) {
-          hooks.error("Impure lambda argument not allowed in strict mode", argument);
-          break;
-        }
-      }
-    }
   }
 }

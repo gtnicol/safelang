@@ -1,0 +1,53 @@
+program hidden_names;
+import io;
+(list<int>, list<int>) pair(int i) { return ([i, 2], [i, 3]); }
+(int, list<int>) mixed(int i) { return (i, [i, 9]); }
+int run(int times) {
+    int total = 0;
+    const (a, b) = pair(5);
+    for i in 1..times {
+        const (a, c) = mixed(i);
+        total = total + a + c[1];
+    }
+    int left = 2;
+    while (left > 0) bound (5) {
+        const (b, d) = mixed(left);
+        left = left - 1;
+        total = total + b + d[1];
+    }
+    return total + a[0] + b[1];
+}
+
+// The other way round: the inner names hold lists, the outer ones numbers.
+int other(int times) {
+    const (a, b) = (1, 2);
+    int c = 3;
+    for i in 1..times { const (a, c) = pair(i); }
+    int left = 2;
+    while (left > 0) bound (5) {
+        const (b, d) = pair(left);
+        list<int> c = [left];
+        left = left - b[0] / b[0] - c[0] + c[0];
+    }
+    int inner = do { const (a, b) = pair(4); a[0] + b[1] };
+    for a in [[1], [2]] { left = left + a[0]; }
+    return a + b + c + left + inner;
+}
+
+enum Held { Items(list<int>), None }
+
+// Names of a pattern and of a lambda.
+int third(int n) {
+    const (a, b) = (n, 2);
+    const (c, d) = pair(6);
+    int first = case Items([n, 7]) of { Items(a): a[1]; None: 0; };
+    fn(list<int>) -> int f = fn(list<int> b) -> b[0];
+    int second = case Items([n]) of { Items(x): x[0]; None: 0; };
+    fn(int) -> int g = fn(int c) -> c + 1;
+    list<int> whole = case Items([n, 8]) of { Items(q): q; None: d; };
+    int size = case Items([5]) of { Items(d) if d[0] > 5: 0; Items(b): b[0]; None: b; };
+    return a + b + c[0] + d[1] + first + second + f([20]) + g(100) + whole[1] + size;
+}
+io:println(run(3));
+io:println(other(3));
+io:println(third(1));

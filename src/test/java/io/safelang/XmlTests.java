@@ -7,11 +7,16 @@ import io.safelang.bytecode.*;
 import io.safelang.compiler.bytecode.*;
 import io.safelang.interpreter.Interpreter;
 import io.safelang.parser.SAFEParser;
+import io.safelang.runtime.HostPolicy;
 import java.io.*;
 import java.nio.file.*;
+import java.util.List;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
 
 class XmlTests {
+
+  @TempDir Path directory;
 
   private static final String[] STDLIB_MODULES = {
     "io",
@@ -63,7 +68,7 @@ class XmlTests {
     }
     final var analyzer = new SemanticAnalyzer(registry);
     analyzer.analyze(program);
-    final var interpreter = new Interpreter();
+    final var interpreter = new Interpreter(List.of(), HostPolicy.trusted());
     interpreter.setRegistry(registry);
     final var old = System.out;
     final var buffer = new ByteArrayOutputStream();
@@ -105,7 +110,7 @@ class XmlTests {
     final var buffer = new ByteArrayOutputStream();
     System.setOut(new PrintStream(buffer));
     try {
-      final var vm = new BytecodeVM(module);
+      final var vm = new BytecodeVM(module, List.of(), HostPolicy.trusted());
       vm.execute();
     } finally {
       System.setOut(old);
@@ -452,15 +457,16 @@ class XmlTests {
 
   @Test
   void loadXmlFile() throws Exception {
-    Files.writeString(Path.of("/tmp/test_junit.xml"), "<root><child>data</child></root>");
+    final var file =
+        Files.writeString(directory.resolve("test.xml"), "<root><child>data</child></root>");
     final var result =
         run(
             PREAMBLE
                 + """
-                io:println(case xml:load("/tmp/test_junit.xml") of { Ok(v): xml:text(v); Err(e): e; });
-                """);
+                io:println(case xml:load("%s") of { Ok(v): xml:text(v); Err(e): e; });
+                """
+                    .formatted(file));
     assertEquals("data", result);
-    Files.deleteIfExists(Path.of("/tmp/test_junit.xml"));
   }
 
   @Test
@@ -472,5 +478,90 @@ class XmlTests {
                 io:println(case xml:load("/tmp/nonexistent_junit.xml") of { Ok(v): "ok"; Err(e): "err"; });
                 """);
     assertEquals("err", result);
+  }
+
+  @Test
+  void testDeepEntities() {
+    final var source =
+        PREAMBLE
+            + """
+            import strings;
+            for c in [[100, 100], [100, 101], [0, 200], [0, 201]] {
+                const string inner = strings:repeat("<a>", c[1]) + "deep" + strings:repeat("</a>", c[1]);
+                const string outer = strings:repeat("<a>", c[0]) + "&f;" + strings:repeat("</a>", c[0]);
+                const string root = if (c[0] == 0) then inner else outer;
+                const string start = "<!DOCTYPE a [<!ENTITY e '" + inner + "'><!ENTITY f '&e;'>]>";
+                io:println(case xml:parse(start + root) of { Ok(v): xml:text(v); Err(e): e; });
+            }
+            """;
+    assertEquals("deep\nnested too deeply\ndeep\nnested too deeply", run(source));
+  }
+
+  @Test
+  void testDeepNesting() {
+    final var source =
+        PREAMBLE
+            + """
+            import strings;
+            for n in [200, 201, 5000] {
+                io:println(case xml:parse(strings:repeat("<a>", n) + strings:repeat("</a>", n)) of { Ok(v): "ok"; Err(e): e; });
+            }
+            """;
+    assertEquals("ok\nnested too deeply\nnested too deeply", run(source));
+  }
+
+  /** Spaces only separate the words of an attribute whose declared type is not CDATA. */
+  @Test
+  void testSpacesInDeclaredAttributes() {
+    final var source =
+        PREAMBLE
+            + """
+            for kind in ["CDATA #IMPLIED", "NMTOKENS #IMPLIED", "CDATA ' 1  2 '", "NMTOKENS ' 1  2 '"] {
+                for text in ["<a x=' p  q '/>", "<a/>"] {
+                    const string source = "<!DOCTYPE a [<!ATTLIST a x " + kind + ">]>" + text;
+                    io:println(case xml:parse(source) of { Ok(v): "[" + xml:attr(v, "x") + "]"; Err(e): e; });
+                }
+            }
+            """;
+    assertEquals("[ p  q ]\n[]\n[p q]\n[]\n[ p  q ]\n[ 1  2 ]\n[p q]\n[1 2]", run(source));
+  }
+
+  /** What looks like a reference in a comment, a CDATA section or an instruction is text. */
+  @Test
+  void testEntityWithoutReferences() {
+    final var source =
+        PREAMBLE
+            + """
+            for text in ["<![CDATA[&a;]]>", "<b><!--&a;--></b>", "<?p &a;?>", "<!--<![CDATA[--><b>&a;</b>"] {
+                io:println(case xml:parse("<!DOCTYPE r [<!ENTITY a \\"" + text + "\\">]><r>&a;</r>") of { Ok(v): xml:format(v); Err(e): e; });
+            }
+            """;
+    final var expected =
+        """
+        <r><![CDATA[&a;]]></r>
+        <r><b><!--&a;--></b></r>
+        <r><?p &a;?></r>
+        entity a refers to itself""";
+    assertEquals(expected, run(source));
+  }
+
+  /** White space in an attribute is a space, and a character reference stands for itself. */
+  @Test
+  void testWhiteSpaceInAttributes() {
+    final var source =
+        PREAMBLE
+            + """
+            for text in ["1\\n2\\t3", "1\\r\\n2\\r3", "1&#10;2&#9;3&#13;4", "&a;"] {
+                const string start = "<!DOCTYPE r [<!ENTITY a '1\\n2&#38;#10;3'>]>";
+                io:println(case xml:parse(start + "<r x='" + text + "'/>") of { Ok(v): xml:format(v); Err(e): e; });
+            }
+            """;
+    final var expected =
+        """
+        <r x="1 2 3"/>
+        <r x="1 2 3"/>
+        <r x="1&#10;2&#9;3&#13;4"/>
+        <r x="1 2&#10;3"/>""";
+    assertEquals(expected, run(source));
   }
 }

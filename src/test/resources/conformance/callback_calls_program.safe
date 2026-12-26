@@ -1,0 +1,26 @@
+program callback_calls_program;
+import io;
+import functional;
+
+type Point { int x; }
+
+int ten(int n) { return n * 10; }
+
+int helper(int n) { return ten(n) + 1; }
+
+Point point(int n) { return Point { x: n }; }
+
+int field(int n) { Point p = point(n); return p.x; }
+
+int map(int n) { return n + 100; }
+
+int same(int n) { return map(n); }
+
+int leaves(int n) {
+  return if (n <= 0) then 1 else functional:fold([1, 2], 0, fn(int a, int x) -> a + leaves(n - 1));
+}
+
+io:println(functional:map([1, 2], fn(int x) -> helper(x)));
+io:println(functional:map([1, 2], fn(int x) -> field(x)));
+io:println(functional:map([1, 2], fn(int x) -> same(x)));
+io:println(leaves(4));

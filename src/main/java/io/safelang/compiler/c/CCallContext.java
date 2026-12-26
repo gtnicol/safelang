@@ -2,7 +2,7 @@ package io.safelang.compiler.c;
 
 import io.safelang.ModuleRegistry;
 import io.safelang.ast.ASTNode;
-import io.safelang.ast.EnumDeclarationNode;
+import io.safelang.ast.FunctionCallNode;
 import io.safelang.ast.FunctionDeclarationNode;
 import java.util.List;
 import java.util.Map;
@@ -27,11 +27,8 @@ interface CCallContext {
   /** Best-effort SAFE type inference. */
   String infer(ASTNode node);
 
-  /**
-   * Whether {@code node} produces a FRESH, OWNED heap value (a +1 the receiver must release) — used
-   * to release throwaway heap temporaries passed to a borrowing function.
-   */
-  boolean isFreshHeap(ASTNode node);
+  /** True when {@code call} runs the function held by a variable. */
+  boolean closure(FunctionCallNode call);
 
   /** {@code fn<P1, P2, ..., R>} → ordered list of all type parameters. */
   List<String> params(String fnType);
@@ -42,11 +39,8 @@ interface CCallContext {
   /** Function registry — keyed by both bare and mangled names. */
   Map<String, FunctionDeclarationNode> functions();
 
-  /** Enum registry. */
-  Map<String, EnumDeclarationNode> enumerations();
-
-  /** Set of enums imported into the current module (for collision tie-breaking). */
-  Set<String> imported();
+  /** The enum whose value {@code call} creates, or null for other calls. */
+  String owner(FunctionCallNode call);
 
   /** Module-imported names (used to detect prefixed calls). */
   Set<String> modules();
@@ -69,20 +63,9 @@ interface CCallContext {
   /** Delegate to the builtin resolver. */
   String resolveBuiltin(String name, List<ASTNode> arguments);
 
-  /**
-   * Wrap a function-call argument expression so that, when the arg is a user-struct alias (variable
-   * reference) with heap-refcounted fields, those fields are retained before the call. The callee
-   * releases struct-param heap fields at function exit — together these keep the refcount balanced
-   * across C's implicit struct-copy on argument pass. Returns {@code argCode} unchanged when no
-   * wrap is needed.
-   */
-  String wrapStructArgForCall(String argCode, ASTNode argNode);
+  /** Like {@link #resolveBuiltin}, for a call through a module, which does not take NaN. */
+  String resolveLibrary(String name, List<ASTNode> arguments);
 
-  // === Chained-default-argument alias map ===
-
-  /** Read the active parameter-name → temp-variable alias map. */
-  Map<String, String> aliases();
-
-  /** Replace the active alias map (used by {@code pad} for nested defaults). */
-  void aliases(Map<String, String> active);
+  /** Emit an argument, with a reference that the callee takes over. */
+  String argument(FunctionCallNode call, int index);
 }

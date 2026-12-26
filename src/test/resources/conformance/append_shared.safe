@@ -1,0 +1,15 @@
+program append_shared;
+import io;
+import collections;
+
+void go() {
+  list<int> a = [1, 2];
+  list<int> b = collections:append(a, 3);
+  b[0] = 9;
+  io:println(collections:size(a));
+  io:println(a[0]);
+  io:println(collections:size(b));
+  io:println(b[0]);
+}
+
+go();

@@ -343,7 +343,7 @@ class CollectionTests {
     assertEquals("S\nE", output);
   }
 
-  // ======================== in operator (Finding #1) ========================
+  // ======================== in operator ========================
 
   @Test
   void inOperatorOnList() {
@@ -384,7 +384,7 @@ class CollectionTests {
     assertEquals("true", output);
   }
 
-  // ======================== Deterministic map ordering (Finding #12) ========================
+  // ======================== Deterministic map ordering ========================
 
   @Test
   void mapInsertionOrder() {

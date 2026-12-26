@@ -1,0 +1,98 @@
+program generic_collections;
+
+import io;
+import collections;
+
+type Point { int x; string name; }
+
+map<?K, ?V> stored(map<?K, ?V> source, ?K key, ?V value) {
+    map<?K, ?V> copy = source;
+    copy[key] = value;
+    return copy;
+}
+
+?V found(map<?K, ?V> source, ?K key, ?V other) {
+    return if (key in source) then source[key] else other;
+}
+
+map<?V, ?K> inverted(map<?K, ?V> source) {
+    map<?V, ?K> result = {};
+    for key in source {
+        result[source[key]] = key;
+    }
+    return result;
+}
+
+map<?K, int> counted(list<?K> items) {
+    map<?K, int> result = {};
+    for item in items {
+        result[item] = found(result, item, 0) + 1;
+    }
+    return result;
+}
+
+map<string, list<?T>> grouped(list<?T> items, fn(?T) -> string name) {
+    map<string, list<?T>> groups = {};
+    for item in items {
+        const string key = name(item);
+        groups[key] = collections:append(found(groups, key, []), item);
+    }
+    return groups;
+}
+
+set<?T> collected(list<?T> items) {
+    set<?T> result = #{};
+    for item in items {
+        result = collections:add(result, item);
+    }
+    return result;
+}
+
+list<?T> spread(set<?T> items) {
+    list<?T> result = [];
+    for item in items {
+        result = collections:append(result, item);
+    }
+    return result;
+}
+
+const map<string, int> ages = {"a": 1, "b": 2};
+io:println(stored(ages, "c", 3));
+io:println(stored(ages, "a", 9));
+io:println(ages);
+io:println(stored({1: 1.5}, 2, 2.5));
+io:println(stored({1: "x"}, 1, "y"));
+io:println(stored({"p": Point { x: 1, name: "p" }}, "q", Point { x: 2, name: "q" }));
+io:println(stored({"l": [1]}, "m", [2, 3]));
+io:println(found(ages, "b", 0) + 1);
+io:println(found(ages, "z", 0));
+io:println(found({true: "yes"}, true, "no"));
+io:println(found({1.5: [1]}, 1.5, []));
+io:println(inverted(ages));
+io:println(inverted({1: "one", 2: "two"}));
+io:println(counted(["a", "b", "a"]));
+io:println(counted([3, 3, 3]));
+io:println(grouped([1, 2, 3], fn(int n) -> if (n % 2 == 0) then "even" else "odd"));
+const map<string, list<Point>> named = grouped([Point { x: 1, name: "k" }], fn(Point p) -> p.name);
+const Point member = named["k"][0];
+io:println(member.x);
+
+io:println(collections:keys(ages));
+io:println(collections:values(ages));
+io:println(collections:values({"p": Point { x: 1, name: "p" }}));
+io:println(collections:contains(ages, "a"));
+io:println(collections:contains({1: 2}, 5));
+io:println(collections:size(["a"]));
+
+io:println(collected([1, 2, 1]));
+io:println(collected(["a", "b", "a"]));
+io:println(collected([1.5, 1.5]));
+io:println(spread(collected([true, false, true])));
+io:println(spread(#{"x", "y"}));
+io:println(collections:union(#{1, 2}, #{2, 3}));
+io:println(collections:intersect(#{"a", "b"}, #{"b"}));
+io:println(collections:difference(collected([1, 2, 3]), #{2}));
+io:println(2 in collected([1, 2]));
+map<string, int> plain = stored({}, "first", 1);
+plain["second"] = plain["first"] + 1;
+io:println(plain);

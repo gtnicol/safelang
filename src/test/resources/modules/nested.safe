@@ -1,0 +1,9 @@
+module nested;
+public type Outer { public Inner inner; public Kind kind; }
+type Inner { int x; }
+enum Kind { Late(Text), Never }
+type Text { string text; }
+public Outer make(int x) {
+    const Text text = Text { text: "t" };
+    return Outer { inner: Inner { x: x }, kind: Late(text) };
+}

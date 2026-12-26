@@ -1,0 +1,28 @@
+program module_function_value;
+import io;
+import functional;
+import sorting;
+import strings;
+import math;
+
+type Box { fn(string) -> string go; }
+
+string apply(fn(string) -> string action, string text) { return action(text); }
+
+fn(string) -> string pick(boolean flag) { return if (flag) then strings:upper else strings:trim; }
+
+fn(string) -> string local = strings:upper;
+io:println(local("a"));
+io:println(functional:map(["a", "b"], strings:upper));
+io:println(apply(strings:lower, "ABC"));
+fn(string) -> string left = pick(true);
+io:println(left("x"));
+Box box = Box { go: strings:upper };
+fn(string) -> string field = box.go;
+io:println(field("y"));
+fn(int, int) -> int both = math:gcd;
+io:println(both(12, 18));
+list<fn(string) -> string> actions = [strings:upper, strings:lower];
+for action in actions { io:println(action("Zz")); }
+io:println(sorting:mergesort([3, 1, 2], sorting:ascending));
+io:println(sorting:mergesort([3, 1, 2], sorting:descending));

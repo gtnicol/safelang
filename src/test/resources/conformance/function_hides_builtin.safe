@@ -1,0 +1,18 @@
+program function_hides_builtin;
+import io;
+
+int len(int n) { return n + 100; }
+
+int direct(int n) { return len(n); }
+
+list<int> append(list<int> items, int n) { items[0] = n; return items; }
+
+list<int> change(list<int> items) { return append(items, 7); }
+
+io:println(len(1));
+io:println(direct(2));
+list<int> items = [1, 2];
+io:println(change(items));
+io:println(items);
+items = append(items, 5);
+io:println(items);

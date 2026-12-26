@@ -1,0 +1,21 @@
+program closure_fresh;
+import io;
+
+void go() {
+  int n = 1;
+  fn() -> int f = fn() -> do { n = n + 1; n };
+  int a = f();
+  int b = f();
+  io:println(a);
+  io:println(b);
+  io:println(n);
+  list<int> l = [1];
+  fn() -> int g = fn() -> do { l[0] = l[0] + 1; l[0] };
+  int c = g();
+  int d = g();
+  io:println(c);
+  io:println(d);
+  io:println(l[0]);
+}
+
+go();

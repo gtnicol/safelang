@@ -6,117 +6,224 @@ import collections;
 const int MEMTABLE_LIMIT = 10000;
 const int INDEX_INTERVAL = 64;
 const int FOOTER_SIZE = 24;
-const int INDEX_MAGIC = 1280463945;
+const int PART = 1024; // bytes read at once, the smallest limit for the size of a value
+const int FORMAT = 1280463922;
 
+// What a store or a table knows about a key
+const int MISSING = 0;
+const int PRESENT = 1;
+const int DELETED = 2;
+
+// memtable holds the changes since the last flush. A key that was removed has an
+// empty value there and is true in deleted.
 public type LSM {
     public map<string, bytes> memtable;
+    public map<string, boolean> deleted;
     public list<string> levels;
     public string directory;
     public int sequence;
 }
 
-// Create a new LSM store
-public LSM create(string directory) {
-    mkdir(directory);
-    map<string, bytes> empty = {};
-    list<string> levels = [];
-    return LSM { memtable: empty, levels: levels, directory: directory, sequence: 0 };
-}
-
-// Open an existing LSM store
-public LSM open(string directory) {
-    map<string, bytes> empty = {};
+// Table files present in a directory, in listing order
+list<string> tablefiles(string directory) {
     list<string> tables = [];
     list<string> files = listdir(directory);
     for f in files {
         tables = if (ends(f, ".sst")) then append(tables, f) else tables;
     }
-    return LSM { memtable: empty, levels: tables, directory: directory, sequence: len(tables) };
+    return tables;
 }
 
-// Resolve a memtable hit: tombstones become an empty result.
-private bytes memtablehit(LSM store, string key) {
-    return if (istombstone(store.memtable[key])) then balloc(0) else store.memtable[key];
+// Parse decimal digits, or return -1 if the text is empty, too long or not numeric
+int number(string digits) {
+    int length = len(digits);
+    boolean valid = length > 0 && length <= 18;
+    int value = 0;
+    for i in 0..(length - 1) {
+        int digit = indexOf("0123456789", charAt(digits, i));
+        valid = valid && digit >= 0;
+        value = if (valid) then value * 10 + digit else 0;
+    }
+    return if (valid) then value else 0 - 1;
 }
 
-// Get a value by key (check memtable first, then SSTables)
+// Generation of a table file. Only names written by flush are accepted (no
+// leading zeros), so two files can never share a generation.
+int generation(string file) {
+    int value = number(substring(file, 0, len(file) - 4));
+    assert value >= 0 && str(value) + ".sst" == file, "lsm: unrecognized table name: " + file;
+    return value;
+}
+
+// Order table files by generation. Zero-padded generations sort correctly as text.
+list<string> ordered(list<string> files) {
+    list<string> padded = [];
+    for f in files {
+        string digits = str(generation(f));
+        padded = append(padded, substring("000000000000000000", 0, 18 - len(digits)) + digits);
+    }
+    list<string> sorted = sort(padded);
+    list<string> tables = [];
+    for key in sorted {
+        tables = append(tables, str(number(key)) + ".sst");
+    }
+    return tables;
+}
+
+// Create a new LSM store. The directory must not already hold one.
+public LSM create(string directory) {
+    mkdir(directory);
+    assert len(tablefiles(directory)) == 0, "lsm: store already exists, use lsm:open: " + directory;
+    return blank(directory, [], 0);
+}
+
+// A store without changes in memory
+LSM blank(string directory, list<string> levels, int sequence) {
+    map<string, bytes> memtable = {};
+    map<string, boolean> deleted = {};
+    return LSM { memtable: memtable, deleted: deleted, levels: levels, directory: directory, sequence: sequence };
+}
+
+// Open an existing LSM store. Every table must be complete and have the current format.
+public LSM open(string directory) {
+    list<string> tables = ordered(tablefiles(directory));
+    for file in tables {
+        assert complete(directory + "/" + file), "lsm: damaged or unknown table: " + file;
+    }
+    int count = len(tables);
+    int next = if (count > 0) then generation(tables[count - 1]) + 1 else 0;
+    return blank(directory, tables, next);
+}
+
+// The footer is written last, so a table that was not written completely has none.
+boolean complete(string path) {
+    int total = binary:size(path);
+    return if (total >= FOOTER_SIZE) then footed(path, total) else false;
+}
+
+boolean footed(string path, int total) {
+    int handle = binary:open(path, "r");
+    binary:seek(handle, total - FOOTER_SIZE);
+    bytes footer = binary:read(handle, FOOTER_SIZE);
+    binary:close(handle);
+    int limit = total - FOOTER_SIZE;
+    // The index has at least one entry, and at least 16 bytes for each.
+    boolean small = atmost(footer, 0, limit) && atmost(footer, 8, limit) && atmost(footer, 16, FORMAT);
+    return if (small) then binary:unpack(footer, 16, 8) == FORMAT && binary:unpack(footer, 8, 8) > 0
+            && binary:unpack(footer, 8, 8) <= (limit - binary:unpack(footer, 0, 8)) / 16
+        else false;
+}
+
+// Whether the number at a position is at most limit. Compares the bytes, because a
+// damaged number can be too large for an int.
+boolean atmost(bytes footer, int position, int limit) {
+    bytes number = binary:slice(footer, position, position + 8);
+    bytes largest = binary:pack(limit, 8);
+    return bcompare(number, largest) <= 0;
+}
+
+// Get a value by key, or empty bytes if the store does not have the key
 public bytes get(LSM store, string key) {
+    (int, bytes) found = find(store, key);
+    const (state, value) = found;
+    return value;
+}
+
+// Check if a key exists. Its value can be empty.
+public boolean has(LSM store, string key) {
+    (int, bytes) found = find(store, key);
+    const (state, value) = found;
+    return state == PRESENT;
+}
+
+// Look a key up in memory first, then in the tables. The value is empty unless the key is present.
+(int, bytes) find(LSM store, string key) {
     return if (contains(store.memtable, key))
-        then memtablehit(store, key)
+        then (if (gone(store, key)) then DELETED else PRESENT, store.memtable[key])
         else searchlevels(store, key);
 }
 
-// Search SSTables newest-first for a key
-bytes searchlevels(LSM store, string key) {
-    int remaining = len(store.levels);
-    bytes result = balloc(0);
-    boolean done = false;
-    while (remaining > 0 && !done) bound (1000) {
+// Whether a changed key was removed
+boolean gone(LSM store, string key) {
+    return if (contains(store.deleted, key)) then store.deleted[key] else false;
+}
+
+// Search the tables newest-first. The first one that knows the key decides.
+(int, bytes) searchlevels(LSM store, string key) {
+    const int count = len(store.levels);
+    const bytes encoded = binary:encode(key);
+    int remaining = count;
+    (int, bytes) result = (MISSING, balloc(0));
+    int state = MISSING;
+    while (remaining > 0 && state == MISSING) bound (count) {
         remaining = remaining - 1;
-        string path = store.levels[remaining];
-        bytes found = sstgetindexed(store.directory, path, key);
-        done = len(found) > 0;
-        // If we found a tombstone, stop searching (key was deleted)
-        result = if (done && istombstone(found)) then balloc(0) else if (done) then found else result;
-        // Mark done on tombstone too so we stop looking in older SSTables
+        result = lookup(store.directory + "/" + store.levels[remaining], encoded);
+        state = result[0];
     }
     return result;
 }
 
 // Put a key-value pair
 public LSM put(LSM store, string key, bytes value) {
-    map<string, bytes> table = store.memtable;
-    table[key] = value;
-    int count = size(table);
-    return if (count >= MEMTABLE_LIMIT)
-        then flush(LSM { memtable: table, levels: store.levels, directory: store.directory, sequence: store.sequence })
-        else LSM { memtable: table, levels: store.levels, directory: store.directory, sequence: store.sequence };
+    store.memtable[key] = value;
+    store = if (gone(store, key)) then mark(store, key, false) else store;
+    return if (size(store.memtable) >= MEMTABLE_LIMIT) then flush(store) else store;
 }
 
-// Tombstone marker: single byte 0xFF distinguishes from "not found" (empty bytes)
-bytes tombstone() {
-    bytes marker = balloc(1);
-    marker = bset(marker, 0, 255);
-    return marker;
-}
-
-boolean istombstone(bytes value) {
-    return len(value) == 1 && bget(value, 0) == 255;
-}
-
-// Remove a key (tombstone)
+// Remove a key
 public LSM remove(LSM store, string key) {
-    map<string, bytes> table = store.memtable;
-    table[key] = tombstone();
-    return LSM { memtable: table, levels: store.levels, directory: store.directory, sequence: store.sequence };
+    store.memtable[key] = balloc(0);
+    store.deleted[key] = true;
+    return if (size(store.memtable) >= MEMTABLE_LIMIT) then flush(store) else store;
 }
 
-// Flush memtable to SSTable with sparse index
+LSM mark(LSM store, string key, boolean removed) {
+    store.deleted[key] = removed;
+    return store;
+}
+
+// Write the changes in memory to a new table. Without changes there is nothing to write.
 public LSM flush(LSM store) {
+    return if (size(store.memtable) > 0) then writetable(store) else store;
+}
+
+// Table format. Numbers have 8 bytes.
+//   record: key length, key, 1 byte state (0 deleted, 1 present), value length, value
+//   index:  for every INDEX_INTERVAL-th record its position, key length and key
+//   footer: position of the index, number of its entries, FORMAT
+LSM writetable(LSM store) {
     string name = str(store.sequence) + ".sst";
     string path = store.directory + "/" + name;
     int handle = binary:open(path, "w");
+    // Text is sorted by code point, which is the order of the encoded keys.
     // The C backend auto-releases the throwaway `keys(...)` list here (borrow-only `sort` consumer,
     // untyped-list producer — see CCodeGenerator.resolveReleasing), so the inline form is leak-free.
     list<string> sorted = sort(keys(store.memtable));
-    // Write data entries, collecting index entries every INDEX_INTERVAL records
     list<(int, bytes)> index = [];
     int position = 0;
     int written = 0;
     for key in sorted {
         bytes value = store.memtable[key];
         bytes encoded = binary:encode(key);
-        // Record index entry at every interval
         index = if (written % INDEX_INTERVAL == 0) then append(index, (position, encoded)) else index;
-        binary:write(handle, binary:pack(len(encoded), 8));
-        binary:write(handle, encoded);
-        binary:write(handle, binary:pack(len(value), 8));
-        binary:write(handle, value);
-        position = position + 16 + len(encoded) + len(value);
+        writerecord(handle, encoded, if (gone(store, key)) then 0 else 1, value);
+        position = position + 17 + len(encoded) + len(value);
         written = written + 1;
     }
-    // Write sparse index entries: offset(8) + klen(8) + key
-    int offset = position;
+    writeindex(handle, index, position);
+    return blank(store.directory, append(store.levels, name), store.sequence + 1);
+}
+
+void writerecord(int handle, bytes key, int state, bytes value) {
+    binary:write(handle, binary:pack(len(key), 8));
+    binary:write(handle, key);
+    binary:write(handle, binary:pack(state, 1));
+    binary:write(handle, binary:pack(len(value), 8));
+    binary:write(handle, value);
+}
+
+// Write the index at a position and the footer, and close the table
+void writeindex(int handle, list<(int, bytes)> index, int offset) {
     int count = len(index);
     for i in 0..(count - 1) {
         (int, bytes) entry = index[i];
@@ -125,176 +232,291 @@ public LSM flush(LSM store) {
         binary:write(handle, binary:pack(len(entrykey), 8));
         binary:write(handle, entrykey);
     }
-    // Write footer: index_offset(8) + index_count(8) + magic(8)
     binary:write(handle, binary:pack(offset, 8));
     binary:write(handle, binary:pack(count, 8));
-    binary:write(handle, binary:pack(INDEX_MAGIC, 8));
+    binary:write(handle, binary:pack(FORMAT, 8));
     binary:flush(handle);
     binary:close(handle);
-    map<string, bytes> empty = {};
-    list<string> levels = append(store.levels, name);
-    return LSM { memtable: empty, levels: levels, directory: store.directory, sequence: store.sequence + 1 };
 }
 
-// Read footer from SSTable to get index offset and count
+// Read the position of the index and the number of its entries
 (int, int) readfooter(int handle, int total) {
     binary:seek(handle, total - FOOTER_SIZE);
     bytes footer = binary:read(handle, FOOTER_SIZE);
-    int magic = binary:unpack(footer, 16, 8);
-    int offset = if (magic == INDEX_MAGIC) then binary:unpack(footer, 0, 8) else 0;
-    int count = if (magic == INDEX_MAGIC) then binary:unpack(footer, 8, 8) else 0;
-    return (offset, count);
+    return (binary:unpack(footer, 0, 8), binary:unpack(footer, 8, 8));
 }
 
-// Read sparse index entries from file (bulk read). Returns the raw blob
-// plus a scalar-only index — each entry stores (data_offset,
-// key_offset_in_blob, key_length). Keeping keys as offsets into the
-// blob avoids slicing 157 bytes allocations per lookup; bsearch slices
-// on demand for the log(n) comparisons it actually needs.
-(bytes, list<(int, int, int)>) readindex(int handle, int offset, int count, int total) {
-    int size = total - FOOTER_SIZE - offset;
-    binary:seek(handle, offset);
-    bytes blob = binary:read(handle, size);
-    list<(int, int, int)> index = [];
-    int position = 0;
-    for i in 0..(count - 1) {
-        int entryoffset = binary:unpack(blob, position, 8);
-        int klen = binary:unpack(blob, position + 8, 8);
-        int kstart = position + 16;
-        index = append(index, (entryoffset, kstart, klen));
-        position = position + 16 + klen;
-    }
-    return (blob, index);
+// Reads bytes at a position. A store must be able to read what it has accepted, so nothing larger
+// than PART bytes, one key or one value is read at once.
+bytes fetch(int handle, int position, int count) {
+    binary:seek(handle, position);
+    return binary:read(handle, count);
 }
 
-// Binary search index for nearest offset <= key; returns data offset to
-// start scanning. Slices candidate key out of blob on demand — log(n)
-// slices total instead of n stored up-front.
-int bsearch(bytes blob, list<(int, int, int)> index, bytes target) {
-    int count = len(index);
-    int low = 0;
-    int high = count - 1;
+// The part of a table from a position on
+bytes load(int handle, int position, int end) {
+    return fetch(handle, position, if (end - position < PART) then end - position else PART);
+}
+
+// Where the block starts that can have the target: the last one whose first key is <= target, or the first.
+// Here and below, a part holds the bytes at the position, which is its byte number at.
+int locate(int handle, int offset, int count, int end, bytes target) {
+    int position = offset;
+    bytes part = load(handle, position, end);
+    int at = 0;
     int result = 0;
-    while (low <= high) bound (32) {
-        int mid = (low + high) / 2;
-        (int, int, int) entry = index[mid];
-        const (midoffset, kstart, klen) = entry;
-        bytes midkey = binary:slice(blob, kstart, kstart + klen);
-        int cmp = bcompare(midkey, target);
-        result = if (cmp <= 0) then midoffset else result;
-        low = if (cmp <= 0) then mid + 1 else low;
-        high = if (cmp > 0) then mid - 1 else high;
+    boolean more = true;
+    while (more && position < end) bound (count) {
+        boolean kept = at + 16 <= len(part);
+        part = if (kept) then part else load(handle, position, end);
+        at = if (kept) then at else 0;
+        int klen = binary:unpack(part, at + 8, 8);
+        int next = at + 16 + klen;
+        bytes key = if (next <= len(part)) then binary:slice(part, at + 16, next) else fetch(handle, position + 16, klen);
+        more = bcompare(key, target) <= 0;
+        result = if (more) then binary:unpack(part, at, 8) else result;
+        position = position + 16 + klen;
+        at = next;
     }
     return result;
 }
 
-// Get data offset from an index entry (first tuple slot)
-int entryoffset(list<(int, int, int)> index, int position) {
-    (int, int, int) entry = index[position];
-    const (offset, kstart, klen) = entry;
-    return offset;
-}
-
-// Compute the scan limit (end offset) for a block starting at given index position
-int scanlimit(list<(int, int, int)> index, int position, int total, int footerstart) {
-    int count = len(index);
-    int next = position + 1;
-    return if (next < count) then entryoffset(index, next) else footerstart;
-}
-
-// Scan a block of data entries for a specific key (bulk read)
-bytes scanblock(int handle, int start, int limit, bytes target) {
-    int size = limit - start;
-    binary:seek(handle, start);
-    bytes blob = binary:read(handle, size);
-    int position = 0;
-    bytes result = balloc(0);
-    boolean done = false;
-    while (position < size && !done) bound (MEMTABLE_LIMIT) {
-        int klen = binary:unpack(blob, position, 8);
-        bytes stored = binary:slice(blob, position + 8, position + 8 + klen);
-        int vlen = binary:unpack(blob, position + 8 + klen, 8);
-        bytes value = binary:slice(blob, position + 16 + klen, position + 16 + klen + vlen);
-        done = bcompare(stored, target) == 0;
-        result = if (done) then value else result;
-        position = position + 16 + klen + vlen;
-    }
-    return result;
-}
-
-// Indexed lookup using sparse index. bsearch returns the data offset;
-// a second pass locates the matching index position so we can compute
-// the scan limit (offset of next index entry).
-bytes indexedlookup(int handle, int total, int indexoffset, int indexcount, bytes encoded) {
-    (bytes, list<(int, int, int)>) loaded = readindex(handle, indexoffset, indexcount, total);
-    const (blob, index) = loaded;
-    int start = bsearch(blob, index, encoded);
-    int position = 0;
-    int count = len(index);
-    for i in 0..(count - 1) {
-        position = if (entryoffset(index, i) == start) then i else position;
-    }
-    int limit = scanlimit(index, position, total, indexoffset);
-    return scanblock(handle, start, limit, encoded);
-}
-
-// Linear scan fallback
-bytes linearlookup(int handle, int total, bytes encoded) {
-    binary:seek(handle, 0);
-    return scanblock(handle, 0, total, encoded);
-}
-
-// Indexed SSTable lookup: read footer, binary search index, scan block
-bytes sstgetindexed(string directory, string filename, string key) {
-    bytes encoded = binary:encode(key);
-    string path = directory + "/" + filename;
-    int handle = binary:open(path, "r");
+// Look a key up in one table. The records are sorted, so a larger key ends the search.
+(int, bytes) lookup(string path, bytes target) {
     int total = binary:size(path);
+    int handle = binary:open(path, "r");
     (int, int) footer = readfooter(handle, total);
-    const (indexoffset, indexcount) = footer;
-    bytes result = if (indexcount > 0) then indexedlookup(handle, total, indexoffset, indexcount, encoded) else linearlookup(handle, total, encoded);
-    binary:close(handle);
-    return result;
-}
-
-// Read a key from an SSTable file (legacy linear scan)
-bytes sstget(string directory, string filename, string key) {
-    bytes encoded = binary:encode(key);
-    string path = directory + "/" + filename;
-    int handle = binary:open(path, "r");
-    int total = binary:size(path);
-    int position = 0;
+    const (end, count) = footer;
+    int position = locate(handle, end, count, total - FOOTER_SIZE, target);
+    bytes part = load(handle, position, end);
+    int at = 0;
+    int state = MISSING;
     bytes result = balloc(0);
-    boolean done = false;
-    while (position < total && !done) bound (MEMTABLE_LIMIT) {
-        bytes header = binary:read(handle, 8);
-        int klen = binary:unpack(header, 0, 8);
-        bytes stored = binary:read(handle, klen);
-        bytes vheader = binary:read(handle, 8);
-        int vlen = binary:unpack(vheader, 0, 8);
-        bytes value = binary:read(handle, vlen);
-        done = bcompare(stored, encoded) == 0;
-        result = if (done) then value else result;
-        position = position + 16 + klen + vlen;
+    boolean more = true;
+    while (more && position < end) bound (INDEX_INTERVAL) {
+        boolean kept = at + 8 <= len(part);
+        part = if (kept) then part else load(handle, position, end);
+        at = if (kept) then at else 0;
+        int klen = binary:unpack(part, at, 8);
+        int middle = at + 8 + klen;
+        boolean whole = middle + 9 <= len(part);
+        bytes key = if (whole) then binary:slice(part, at + 8, middle) else fetch(handle, position + 8, klen);
+        bytes rest = if (whole) then part else fetch(handle, position + 8 + klen, 9);
+        int mark = if (whole) then middle else 0;
+        int vlen = binary:unpack(rest, mark + 1, 8);
+        int order = bcompare(key, target);
+        more = order < 0;
+        state = if (order == 0) then recordstate(rest, mark) else MISSING;
+        result = if (order == 0) then value(handle, part, at + 17 + klen, position + 17 + klen, vlen) else result;
+        position = position + 17 + klen + vlen;
+        at = middle + 9 + vlen;
     }
     binary:close(handle);
-    return result;
+    return (state, result);
 }
 
-// Scan a range (memtable only)
+int recordstate(bytes blob, int offset) {
+    return if (binary:get(blob, offset) == 1) then PRESENT else DELETED;
+}
+
+// Get at most limit pairs with start <= key < end, in the order of the keys. Reads
+// the range in every table, oldest first, so that later changes replace earlier ones.
 public list<(string, bytes)> scan(LSM store, string start, string end, int limit) {
+    const bytes first = binary:encode(start);
+    const bytes last = binary:encode(end);
+    LSM view = blank(store.directory, [], 0);
+    for file in store.levels {
+        view = collect(view, store.directory + "/" + file, first, last);
+    }
+    for key in keys(store.memtable) {
+        bytes encoded = binary:encode(key);
+        view = if (inrange(encoded, first, last))
+            then change(view, key, store.memtable[key], gone(store, key))
+            else view;
+    }
     list<(string, bytes)> results = [];
-    list<string> sorted = sort(keys(store.memtable));
-    int found = 0;
-    for key in sorted {
-        boolean inrange = key >= start && key < end && found < limit;
-        results = if (inrange) then append(results, (key, store.memtable[key])) else results;
-        found = if (inrange) then found + 1 else found;
+    for key in sort(keys(view.memtable)) {
+        results = if (len(results) < limit && !gone(view, key)) then append(results, (key, view.memtable[key])) else results;
     }
     return results;
 }
 
-// Compact SSTables at a level (simplified: no-op)
-public LSM compact(LSM store, int level) {
-    return store;
+boolean inrange(bytes key, bytes first, bytes last) {
+    return bcompare(key, first) >= 0 && bcompare(key, last) < 0;
+}
+
+LSM change(LSM view, string key, bytes value, boolean removed) {
+    view.memtable[key] = value;
+    view.deleted[key] = removed;
+    return view;
+}
+
+// Add the records of a table that are in the range to a view
+LSM collect(LSM view, string path, bytes first, bytes last) {
+    int total = binary:size(path);
+    int handle = binary:open(path, "r");
+    (int, int) footer = readfooter(handle, total);
+    const (end, count) = footer;
+    int position = locate(handle, end, count, total - FOOTER_SIZE, first);
+    bytes part = load(handle, position, end);
+    int at = 0;
+    boolean done = false;
+    while (position < end && !done) bound (count * INDEX_INTERVAL) {
+        boolean kept = at + 8 <= len(part);
+        part = if (kept) then part else load(handle, position, end);
+        at = if (kept) then at else 0;
+        int klen = binary:unpack(part, at, 8);
+        int middle = at + 8 + klen;
+        boolean whole = middle + 9 <= len(part);
+        bytes key = if (whole) then binary:slice(part, at + 8, middle) else fetch(handle, position + 8, klen);
+        bytes rest = if (whole) then part else fetch(handle, position + 8 + klen, 9);
+        int mark = if (whole) then middle else 0;
+        int vlen = binary:unpack(rest, mark + 1, 8);
+        done = bcompare(key, last) >= 0;
+        view = if (inrange(key, first, last))
+            then change(view, binary:decode(key), value(handle, part, at + 17 + klen, position + 17 + klen, vlen), recordstate(rest, mark) == DELETED)
+            else view;
+        position = position + 17 + klen + vlen;
+        at = middle + 9 + vlen;
+    }
+    binary:close(handle);
+    return view;
+}
+
+// A value, from the part if it has all of it
+bytes value(int handle, bytes part, int at, int position, int count) {
+    return if (at + count <= len(part)) then binary:slice(part, at, at + count) else fetch(handle, position, count);
+}
+
+// Write everything to one new table without the removed keys, and delete the other tables. Only the
+// result can be used afterwards, because earlier values of the store refer to the deleted tables.
+public LSM compact(LSM store) {
+    const LSM flushed = flush(store);
+    return if (len(flushed.levels) > 0) then merge(flushed) else flushed;
+}
+
+// A record of a table that is being merged, without its value, which can be large. The table is open
+// only while it is read, because a store can have more tables than a program can have open files.
+type Cursor {
+    string path;
+    int end; // of all records
+    bytes part; // the bytes that were read last
+    int origin; // and their position
+    bytes key;
+    int state;
+    int start; // of the value
+    int count; // its length
+    boolean more; // false after the last record
+}
+
+LSM merge(LSM store) {
+    const string name = str(store.sequence) + ".sst";
+    list<Cursor> cursors = [];
+    int most = 0;
+    for file in store.levels {
+        Cursor cursor = first(store.directory + "/" + file);
+        cursors = append(cursors, cursor);
+        most = most + cursor.end / 17;
+    }
+    list<(int, bytes)> index = [];
+    int handle = 0;
+    int position = 0;
+    int written = 0;
+    int next = smallest(cursors);
+    while (next >= 0) bound (min(most, 1000000000)) {
+        Cursor found = cursors[next];
+        boolean present = found.state == PRESENT;
+        bytes value = if (present) then content(found) else balloc(0);
+        // A table has at least one record.
+        handle = if (present && written == 0) then binary:open(store.directory + "/" + name, "w") else handle;
+        index = if (present && written % INDEX_INTERVAL == 0) then append(index, (position, found.key)) else index;
+        if (present) then writerecord(handle, found.key, 1, value);
+        position = if (present) then position + 17 + len(found.key) + len(value) else position;
+        written = if (present) then written + 1 else written;
+        cursors = pass(cursors, found.key);
+        next = smallest(cursors);
+    }
+    if (written > 0) then writeindex(handle, index, position);
+    // Oldest first: if the program stops here, no table is left whose changes a deleted one replaced.
+    for file in store.levels {
+        delete(store.directory + "/" + file);
+    }
+    return blank(store.directory, if (written > 0) then [name] else [], store.sequence + 1);
+}
+
+// The table with the smallest key, the newest one if several have it, or -1 after the last record
+int smallest(list<Cursor> cursors) {
+    int result = 0 - 1;
+    for i in 0..(len(cursors) - 1) {
+        result = if (!cursors[i].more) then result
+            else if (result < 0) then i
+            else if (bcompare(cursors[i].key, cursors[result].key) <= 0) then i
+            else result;
+    }
+    return result;
+}
+
+// Go on to the next record in all tables that are at the key
+list<Cursor> pass(list<Cursor> cursors, bytes key) {
+    list<Cursor> result = cursors;
+    for i in 0..(len(cursors) - 1) {
+        result = if (cursors[i].more && bcompare(cursors[i].key, key) == 0) then replaced(result, i, advance(cursors[i])) else result;
+    }
+    return result;
+}
+
+list<Cursor> replaced(list<Cursor> cursors, int place, Cursor cursor) {
+    cursors[place] = cursor;
+    return cursors;
+}
+
+Cursor first(string path) {
+    const int total = binary:size(path);
+    const int handle = binary:open(path, "r");
+    (int, int) footer = readfooter(handle, total);
+    binary:close(handle);
+    const (end, count) = footer;
+    return advance(Cursor { path: path, end: end, part: balloc(0), origin: 0, key: balloc(0), state: MISSING, start: 0, count: 0, more: true });
+}
+
+// The record after the value of this one
+Cursor advance(Cursor cursor) {
+    const int position = cursor.start + cursor.count;
+    cursor.more = position < cursor.end;
+    return if (cursor.more) then readrecord(cursor, position) else cursor;
+}
+
+Cursor readrecord(Cursor cursor, int position) {
+    const boolean kept = whole(cursor.part, position - cursor.origin);
+    const int handle = if (kept) then 0 else binary:open(cursor.path, "r");
+    cursor.part = if (kept) then cursor.part else load(handle, position, cursor.end);
+    cursor.origin = if (kept) then cursor.origin else position;
+    const int at = position - cursor.origin;
+    const int klen = binary:unpack(cursor.part, at, 8);
+    const boolean inside = kept || whole(cursor.part, at);
+    cursor.key = if (inside) then binary:slice(cursor.part, at + 8, at + 8 + klen) else fetch(handle, position + 8, klen);
+    const bytes rest = if (inside) then binary:slice(cursor.part, at + 8 + klen, at + 17 + klen) else fetch(handle, position + 8 + klen, 9);
+    if (!kept) then binary:close(handle);
+    cursor.state = recordstate(rest, 0);
+    cursor.start = position + 17 + klen;
+    cursor.count = binary:unpack(rest, 1, 8);
+    return cursor;
+}
+
+// Whether a part has all of the record at a place but its value
+boolean whole(bytes part, int at) {
+    return if (at + 8 <= len(part)) then at + 17 + binary:unpack(part, at, 8) <= len(part) else false;
+}
+
+// The value of the record
+bytes content(Cursor cursor) {
+    const int at = cursor.start - cursor.origin;
+    return if (at + cursor.count <= len(cursor.part)) then binary:slice(cursor.part, at, at + cursor.count) else reread(cursor);
+}
+
+bytes reread(Cursor cursor) {
+    const int handle = binary:open(cursor.path, "r");
+    const bytes result = fetch(handle, cursor.start, cursor.count);
+    binary:close(handle);
+    return result;
 }

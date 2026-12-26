@@ -1,0 +1,15 @@
+program tuple_large;
+import io;
+import std;
+import collections;
+
+// Tuples of more than 16 elements, with counted blocks after the 16th.
+list<(int, string, int, int, int, int, int, int, int, int, int, int, int, int, int, int, string, list<int>)> rows = [];
+for i in 1..50 {
+    rows = collections:append(rows, (i, "a", 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, "t" + std:str(i), [i, i]));
+}
+io:println(rows[49]);
+io:println(rows[3][16]);
+io:println(rows[4][17]);
+io:println(rows[1] == rows[1]);
+io:println(rows[1] == rows[2]);

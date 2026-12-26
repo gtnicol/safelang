@@ -1,0 +1,21 @@
+map<uint, string> m = {1u: "a"}; m[2u] = "b"; io:println(m); io:println(m[1u]); io:println(2u in m); for k in m { io:println(k + 1u); }
+map<bytes, int> m = {binary:encode("a"): 1}; m[binary:encode("b")] = 2; io:println(m); io:println(m[binary:encode("a")]);
+enum E { A(int), B(string), C } ## map<E, int> m = {A(1): 1, B("x"): 2, C: 3}; io:println(m); io:println(m[B("x")]); io:println(A(2) in m); m[A(1)] = 9; io:println(m[A(1)]); for k in m { io:println(k); }
+enum E { A(int), B(string), C } ## set<E> s = #{A(1), B("x"), C, A(1)}; io:println(s); io:println(std:len(s)); io:println(C in s); s = collections:add(s, A(3)); io:println(s); for e in s { io:println(e); } io:println(collections:union(s, #{A(4)})); io:println(collections:intersect(s, #{C})); io:println(collections:difference(s, #{C}));
+set<float> s = #{1.5, 0.0, 0.0 * (0.0 - 1.0)}; io:println(s); io:println(1.5 in s); set<boolean> b = #{true, false, true}; io:println(b); io:println(false in b); set<uint> u = #{1u, 1u}; io:println(u); io:println(1u in u);
+set<bytes> s = #{binary:encode("a"), binary:encode("a")}; io:println(s); io:println(binary:encode("a") in s);
+map<string, map<string, int>> m = {"a": {"b": 1}}; m["a"]["c"] = 2; io:println(m); map<string, set<int>> n = {"q": #{1}}; io:println(n); io:println(1 in n["q"]);
+json:Json j = json:Int(1); io:println(j);
+io:println(1 in #{1, 2}); io:println("b" in ["a", "b"]); io:println((1, 2) in [(1, 2)]); io:println("ell" in "hello"); io:println(#{1} == #{1}); io:println({"a": 1} == {"a": 1}); io:println([1, 2] == [1, 3]); io:println([(1, "a")] == [(1, "a")]);
+enum E { A(int), B(string), C } int f(map<E, string> m, E k) { return if (k in m) then std:len(m[k]) else 0; } map<E, string> g(map<E, string> m) { m[C] = "cc"; return m; } ## map<E, string> m = {B("x" + "y"): "one"}; map<E, string> n = g(m); io:println(m); io:println(n); io:println(f(n, C)); io:println(f(m, C)); io:println(f(m, B("xy"))); io:println(m == n); io:println(collections:keys(n)); io:println(collections:values(n)); list<E> ks = collections:keys(n); io:println(ks[0]); for k in n { io:println(case k of { B(s): s; _: "other"; }); }
+enum E { A(int), C } ## map<E, int> m = {C: 0}; for i in 1..3000 { m[A(i)] = i; } io:println(std:len(m)); io:println(m[A(2999)]); io:println(A(3001) in m); io:println(m[A(3001)]);
+enum E { A(float), S(set<int>) } ## map<E, int> m = {A(0.0): 1}; io:println(m[A(0.0 * (0.0 - 1.0))]); m[S(#{1, 2})] = 5; io:println(m[S(#{2, 1})]);
+map<bytes, list<int>> m = {binary:encode("k"): [1]}; m[binary:encode("k")][0] = 4; io:println(m[binary:encode("k")]); io:println(binary:encode("k") in m); for b in m { io:println(binary:tostr(b)); }
+type Q { map<Format2, int> counts; } enum Format2 { X, Y } ## map<Format2, map<Format2, int>> m = {X: {Y: 1}}; m[X][Y] = 2; m[X][X] = 3; io:println(m); io:println(m[X][Y]); m[Y] = {}; io:println(m);
+io:println("a" in {}); io:println("a" in []); io:println(1 in #{}); io:println(1.5 in {}); io:println(1 in {}); io:println(1 in {1: 2});
+map<uint|string, int> m = {}; m[1u] = 1; m["a"] = 2; io:println(m[1u]); io:println(m); io:println(1u in m);
+map<int|uint, int> m = {}; m[1] = 1; m[1u] = 2; io:println(m); io:println(m[1]); io:println(m[1u]); io:println(collections:keys(m)); m[1] = 5; io:println(m); io:println(collections:size(m));
+map<boolean|string, int> m = {}; m[true] = 1; m["a"] = 2; m[false] = 3; io:println(m); io:println(m[true]); io:println(false in m); for k in m { io:println(k); }
+map<int|uint|boolean|float, string> m = {}; m[1u] = "u"; m[1] = "i"; m[true] = "b"; m[1.0] = "f"; io:println(m); io:println(m[1] + m[1u] + m[true] + m[1.0]); for i in 2..40 { m[i] = "x"; } io:println(m[1] + m[1u] + m[true] + m[1.0]); map<int|uint|boolean|float, string> c = m; c[1u] = "z"; io:println(m[1u] + c[1u]); io:println(m == c);
+map<int|uint, int> a = {}; a[1u] = 1; a[2] = 2; map<int|uint, int> b = {}; b[2] = 2; b[1u] = 1; io:println(a == b); map<int|uint, int> c = {}; c[1] = 1; c[2] = 2; io:println(a == c);
+map<int|uint, int> m = {}; m[1] = 1; m[2u] = 2; io:println(1 in m); io:println(1u in m); io:println(2 in m); io:println(m[2]);

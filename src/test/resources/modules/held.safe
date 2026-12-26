@@ -1,0 +1,6 @@
+module held;
+import std;
+
+int tick() { return time(); }
+
+public const fn() -> int NOW = tick;

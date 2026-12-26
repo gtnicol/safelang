@@ -1,0 +1,7 @@
+program closure_program_variable;
+import io;
+int twice(int x) { return x * 2; }
+fn(int) -> int twice = fn(int y) -> y + 1;
+io:println(twice(10));
+fn(int) -> int outer = fn(int y) -> twice(y);
+io:println(outer(10));

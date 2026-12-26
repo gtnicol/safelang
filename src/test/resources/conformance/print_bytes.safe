@@ -1,0 +1,29 @@
+program print_bytes;
+import io;
+import std;
+import binary;
+
+type Box { bytes data; }
+enum Reply { Good(bytes), Bad }
+
+?T same(?T x) { return x; }
+
+bytes b = binary:encode("ab~");
+io:println(b);
+io:print(b);
+io:println("");
+io:println(std:str(b));
+io:println(binary:tostr(b));
+io:println(binary:hex(b));
+io:println(binary:decode(b));
+io:println(`x ${b}`);
+io:println([b, binary:alloc(2)]);
+io:println((b, 1));
+io:println({"k": b});
+io:println(Box { data: b });
+io:println(Good(b));
+io:println(same(b));
+io:println(same([b]));
+io:println(binary:alloc(0));
+io:println(binary:tostr(binary:encode("temporary")));
+io:println(std:len(b));

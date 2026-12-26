@@ -1,0 +1,16 @@
+program block_variables;
+
+// A variable of a block inside a function does not take the place of the constant or parameter that is returned.
+import io;
+import std;
+
+const string S = "constant " + std:str(1);
+
+string block() { int n = do { string S = "inner " + std:str(2); std:len(S) }; return S; }
+string loop() { for i in 1..2 { string S = "inner " + std:str(i); io:println(S); } return S; }
+string hidden(string S) { int n = do { string S = "inner " + std:str(2); std:len(S) }; return S; }
+
+for i in 1..3 { io:println(block()); }
+for i in 1..3 { io:println(loop()); }
+for i in 1..3 { io:println(hidden("parameter " + std:str(i))); }
+io:println(S);

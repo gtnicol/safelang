@@ -1,0 +1,8 @@
+program test;
+import io;
+import option { Option, unwrap };
+Option a = Some(4);
+Option b = None;
+io:println(case a of { Some(n): n; None: 0; });
+io:println(b);
+io:println(option:unwrap(Some(5), 1));

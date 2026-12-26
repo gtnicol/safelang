@@ -1,0 +1,30 @@
+fn
+fn
+fn
+fn
+fn #{b, a}
+fn
+[fn, fn]
+{k: fn}
+(fn, #{1})
+#{b, a, c}
+#{2.5, 1.0}
+#{true, false}
+#{3, 1, 2}
+[#{1}, #{2, 3}]
+{k: #{1}}
+#{1, 2}
+[#{1}, #{2}]
+Spot { x: 1, name: q }
+Box { action: fn, items: #{3, 1}, spot: Spot { x: 1, name: q } }
+#{3, 1}
+fn
+Shape.Dot
+Shape.Circle(1.5)
+Shape.Named(n, #{a})
+Shape.Runs(fn)
+[Shape.Dot, Shape.Circle(2.0)]
+(1, z, true)
+[(1, 2)]
+Spot { x: 1, name: q } (1, 2)
+#{}

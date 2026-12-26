@@ -1,0 +1,17 @@
+program closure_argument;
+import io;
+
+int poke(list<int> v) {
+  v[0] = 9;
+  return v[0];
+}
+
+void go() {
+  list<int> a = [1];
+  fn(list<int>) -> int f = fn(v) -> poke(v);
+  int r = f(a);
+  io:println(a[0]);
+  io:println(r);
+}
+
+go();

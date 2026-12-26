@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.safelang.compiler.wasm.WasmPipeline;
 import io.safelang.parser.SAFEParser;
+import io.safelang.runtime.Capabilities;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import org.junit.jupiter.api.Assumptions;
@@ -45,7 +46,7 @@ class WasmStdlibDiagnosticTest {
             import %s;
             """
                     .formatted(module));
-        final var pipeline = new WasmPipeline(registry);
+        final var pipeline = new WasmPipeline(registry, Capabilities.all());
         WasmPipeline.run(pipeline.compile(program), WasmPipeline.RunOptions.defaults());
       } catch (Exception exception) {
         final var message =

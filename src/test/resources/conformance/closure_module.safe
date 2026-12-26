@@ -1,0 +1,8 @@
+program closure_module;
+import io;
+import shadow;
+fn(int) -> int next = fn(int y) -> y + 1;
+io:println(shadow:builtin(next, 10));
+io:println(shadow:capture(next, 10));
+io:println(shadow:function(next, 10));
+io:println(shadow:text("abc"));

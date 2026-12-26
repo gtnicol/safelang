@@ -1,0 +1,16 @@
+#{Color.Red, Color.Green, Color.Custom(1, a), Color.Custom(2, a)}
+4
+true
+true
+false
+#{Color.Red, Color.Green, Color.Custom(1, a), Color.Custom(2, a), Color.Custom(3, a)}
+red
+green
+a1
+a2
+a3
+#{Color.Red, Color.Green, Color.Custom(2, a)}
+#{Color.Green, Color.Custom(2, a)}
+#{Color.Red, Color.Custom(1, a), Color.Custom(3, a)}
+true
+#{Color.Red}

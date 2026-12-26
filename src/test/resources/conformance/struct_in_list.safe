@@ -1,0 +1,18 @@
+program struct_in_list;
+import io;
+
+type Point { int x; }
+
+void go() {
+  list<Point> a = [Point { x: 1 }];
+  list<Point> b = a;
+  Point p = b[0];
+  p.x = 9;
+  b[0] = p;
+  Point first = a[0];
+  Point second = b[0];
+  io:println(first.x);
+  io:println(second.x);
+}
+
+go();

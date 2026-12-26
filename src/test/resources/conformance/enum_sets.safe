@@ -1,0 +1,29 @@
+program enum_sets;
+
+import io;
+import std;
+import collections;
+
+enum Color { Red, Green, Custom(int, string) }
+
+set<Color> colors = #{Red, Green, Red, Custom(1, "a"), Custom(1, "a"), Custom(2, "a")};
+io:println(colors);
+io:println(collections:size(colors));
+io:println(Red in colors);
+io:println(Custom(2, "a") in colors);
+io:println(Custom(3, "a") in colors);
+colors = collections:add(colors, Green);
+colors = collections:add(colors, Custom(3, "a"));
+io:println(colors);
+for color in colors {
+    io:println(case color of { Red: "red"; Green: "green"; Custom(n, s): s + std:str(n); });
+}
+const set<Color> few = #{Green, Custom(2, "a")};
+io:println(collections:union(#{Red}, few));
+io:println(collections:intersect(colors, few));
+io:println(collections:difference(colors, few));
+io:println(few == #{Custom(2, "a"), Green});
+
+set<Color> empty = #{};
+empty = collections:add(empty, Red);
+io:println(empty);

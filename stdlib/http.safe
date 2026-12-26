@@ -34,22 +34,22 @@ public HttpResult request(string method, string url, map<string, string> headers
     return http_request(method, url, headers, body);
 }
 
-// Server. One primitive `http_serve(port, handler, stop, cert, key)` underlies four forms:
+// Server. `http_serve(port, handler, stop)` and `http_serve_tls(port, handler, stop, cert, key)` underlie four forms:
 //   stop = fn(n) -> false  ==> run forever
 //   cert/key = ""          ==> plaintext (otherwise PEM cert + PKCS#8 PEM key ==> TLS)
 public void serve(int port, fn(Request) -> Response handler) {
-    http_serve(port, handler, fn(n) -> false, "", "");
+    http_serve(port, handler, fn(n) -> false);
 }
 
 public void serve_until(int port, fn(Request) -> Response handler, fn(int) -> boolean stop) {
-    http_serve(port, handler, stop, "", "");
+    http_serve(port, handler, stop);
 }
 
 public void serve_tls(int port, fn(Request) -> Response handler, string cert, string key) {
-    http_serve(port, handler, fn(n) -> false, cert, key);
+    http_serve_tls(port, handler, fn(n) -> false, cert, key);
 }
 
 public void serve_until_tls(int port, fn(Request) -> Response handler,
                             fn(int) -> boolean stop, string cert, string key) {
-    http_serve(port, handler, stop, cert, key);
+    http_serve_tls(port, handler, stop, cert, key);
 }

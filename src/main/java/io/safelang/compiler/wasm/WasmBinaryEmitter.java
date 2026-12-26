@@ -2,274 +2,301 @@ package io.safelang.compiler.wasm;
 
 import static io.safelang.compiler.wasm.WasmOpcode.*;
 
-import io.safelang.ast.ASTNode;
 import io.safelang.ast.BinaryExpressionNode;
-import io.safelang.ast.LiteralNode;
-import io.safelang.ast.StringInterpolationNode;
-import io.safelang.ast.VariableReferenceNode;
-import io.safelang.compiler.CompilerException;
+import java.util.Set;
 
 /**
- * Emits the WASM byte sequence for a binary expression. Five strategies, in order:
- *
- * <ol>
- *   <li>Short-circuit logical ({@code &&}, {@code ||}) — branches on the left operand without
- *       evaluating the right.
- *   <li>String concatenation ({@code +} where either side is statically a string).
- *   <li>String equality ({@code ==}, {@code !=} where either side is statically a string).
- *   <li>Membership ({@code in}) — runtime dispatch on the container's tag.
- *   <li>Numeric / bitwise / comparison — float dispatch when either operand is statically float,
- *       otherwise tagged-int dispatch.
- * </ol>
+ * Emits binary expressions. If both operands should be numbers that fit into their values, the code
+ * calculates with them directly. It checks that while it runs, and calls {@code safe_operate} for
+ * everything else, which follows the rules of {@code SAFEValue}.
  */
 final class WasmBinaryEmitter {
 
-  private final WasmRuntimeContext runtime;
-  private final WasmBuiltinSupport support;
+  private static final Set<String> TESTS =
+      Set.of("==", "!=", "<", ">", "<=", ">=", "&&", "||", "in");
+
   private final WasmCompilationState state;
   private final WasmBinaryContext context;
 
-  WasmBinaryEmitter(
-      final WasmRuntimeContext runtime,
-      final WasmBuiltinSupport support,
-      final WasmCompilationState state,
-      final WasmBinaryContext context) {
-    this.runtime = runtime;
-    this.support = support;
+  WasmBinaryEmitter(final WasmCompilationState state, final WasmBinaryContext context) {
     this.state = state;
     this.context = context;
   }
 
+  /** True if the result is a boolean. */
+  static boolean isTest(final String operator) {
+    return TESTS.contains(operator);
+  }
+
+  /** Leave the value of {@code node} on the stack. */
   void emit(final BinaryExpressionNode node) {
-    final var op = node.operator();
-    if ("&&".equals(op) || "||".equals(op)) {
-      shortCircuit(op, node);
+    final var function = context.current();
+    final var operator = node.operator();
+    if (isTest(operator)) {
+      test(node);
+      WasmEmit.bool(function);
       return;
     }
-    if ("+".equals(op) && (isString(node.left()) || isString(node.right()))) {
-      stringConcat(node);
+    if ("+".equals(operator) && "string".equals(context.kind(node.left()))) {
+      context.own(node.left());
+      final var right = context.operand(node.right());
+      function.emitLocalGet(right.slot());
+      function.emitCall(state.host("safe_append_text"));
+      context.discard(right);
       return;
     }
-    if (("==".equals(op) || "!=".equals(op)) && (isString(node.left()) || isString(node.right()))) {
-      stringEquality(op, node);
+    final var left = context.operand(node.left(), node.right());
+    final var right = context.operand(node.right());
+    final var ints = left.is("int") && right.is("int") && "+-*/%&|^".contains(operator);
+    if (!ints && !(isFloat(left, right) && "+-*/".contains(operator))) {
+      operate(operator, left, right);
       return;
     }
-    if ("in".equals(op)) {
-      includes(node);
-      return;
-    }
-    if ("float".equals(typeOf(node.left())) || "float".equals(typeOf(node.right()))) {
-      floatOperation(op, node);
-      return;
-    }
-    integerOperation(op, node);
+    function.emitBlock(TYPE_I64);
+    function.emitBlock(TYPE_VOID);
+    if (ints) calculate(operator, left.slot(), right.slot());
+    else calculate(operator, left, right);
+    function.emitBr(1);
+    function.emit(END);
+    operate(operator, left, right);
+    function.emit(END);
   }
 
-  private void shortCircuit(final String op, final BinaryExpressionNode node) {
-    final var current = context.current();
-    context.emit(node.left());
-    current.emitCall(runtime.untagInt);
-    current.emit(I32_WRAP_I64);
-    current.emitIf(WasmOpcode.TYPE_I64);
-    if ("&&".equals(op)) {
-      context.emit(node.right());
-      current.emit(ELSE);
-      current.emitI64Const((0L << WasmRuntime.TAG_BITS) | WasmRuntime.TAG_BOOL);
+  /** Leave 1 on the stack if {@code node}, whose result is a boolean, is true, otherwise 0. */
+  void test(final BinaryExpressionNode node) {
+    final var function = context.current();
+    final var operator = node.operator();
+    if ("&&".equals(operator) || "||".equals(operator)) {
+      final var and = "&&".equals(operator);
+      context.test(node.left());
+      function.emitIf(TYPE_I32);
+      if (and) context.test(node.right());
+      else function.emitI32Const(1);
+      function.emit(ELSE);
+      if (and) function.emitI32Const(0);
+      else context.test(node.right());
+      function.emit(END);
+      return;
+    }
+    final var left = context.operand(node.left(), node.right());
+    final var right = context.operand(node.right());
+    final var equality = "==".equals(operator) || "!=".equals(operator);
+    if (equality && left.is("boolean") && right.is("boolean")) {
+      function.emitLocalGet(left.slot());
+      function.emitLocalGet(right.slot());
+      function.emit("==".equals(operator) ? I64_EQ : I64_NE);
+      return;
+    }
+    final var ints = left.is("int") && right.is("int");
+    if ("in".equals(operator) || !ints && !isFloat(left, right)) {
+      operate(operator, left, right);
+      truth(function);
+      return;
+    }
+    function.emitBlock(TYPE_I32);
+    function.emitBlock(TYPE_VOID);
+    if (ints) {
+      both(function, left.slot(), right.slot());
+      function.emitLocalGet(left.slot());
+      function.emitLocalGet(right.slot());
     } else {
-      current.emitI64Const((1L << WasmRuntime.TAG_BITS) | WasmRuntime.TAG_BOOL);
-      current.emit(ELSE);
-      context.emit(node.right());
+      number(left);
+      number(right);
     }
-    current.emit(END);
+    function.emit(
+        switch (operator) {
+          case "==" -> ints ? I64_EQ : F64_EQ;
+          case "!=" -> ints ? I64_NE : F64_NE;
+          case "<" -> ints ? I64_LT_S : F64_LT;
+          case ">" -> ints ? I64_GT_S : F64_GT;
+          case "<=" -> ints ? I64_LE_S : F64_LE;
+          default -> ints ? I64_GE_S : F64_GE;
+        });
+    function.emitBr(1);
+    function.emit(END);
+    operate(operator, left, right);
+    truth(function);
+    function.emit(END);
   }
 
-  private void stringConcat(final BinaryExpressionNode node) {
-    final var current = context.current();
-    context.emit(node.left());
-    context.emit(node.right());
-    current.emitCall(support.stringConcat());
+  private static void truth(final WasmFunction function) {
+    function.emitI64Const(WasmRuntime.TRUE);
+    function.emit(I64_EQ);
   }
 
-  private void stringEquality(final String op, final BinaryExpressionNode node) {
-    final var current = context.current();
-    context.emit(node.left());
-    current.emitCall(runtime.untagPointer);
-    context.emit(node.right());
-    current.emitCall(runtime.untagPointer);
-    current.emitCall(runtime.strEqual);
-    if ("!=".equals(op)) {
-      current.emit(I32_EQZ);
-    }
-    WasmEmit.retagBool(current);
+  private static boolean isFloat(final WasmOperand left, final WasmOperand right) {
+    return left.is("float") && right.is("float");
   }
 
-  private void includes(final BinaryExpressionNode node) {
-    final var current = context.current();
-    context.emit(node.right());
-    final var container = current.addLocal(WasmOpcode.TYPE_I64);
-    current.emitLocalSet(container);
-    current.emitLocalGet(container);
-    current.emitCall(runtime.tag);
-    current.emitI32Const(WasmRuntime.TAG_MAP);
-    current.emit(I32_EQ);
-    current.emitIf(WasmOpcode.TYPE_I64);
-    current.emitLocalGet(container);
-    context.emit(node.left());
-    current.emitCall(support.mapContains());
-    current.emit(ELSE);
-    current.emitLocalGet(container);
-    current.emitCall(runtime.tag);
-    current.emitI32Const(WasmRuntime.TAG_STRING);
-    current.emit(I32_EQ);
-    current.emitIf(WasmOpcode.TYPE_I64);
-    // String substring containment via safe_str_indexof != -1.
-    current.emitLocalGet(container);
-    current.emitCall(runtime.untagPointer);
-    context.emit(node.left());
-    current.emitCall(runtime.untagPointer);
-    current.emitCall(state.builtins.get("safe_str_indexof"));
-    current.emitI32Const(-1);
-    current.emit(I32_NE);
-    WasmEmit.retagBool(current);
-    current.emit(ELSE);
-    // List / set
-    current.emitLocalGet(container);
-    current.emitCall(runtime.untagPointer);
-    context.emit(node.left());
-    current.emitCall(state.builtins.get("safe_list_contains"));
-    WasmEmit.retagBool(current);
-    current.emit(END);
-    current.emit(END);
+  /** Let the runtime apply an operator, and release the operands. */
+  private void operate(final String operator, final WasmOperand left, final WasmOperand right) {
+    final var function = context.current();
+    function.emitI32Const(
+        switch (operator) {
+          case "==" -> '=';
+          case "!=" -> '!';
+          case "<=" -> 'l';
+          case ">=" -> 'g';
+          case "<<" -> 'L';
+          case ">>" -> 'R';
+          default -> operator.charAt(0);
+        });
+    function.emitLocalGet(left.slot());
+    function.emitLocalGet(right.slot());
+    function.emitCall(state.host("safe_operate"));
+    context.discard(left);
+    context.discard(right);
   }
 
-  private void floatOperation(final String op, final BinaryExpressionNode node) {
-    final var current = context.current();
-    context.emit(node.left());
-    current.emitCall(runtime.untagFloat);
-    context.emit(node.right());
-    current.emitCall(runtime.untagFloat);
-    switch (op) {
-      case "+" -> current.emit(F64_ADD);
-      case "-" -> current.emit(F64_SUB);
-      case "*" -> current.emit(F64_MUL);
-      case "/" -> current.emit(F64_DIV);
-      case "==" -> {
-        current.emit(F64_EQ);
-        WasmEmit.retagBool(current);
-        return;
-      }
-      case "!=" -> {
-        current.emit(F64_NE);
-        WasmEmit.retagBool(current);
-        return;
-      }
-      case "<" -> {
-        current.emit(F64_LT);
-        WasmEmit.retagBool(current);
-        return;
-      }
-      case ">" -> {
-        current.emit(F64_GT);
-        WasmEmit.retagBool(current);
-        return;
-      }
-      case "<=" -> {
-        current.emit(F64_LE);
-        WasmEmit.retagBool(current);
-        return;
-      }
-      case ">=" -> {
-        current.emit(F64_GE);
-        WasmEmit.retagBool(current);
-        return;
-      }
-      default ->
-          throw new CompilerException("WASM backend: float operator '" + op + "' not supported");
-    }
-    current.emitCall(runtime.tagFloat);
+  /** Leave the block if one of the locals is not an int that fits into its value. */
+  private static void both(final WasmFunction function, final int left, final int right) {
+    function.emitLocalGet(left);
+    function.emitLocalGet(right);
+    function.emit(I64_OR);
+    function.emitI64Const(WasmRuntime.TAG_MASK);
+    function.emit(I64_AND);
+    function.emit(I64_EQZ);
+    function.emit(I32_EQZ);
+    function.emitBrIf(0);
   }
 
-  private void integerOperation(final String op, final BinaryExpressionNode node) {
-    final var current = context.current();
-    context.emit(node.left());
-    current.emitCall(runtime.untagInt);
-    context.emit(node.right());
-    current.emitCall(runtime.untagInt);
-    switch (op) {
-      case "+" -> current.emit(I64_ADD);
-      case "-" -> current.emit(I64_SUB);
-      case "*" -> current.emit(I64_MUL);
-      case "/" -> current.emit(I64_DIV_S);
-      case "%" -> current.emit(I64_REM_S);
-      case "&" -> current.emit(I64_AND);
-      case "|" -> current.emit(I64_OR);
-      case "^" -> current.emit(I64_XOR);
-      case "<<" -> current.emit(I64_SHL);
-      case ">>" -> current.emit(I64_SHR_S);
-      case "==" -> {
-        current.emit(I64_EQ);
-        WasmEmit.retagBool(current);
-        return;
+  /** Calculate with ints, or leave the block if an operand or the result does not fit. */
+  private void calculate(final String operator, final int left, final int right) {
+    final var function = context.current();
+    both(function, left, right);
+    switch (operator) {
+      case "+", "-" -> {
+        final var result = function.addLocal(TYPE_I64);
+        function.emitLocalGet(left);
+        function.emitLocalGet(right);
+        function.emit("+".equals(operator) ? I64_ADD : I64_SUB);
+        function.emitLocalSet(result);
+        // Too large if a sum has another sign than both operands, or a difference another sign
+        // than the left one although the operands had different signs.
+        function.emitLocalGet(left);
+        function.emitLocalGet(result);
+        function.emit(I64_XOR);
+        function.emitLocalGet("+".equals(operator) ? right : left);
+        function.emitLocalGet("+".equals(operator) ? result : right);
+        function.emit(I64_XOR);
+        function.emit(I64_AND);
+        function.emitI64Const(0);
+        function.emit(I64_LT_S);
+        function.emitBrIf(0);
+        function.emitLocalGet(result);
       }
-      case "!=" -> {
-        current.emit(I64_NE);
-        WasmEmit.retagBool(current);
-        return;
+      case "*" -> {
+        // The product of numbers with 32 bits fits into 64, but may not fit into a value.
+        small(function, left);
+        small(function, right);
+        function.emit(I64_OR);
+        function.emitI64Const(32);
+        function.emit(I64_SHR_U);
+        function.emit(I64_EQZ);
+        function.emit(I32_EQZ);
+        function.emitBrIf(0);
+        final var product = function.addLocal(TYPE_I64);
+        untagged(function, left);
+        untagged(function, right);
+        function.emit(I64_MUL);
+        function.emitLocalTee(product);
+        function.emitI64Const(1L << 59);
+        function.emit(I64_ADD);
+        function.emitI64Const(60);
+        function.emit(I64_SHR_U);
+        function.emit(I64_EQZ);
+        function.emit(I32_EQZ);
+        function.emitBrIf(0);
+        function.emitLocalGet(product);
+        function.emitI64Const(WasmRuntime.TAG_BITS);
+        function.emit(I64_SHL);
       }
-      case "<" -> {
-        current.emit(I64_LT_S);
-        WasmEmit.retagBool(current);
-        return;
+      case "/" -> {
+        // Not for the divisors -1 and 0
+        function.emitLocalGet(right);
+        function.emitI64Const(16);
+        function.emit(I64_ADD);
+        function.emitI64Const(16);
+        function.emit(I64_LE_U);
+        function.emitBrIf(0);
+        function.emitLocalGet(left);
+        function.emitLocalGet(right);
+        function.emit(I64_DIV_S);
+        function.emitI64Const(WasmRuntime.TAG_BITS);
+        function.emit(I64_SHL);
       }
-      case ">" -> {
-        current.emit(I64_GT_S);
-        WasmEmit.retagBool(current);
-        return;
+      default -> {
+        if ("%".equals(operator)) {
+          function.emitLocalGet(right);
+          function.emit(I64_EQZ);
+          function.emitBrIf(0);
+        }
+        function.emitLocalGet(left);
+        function.emitLocalGet(right);
+        function.emit(
+            switch (operator) {
+              case "%" -> I64_REM_S;
+              case "&" -> I64_AND;
+              case "|" -> I64_OR;
+              default -> I64_XOR;
+            });
       }
-      case "<=" -> {
-        current.emit(I64_LE_S);
-        WasmEmit.retagBool(current);
-        return;
-      }
-      case ">=" -> {
-        current.emit(I64_GE_S);
-        WasmEmit.retagBool(current);
-        return;
-      }
-      default ->
-          throw new CompilerException("WASM backend: unsupported binary operator '" + op + "'");
     }
-    current.emitCall(runtime.tagInt);
   }
 
-  private boolean isString(final ASTNode node) {
-    return "string".equals(typeOf(node));
+  private static void untagged(final WasmFunction function, final int slot) {
+    function.emitLocalGet(slot);
+    function.emitI64Const(WasmRuntime.TAG_BITS);
+    function.emit(I64_SHR_S);
   }
 
-  /** Best-effort static type lookup, for primitive operator dispatch only. */
-  private String typeOf(final ASTNode node) {
-    if (node instanceof LiteralNode literal) {
-      return switch (literal) {
-        case LiteralNode.IntLiteral ignored -> "int";
-        case LiteralNode.UintLiteral ignored -> "uint";
-        case LiteralNode.FloatLiteral ignored -> "float";
-        case LiteralNode.StringLiteral ignored -> "string";
-        case LiteralNode.BoolLiteral ignored -> "bool";
-      };
-    }
-    if (node instanceof StringInterpolationNode) {
-      return "string";
-    }
-    if (node instanceof VariableReferenceNode reference && reference.parts().size() == 1) {
-      return state.resolvePrimitive(reference.parts().getFirst());
-    }
-    if (node instanceof BinaryExpressionNode binary) {
-      // String + anything is a string under SAFE's implicit-stringify rule.
-      if ("+".equals(binary.operator())
-          && ("string".equals(typeOf(binary.left())) || "string".equals(typeOf(binary.right())))) {
-        return "string";
-      }
-    }
-    return null;
+  /** Leave a number below 2^32 if the int has at most 32 bits, otherwise a higher one. */
+  private static void small(final WasmFunction function, final int slot) {
+    untagged(function, slot);
+    function.emitI64Const(1L << 31);
+    function.emit(I64_ADD);
+  }
+
+  /** Calculate with floats, or leave the block if an operand or the result does not fit. */
+  private void calculate(final String operator, final WasmOperand left, final WasmOperand right) {
+    final var function = context.current();
+    number(left);
+    number(right);
+    function.emit(
+        switch (operator) {
+          case "+" -> F64_ADD;
+          case "-" -> F64_SUB;
+          case "*" -> F64_MUL;
+          default -> F64_DIV;
+        });
+    final var result = function.addLocal(TYPE_I64);
+    function.emit(I64_REINTERPRET_F64);
+    function.emitI64Const(WasmRuntime.TAG_BITS);
+    function.emit(I64_ROTL);
+    function.emitLocalSet(result);
+    fits(function, result);
+    function.emitLocalGet(result);
+  }
+
+  /** Leave the f64 of an operand, or leave the block if it does not fit into its value. */
+  private void number(final WasmOperand operand) {
+    final var function = context.current();
+    fits(function, operand.slot());
+    function.emitLocalGet(operand.slot());
+    function.emitI64Const(WasmRuntime.TAG_BITS);
+    function.emit(I64_ROTR);
+    function.emit(F64_REINTERPRET_I64);
+  }
+
+  /** Leave the block if the local is not a float that fits into its value. */
+  private static void fits(final WasmFunction function, final int slot) {
+    function.emitLocalGet(slot);
+    function.emitI64Const(1);
+    function.emit(I64_ADD);
+    function.emitI64Const(6);
+    function.emit(I64_AND);
+    function.emitI64Const(4);
+    function.emit(I64_NE);
+    function.emitBrIf(0);
   }
 }

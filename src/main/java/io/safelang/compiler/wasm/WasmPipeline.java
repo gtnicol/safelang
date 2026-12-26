@@ -24,21 +24,18 @@ import java.util.*;
  */
 public final class WasmPipeline {
 
-  /** Maximum closure arity for cross-module trampolines (arities 0..MAX_ARITY). */
-  private static final int MAX_ARITY = 8;
-
   private final ModuleRegistry registry;
   private final io.safelang.runtime.Capabilities capabilities;
 
   public WasmPipeline(final ModuleRegistry registry) {
-    this(registry, io.safelang.runtime.Capabilities.all());
+    this(registry, io.safelang.runtime.Capabilities.none());
   }
 
   public WasmPipeline(
       final ModuleRegistry registry, final io.safelang.runtime.Capabilities capabilities) {
     this.registry = registry;
     this.capabilities =
-        capabilities != null ? capabilities : io.safelang.runtime.Capabilities.all();
+        capabilities != null ? capabilities : io.safelang.runtime.Capabilities.none();
   }
 
   /**
@@ -47,9 +44,8 @@ public final class WasmPipeline {
    * and {@link io.safelang.compiler.WebAssemblyCompilerService} both go through here so the
    * displayed command and the actual invocation cannot drift.
    *
-   * @param directory directory containing {@code safe_wasm_builtins.wasm}, each dependency module's
-   *     {@code .wasm}, and the main binary
-   * @param main path of the main program's {@code .wasm}
+   * @param directory directory containing {@code safe_wasm_builtins.wasm}
+   * @param main path of the main program's {@code .wasm}, with the files of its modules next to it
    * @param result compile result (names the dependency modules)
    * @param options run configuration (directory mounts, env, argv, stdin)
    */
@@ -62,7 +58,7 @@ public final class WasmPipeline {
     args.add("builtins=" + directory.resolve("safe_wasm_builtins.wasm"));
     for (final var module : result.modules().keySet()) {
       args.add("--preload");
-      args.add(module + "=" + directory.resolve(module + ".wasm"));
+      args.add(module + "=" + file(main, module));
     }
     for (final var path : options.directories()) {
       args.add("--dir");
@@ -75,6 +71,16 @@ public final class WasmPipeline {
     args.add(main.toString());
     args.addAll(options.arguments());
     return args;
+  }
+
+  /**
+   * The file of a dependency module. Each program has its own, because a module only contains what
+   * its program uses.
+   */
+  public static Path file(final Path main, final String module) {
+    final var name = main.getFileName().toString();
+    return main.resolveSibling(
+        name.substring(0, name.length() - ".wasm".length()) + "." + module + ".wasm");
   }
 
   /**
@@ -127,14 +133,14 @@ public final class WasmPipeline {
       // Write builtins module
       SafeMain.extractWasmBuiltins(directory);
 
+      final var main = directory.resolve("main.wasm");
+
       // Write each compiled module
       for (final var entry : result.modules().entrySet()) {
-        final var path = directory.resolve(entry.getKey() + ".wasm");
-        Files.write(path, entry.getValue());
+        Files.write(file(main, entry.getKey()), entry.getValue());
       }
 
       // Write main module
-      final var main = directory.resolve("main.wasm");
       Files.write(main, result.main());
 
       // Build wasmtime command via the shared helper — single source of truth.
@@ -177,9 +183,9 @@ public final class WasmPipeline {
     // Phase 2: Determine dependency order (topological)
     final var order = dependencyOrder(program);
 
-    // Phase 2b: Shared closure dispatch module (table + trampolines)
+    // The table for closures comes first, but its size is only known at the end.
     final var compiled = new LinkedHashMap<String, byte[]>();
-    compiled.put("__closures", createClosureModule());
+    compiled.put("__closures", new byte[0]);
 
     // Phase 3: Compile each dependency module with coordinated offsets
     // All modules share linear memory (data sections) and function table (lambda slots).
@@ -211,6 +217,7 @@ public final class WasmPipeline {
             tableOffset,
             capabilities);
     final var binary = compiler.compile(program);
+    compiled.put("__closures", table(compiler.tableEnd()));
 
     return new CompileResult(compiled, binary);
   }
@@ -248,69 +255,12 @@ public final class WasmPipeline {
     result.add(module);
   }
 
-  /**
-   * Create a shared closure dispatch module. Exports a funcref table and __callN trampolines (N =
-   * 0..MAX_ARITY) for cross-module closure calls. All modules import the table and appropriate
-   * __callN from this module.
-   */
-  private byte[] createClosureModule() {
-    final var mod = new WasmModule();
-    mod.importMemory("builtins", "memory");
-
-    // Shared funcref table (max 1024 entries)
-    mod.addTable(1024);
-    mod.exportTable("__table");
-
-    // Generate __callN for each arity 0..MAX_ARITY
-    for (var arity = 0; arity <= MAX_ARITY; arity++) {
-      // Trampoline signature: (i64 closure, i64 arg0, ..., i64 argN-1) -> i64
-      final var params = new int[1 + arity];
-      for (var i = 0; i < params.length; i++) params[i] = WasmOpcode.TYPE_I64;
-      final var trampolineType = mod.addType(params, new int[] {WasmOpcode.TYPE_I64});
-      final var funcIdx = mod.addFunction(trampolineType);
-      mod.exportFunction("__call" + arity, funcIdx);
-
-      // Target signature: (i32 env, i64 arg0, ..., i64 argN-1) -> i64
-      final var targetParams = new int[1 + arity];
-      targetParams[0] = WasmOpcode.TYPE_I32;
-      for (var i = 0; i < arity; i++) targetParams[1 + i] = WasmOpcode.TYPE_I64;
-      final var targetType = mod.addType(targetParams, new int[] {WasmOpcode.TYPE_I64});
-
-      final var fn = new WasmFunction(funcIdx, trampolineType, 1 + arity);
-      final var ptr = fn.addLocal(WasmOpcode.TYPE_I32);
-      final var env = fn.addLocal(WasmOpcode.TYPE_I32);
-
-      // Untag closure pointer: ptr = (closure >> TAG_BITS) as i32
-      fn.emitLocalGet(0); // closure param
-      fn.emitI64Const(WasmRuntime.TAG_BITS);
-      fn.emit(WasmOpcode.I64_SHR_U);
-      fn.emit(WasmOpcode.I32_WRAP_I64);
-      fn.emitLocalSet(ptr);
-
-      // env = ptr (whole closure struct is the env)
-      fn.emitLocalGet(ptr);
-      fn.emitLocalSet(env);
-
-      // Push env as first arg to lambda
-      fn.emitLocalGet(env);
-
-      // Push additional args (params 1..arity)
-      for (var i = 0; i < arity; i++) {
-        fn.emitLocalGet(1 + i);
-      }
-
-      // Load table index from closure[0]
-      fn.emitLocalGet(ptr);
-      fn.emitLoad(WasmOpcode.I32_LOAD, 2, 0);
-
-      // call_indirect with target type
-      fn.emitCallIndirect(targetType, 0);
-
-      mod.addCode(funcIdx, fn.encode(mod));
-    }
-
-    mod.exportMemory("memory", 0);
-    return mod.assemble();
+  /** A module with the table of all functions that closures call. */
+  private static byte[] table(final int size) {
+    final var module = new WasmModule();
+    module.addTable(Math.max(size, 1));
+    module.exportTable("__table");
+    return module.assemble();
   }
 
   /**

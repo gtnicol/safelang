@@ -42,6 +42,7 @@ import io.safelang.ast.TypeAliasNode;
 import io.safelang.ast.TypeDeclarationNode;
 import io.safelang.ast.TypeNode;
 import io.safelang.ast.UnaryExpressionNode;
+import io.safelang.ast.UniqueName;
 import io.safelang.ast.VariableDeclarationNode;
 import io.safelang.ast.VariableReferenceNode;
 import io.safelang.ast.WhileStatementNode;
@@ -57,11 +58,12 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Stream;
 
 public class SemanticAnalyzer implements ASTVisitor<Void> {
 
-  private static final Set<String> NONDETERMINISTIC =
-      Set.of("OS", "ARCH", "PLATFORM", "OS_VERSION");
+  private static final Set<String> COLLECTIONS = Set.of("list", "map");
+
   private final Map<String, FunctionDeclarationNode> functions = new HashMap<>();
   private final Map<String, TypeDeclarationNode> types = new HashMap<>();
   private final Map<String, EnumDeclarationNode> enums = new HashMap<>();
@@ -69,20 +71,26 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
   private final Set<String> imported = new HashSet<>();
   private final Map<String, Set<String>> selective = new HashMap<>();
   private final Set<String> fullImports = new HashSet<>();
-  private final Deque<String> caseEnums = new ArrayDeque<>();
-  private final Deque<TypeNode> expectedTypes = new ArrayDeque<>();
+  private final Deque<TypeNode> subjects = new ArrayDeque<>();
   private final Map<String, String> typeModule = new HashMap<>();
   private final Map<String, String> variantModule = new HashMap<>();
   private final Set<String> usedModules = new HashSet<>();
   private final Map<ASTNode, TypeNode> cache = new IdentityHashMap<>();
+  private final Map<CaseBranchNode, TypeNode> results = new IdentityHashMap<>();
   private final ModuleRegistry registry;
   private final List<String> warnings = new ArrayList<>();
   private final TypeResolver resolver;
+  private final FunctionCycles cycles;
   private final Deque<Frame> frames = new ArrayDeque<>();
   private PurityChecker purity;
+  private TypeEnvironment globals; // the system variables, which any other variable hides
   private Set<String> external = Set.of();
   private boolean module;
   private boolean strict;
+  private Clause clause; // the contract clause that is analyzed, or null
+
+  /** The scopes with the pattern variables of the guards that are analyzed. */
+  private final Set<TypeEnvironment> guarded = new HashSet<>();
 
   public SemanticAnalyzer() {
     this(new ModuleRegistry());
@@ -91,6 +99,9 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
   public SemanticAnalyzer(final ModuleRegistry registry) {
     this.registry = registry;
     this.resolver = new TypeResolver(functions, types, enums, aliases, registry, cache);
+    this.cycles = new FunctionCycles(types, enums, resolver);
+    this.resolver.observe(
+        (expected, actual, value, node) -> cycles.move(expected, actual, owner(), value, node));
     frames.push(new Frame(new TypeEnvironment(), null));
     this.resolver.setScope(scope());
   }
@@ -114,37 +125,43 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
    */
   public static void checkTopLevelPurity(
       final ProgramNode program, final String moduleName, final ModuleRegistry registry) {
-    final var functions = new HashMap<String, FunctionDeclarationNode>();
-    for (final var declaration : program.declarations()) {
-      if (declaration instanceof FunctionDeclarationNode function) {
-        functions.put(function.name(), function);
-      }
-    }
-    final var purity = new PurityChecker(functions, registry);
+    final var purity = new PurityChecker(program, registry);
     for (final var declaration : program.declarations()) {
       if (declaration instanceof VariableDeclarationNode variable && variable.hasInitializer()) {
-        if (purity.isExpressionImpure(variable.initializer())) {
-          throw new SemanticException(
-              "Top-level const '"
-                  + variable.name()
-                  + "' in module '"
-                  + moduleName
-                  + "' calls nondeterministic builtins, not allowed in strict mode",
-              variable.line(),
-              variable.column());
+        final var cause = purity.cause(variable.initializer(), moduleName);
+        if (cause != null) {
+          final var subject = "Constant '" + variable.name() + "'";
+          throw new SemanticException(refusal(subject, cause), variable.line(), variable.column());
         }
       }
     }
-    for (final var statement : program.statements()) {
-      if (purity.isExpressionImpure(statement)) {
+    final var causes = purity.causes(program, moduleName);
+    for (int i = 0; i < causes.size(); i++) {
+      final var statement = program.statements().get(i);
+      final var cause = causes.get(i);
+      if (cause != null) {
         throw new SemanticException(
-            "Top-level statement in module '"
-                + moduleName
-                + "' calls nondeterministic builtins, not allowed in strict mode",
-            statement.line(),
-            statement.column());
+            refusal("Top-level code", cause), statement.line(), statement.column());
       }
     }
+  }
+
+  private static String refusal(final String subject, final PurityChecker.Cause cause) {
+    final var path = cause.user() == null ? "" : " through '" + cause.user() + "'";
+    return subject + " is not allowed in strict mode: it uses '" + cause.name() + "'" + path;
+  }
+
+  /** Reject the use of a nondeterministic function in strict mode. */
+  private void deterministic(
+      final FunctionDeclarationNode function, final String module, final ASTNode node) {
+    final var cause = strict ? purity.cause(function, module) : null;
+    if (cause == null) return;
+    final var name = module == null ? function.name() : module + ":" + function.name();
+    final var own = name.equals(cause.user());
+    error(
+        refusal(
+            "Function '" + name + "'", own ? new PurityChecker.Cause(cause.name(), null) : cause),
+        node);
   }
 
   private TypeEnvironment scope() {
@@ -155,9 +172,16 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
     return frames.peek().current;
   }
 
+  /** The function whose {@code decreases} clause covers this code, or null if there is none. */
+  private FunctionDeclarationNode owner() {
+    return frames.peek().lambda ? null : current();
+  }
+
   private void nested() {
     final var child = frames.peek().scope.child();
-    frames.push(new Frame(child, frames.peek().current));
+    final var frame = new Frame(child, frames.peek().current);
+    frame.lambda = frames.peek().lambda;
+    frames.push(frame);
     resolver.setScope(child);
   }
 
@@ -273,23 +297,9 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
           }
 
           @Override
-          public TypeNode expected() {
-            return expectedTypes.isEmpty() ? null : expectedTypes.peek();
-          }
-
-          @Override
-          public boolean impure(final FunctionDeclarationNode node) {
-            return purity.impure(node);
-          }
-
-          @Override
-          public boolean impure(final FunctionDeclarationNode node, final String module) {
-            return purity.impure(node, module);
-          }
-
-          @Override
-          public boolean impure(final ASTNode node) {
-            return purity.isExpressionImpure(node);
+          public void deterministic(
+              final FunctionDeclarationNode function, final String module, final ASTNode node) {
+            SemanticAnalyzer.this.deterministic(function, module, node);
           }
 
           @Override
@@ -313,6 +323,9 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
   }
 
   public void analyze(final ProgramNode program, final boolean strict, final Set<String> external) {
+    // The purity check follows calls into functions that come later in the program, so what every
+    // call runs must be known first.
+    if (strict) new SemanticAnalyzer(registry).analyze(program, false, external);
     this.strict = strict;
     this.external = external != null ? external : Set.of();
     // Reset mutable state so the analyzer can be reused across programs
@@ -326,9 +339,12 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
     variantModule.clear();
     usedModules.clear();
     cache.clear();
+    results.clear();
     warnings.clear();
     frames.clear();
-    frames.push(new Frame(new TypeEnvironment(), null));
+    guarded.clear();
+    globals = new TypeEnvironment();
+    frames.push(new Frame(globals.child(), null));
     resolver.setScope(scope());
     module = false;
     program.accept(this);
@@ -347,7 +363,7 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
     final var text = new TypeNode(0, 0, "string");
     for (final var entry : BuiltinRegistry.variables().entrySet()) {
       final var type = entry.getValue().isString() ? text : integer;
-      scope().define(entry.getKey(), type, true);
+      globals.define(entry.getKey(), type, true);
     }
 
     // Process imports first to register exported enums and types
@@ -371,6 +387,19 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
         }
         case TypeAliasNode alias -> alias(alias);
         default -> {}
+      }
+    }
+
+    for (final var declaration : node.declarations()) {
+      if (declaration instanceof TypeAliasNode alias) endless(alias);
+    }
+
+    for (final var type : node.types()) known(type, node);
+
+    for (final var declaration : node.declarations()) {
+      if (declaration instanceof TypeDeclarationNode type
+          && contains(type, type.name(), new HashSet<>())) {
+        error("Type '" + type.name() + "' contains itself, so it cannot have a value", type);
       }
     }
 
@@ -407,11 +436,28 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
         functions.put(function.name(), function);
       }
     }
-    purity = new PurityChecker(functions, registry);
+    purity = new PurityChecker(node, registry);
 
     for (final var declaration : node.declarations()) {
       declaration.accept(this);
     }
+
+    for (final var entry : new ConstantOrder(node.declarations(), registry).early().entrySet()) {
+      final var name = entry.getKey().name();
+      final var later = entry.getValue();
+      error(
+          name.equals(later)
+              ? "Constant '" + name + "' needs its own value"
+              : "Constant '"
+                  + name
+                  + "' needs the value of constant '"
+                  + later
+                  + "', which is not calculated yet. Declare '"
+                  + later
+                  + "' first",
+          entry.getKey());
+    }
+
     for (final var statement : node.statements()) {
       statement.accept(this);
     }
@@ -419,7 +465,7 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
     final var nodes = new ArrayList<ASTNode>();
     nodes.addAll(node.declarations());
     nodes.addAll(node.statements());
-    final var checker = new TerminationChecker(functions, enums, module, nodes);
+    final var checker = new TerminationChecker(registry, functions, enums, module, nodes);
     checker.check();
 
     // Warn about unused imports (skip modules that provide builtins or types)
@@ -428,8 +474,9 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
       for (final var imp : node.imports()) {
         final var name = imp.module();
         if (!usedModules.contains(name) && !builtins.contains(name) && !imported.contains(name)) {
-          // Check if any enum/type from this module is registered locally
-          var typesUsed = false;
+          // Check if any enum/type from this module is registered locally, or an alias, whose uses
+          // the parser has replaced
+          var typesUsed = !registry.aliases(name).isEmpty();
           for (final var entry : typeModule.entrySet()) {
             if (name.equals(entry.getValue())) {
               typesUsed = true;
@@ -452,6 +499,65 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
     return null;
   }
 
+  /** True if each value of {@code type} needs a value of the struct {@code name}. */
+  private boolean contains(
+      final TypeDeclarationNode type, final String name, final Set<String> seen) {
+    for (final var field : type.fields()) {
+      final var parts = field.type().isTuple() ? field.type().parameters() : List.of(field.type());
+      for (final var part : parts) {
+        if (name.equals(part.name())) return true;
+        final var struct = types.get(part.name());
+        if (struct != null && seen.add(part.name()) && contains(struct, name, seen)) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Rejects a type that {@code program} names but cannot see. */
+  private void known(final TypeNode type, final ProgramNode program) {
+    arguments(type);
+    final var name = type.name();
+    if (!type.isQualified()) {
+      if (!COLLECTIONS.contains(name)
+          && !types.containsKey(name)
+          && !enums.containsKey(name)
+          && !aliases.containsKey(name)) {
+        error("Unknown type: " + name, type);
+      }
+      return;
+    }
+    final var owner = type.parts().getFirst();
+    if (program.imports().stream().noneMatch(node -> node.module().equals(owner))) {
+      error("Unknown type: " + name + ". Module '" + owner + "' is not imported", type);
+    }
+    final var last = name.substring(owner.length() + 1);
+    if (!registry.types(owner).containsKey(last)
+        && !registry.enums(owner).containsKey(last)
+        && !registry.aliases(owner).containsKey(last)) {
+      error("Module '" + owner + "' has no public type '" + last + "'", type);
+    }
+  }
+
+  /** Rejects a type with another number of type parameters than its declaration has. */
+  private void arguments(final TypeNode type) {
+    final var name = type.name().substring(type.name().lastIndexOf('.') + 1);
+    final var struct = types.get(name);
+    final var enumeration = enums.get(name);
+    if (type.parameters().isEmpty() || struct == null && enumeration == null) return;
+    final var expected =
+        struct != null ? struct.parameters().size() : enumeration.parameters().size();
+    if (type.parameters().size() != expected) {
+      error(
+          "Type '"
+              + type.name()
+              + "' has "
+              + expected
+              + " type parameter(s) but got "
+              + type.parameters().size(),
+          type);
+    }
+  }
+
   private void alias(final TypeAliasNode node) {
     if (aliases.containsKey(node.name())) {
       error("Duplicate type alias: " + node.name(), node);
@@ -470,6 +576,24 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
       }
       check = aliases.get(check.name());
     }
+  }
+
+  /** Rejects an alias that contains itself through a function, such as {@code type F = fn(F)}. */
+  private void endless(final TypeAliasNode node) {
+    if (endless(node.target(), node.name(), false, new HashSet<>())) {
+      error("Cyclic type alias: " + node.name(), node);
+    }
+  }
+
+  private boolean endless(
+      final TypeNode type, final String name, final boolean crossed, final Set<String> seen) {
+    if (crossed && name.equals(type.name())) return true;
+    final var target = aliases.get(type.name());
+    if (target != null && seen.add(type.name() + crossed)) {
+      if (endless(target, name, crossed, seen)) return true;
+    }
+    final var parts = type.isUnion() ? type.members() : type.parameters();
+    return parts.stream().anyMatch(part -> endless(part, name, crossed || type.isFunction(), seen));
   }
 
   @Override
@@ -501,9 +625,10 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
       for (final var parameter : node.parameters()) {
         if (parameter.hasDefault()) {
           seenDefault = true;
+          resolver.expect(parameter.type(), parameter.initial());
           parameter.initial().accept(this);
           final var resolved = resolver.resolve(parameter.initial());
-          if (resolved != null && !resolver.matches(parameter.type(), resolved)) {
+          if (!resolver.accepts(parameter.type(), resolved, parameter.initial(), parameter)) {
             error(
                 "Default value type mismatch for parameter '"
                     + parameter.name()
@@ -523,48 +648,47 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
         scope().define(parameter.name(), parameter.type(), parameter.isConst());
       }
 
+      // The clauses are analyzed before the body, because they do not see its variables.
       if (node.hasRequires()) {
-        node.requires().accept(this);
+        clause("requires", node.requires());
         final var resolved = resolver.resolve(node.requires());
         if (resolved != null && !"boolean".equals(resolved.name())) {
           error("Requires contract must be boolean, got " + resolved.fullName(), node);
         }
       }
 
-      var returned = false;
-      for (final var statement : node.body()) {
-        if (returned) {
-          warnings.add("Unreachable code after return in function '" + node.name() + "'");
-          break;
+      if (node.hasEnsures()) {
+        nested();
+        scope().define("result", node.returns(), false);
+        clause("ensures", node.ensures());
+        final var resolved = resolver.resolve(node.ensures());
+        if (resolved != null && !"boolean".equals(resolved.name())) {
+          error("Ensures contract must be boolean, got " + resolved.fullName(), node);
+        }
+        unnest();
+      }
+
+      if (node.hasDecreases()) {
+        clause("decreases", node.decreases());
+        final var resolved = resolver.resolve(node.decreases());
+        if (resolved != null && !"int".equals(resolved.name()) && !"uint".equals(resolved.name())) {
+          error(
+              "Decreases expression must be of type int or uint, got " + resolved.fullName(), node);
+        }
+      }
+
+      for (int i = 0; i < node.body().size(); i++) {
+        final var statement = node.body().get(i);
+        if (i > 0 && node.body().get(i - 1) instanceof ReturnNode) {
+          error("Unreachable code after return in function '" + node.name() + "'", statement);
         }
         statement.accept(this);
-        if (statement instanceof ReturnNode) {
-          returned = true;
-        }
       }
 
       // Check return path completeness for non-void functions
       if (node.returns() != null && !"void".equals(node.returns().name())) {
         if (!returns(node.body())) {
           error("Function '" + node.name() + "' may not return a value on all paths", node);
-        }
-      }
-
-      if (node.hasEnsures()) {
-        scope().define("result", node.returns(), false);
-        node.ensures().accept(this);
-        final var resolved = resolver.resolve(node.ensures());
-        if (resolved != null && !"boolean".equals(resolved.name())) {
-          error("Ensures contract must be boolean, got " + resolved.fullName(), node);
-        }
-      }
-
-      if (node.hasDecreases()) {
-        node.decreases().accept(this);
-        final var resolved = resolver.resolve(node.decreases());
-        if (resolved != null && !"int".equals(resolved.name()) && !"uint".equals(resolved.name())) {
-          error(
-              "Decreases expression must be of type int or uint, got " + resolved.fullName(), node);
         }
       }
 
@@ -602,30 +726,15 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
     final var declared = node.type();
 
     if (node.hasInitializer()) {
-      if (declared != null) {
-        expectedTypes.push(declared);
-        resolver.pushExpected(declared);
+      resolver.expect(declared, node.initializer());
+      node.initializer().accept(this);
+      final var resolved = resolver.resolve(node.initializer());
+      if (declared != null && !resolver.accepts(declared, resolved, node.initializer(), node)) {
+        error(
+            "Type mismatch: expected " + declared.fullName() + " but got " + resolved.fullName(),
+            node);
       }
-      try {
-        node.initializer().accept(this);
-        final var resolved = resolver.resolve(node.initializer());
-        if (resolved != null && declared != null) {
-          if (!resolver.matches(declared, resolved)) {
-            error(
-                "Type mismatch: expected "
-                    + declared.fullName()
-                    + " but got "
-                    + resolved.fullName(),
-                node);
-          }
-        }
-        resolver.validateStructural(declared, node.initializer());
-      } finally {
-        if (declared != null) {
-          resolver.popExpected();
-          expectedTypes.pop();
-        }
-      }
+      resolver.validateStructural(declared, node.initializer());
     }
 
     // Reject mutable map key types in type annotations
@@ -693,14 +802,48 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
     return null;
   }
 
+  private void clause(final String name, final ASTNode node) {
+    clause = new Clause(name, scope());
+    try {
+      node.accept(this);
+    } finally {
+      clause = null;
+    }
+  }
+
+  /**
+   * Rejects a write in a clause to a variable that the clause does not declare itself, and one in a
+   * guard to a variable of its pattern.
+   */
+  private void change(final String name, final ASTNode node) {
+    final var owner = scope().owner(name);
+    if (owner != null && guarded.contains(owner)) {
+      error(
+          "A guard cannot change '" + name + "'. Guards only check the values of a pattern", node);
+    }
+    if (clause == null) return;
+    if (owner == null ? !external.contains(name) : clause.scope().owner(name) != owner) return;
+    error(
+        "A '"
+            + clause.name()
+            + "' clause cannot change '"
+            + name
+            + "'. Contracts only check values",
+        node);
+  }
+
   @Override
   public Void visitAssignment(final AssignmentNode node) {
+    change(node.parts().getFirst(), node);
     assignmentChecker().check(node);
     return null;
   }
 
   @Override
   public Void visitIndexAssignment(final IndexAssignmentNode node) {
+    if (node.container() instanceof VariableReferenceNode reference) {
+      change(reference.parts().getFirst(), node);
+    }
     assignmentChecker().check(node);
     return null;
   }
@@ -871,6 +1014,7 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
     }
     final var expected = current().returns();
     if (node.hasExpression()) {
+      resolver.expect(expected, node.expression());
       node.expression().accept(this);
       if (expected != null && "void".equals(expected.name())) {
         error("Cannot return a value from void function '" + current().name() + "'", node);
@@ -878,7 +1022,7 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
       }
       if (expected != null) {
         final var resolved = resolver.resolve(node.expression());
-        if (resolved != null && !resolver.matches(expected, resolved)) {
+        if (!resolver.accepts(expected, resolved, node.expression(), node)) {
           error(
               "Return type mismatch: expected "
                   + expected.fullName()
@@ -900,8 +1044,30 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
     return null;
   }
 
+  /** The expressions whose value nothing uses, compared by identity. */
+  private final Set<ASTNode> unused = Collections.newSetFromMap(new IdentityHashMap<>());
+
+  /** Note that nothing uses the value of {@code node}, and so of the parts that can become it. */
+  private void discard(final ASTNode node) {
+    if (node == null) return;
+    unused.add(node);
+    switch (node) {
+      case IfExpressionNode choice -> {
+        discard(choice.then());
+        discard(choice.otherwise());
+      }
+      case CaseExpressionNode choice -> {
+        choice.branches().forEach(branch -> discard(branch.result()));
+        discard(choice.fallback());
+      }
+      case DoExpressionNode block -> discard(block.expression());
+      default -> {}
+    }
+  }
+
   @Override
   public Void visitExpressionStatement(final ExpressionStatementNode node) {
+    discard(node.expression());
     node.expression().accept(this);
     return null;
   }
@@ -927,7 +1093,11 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
 
   @Override
   public Void visitObjectCreation(final ObjectCreationNode node) {
+    final var declaration = types.get(node.type());
     for (final var field : node.fields()) {
+      final var target =
+          declaration == null ? null : resolver.findField(declaration, field.field());
+      if (target != null) resolver.expect(target.type(), field.value());
       field.accept(this);
     }
     objectValidator().validate(node, module);
@@ -946,10 +1116,14 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
 
   @Override
   public Void visitBinaryExpression(final BinaryExpressionNode node) {
+    final var operator = node.operator();
+    if ("==".equals(operator) || "!=".equals(operator)) {
+      resolver.expect(resolver.resolve(node.left()), node.right());
+      resolver.expect(resolver.resolve(node.right()), node.left());
+    }
     node.left().accept(this);
     node.right().accept(this);
 
-    final var operator = node.operator();
     final var left = resolver.resolve(node.left());
     final var right = resolver.resolve(node.right());
 
@@ -984,6 +1158,7 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
     node.then().accept(this);
     if (node.hasOtherwise()) {
       node.otherwise().accept(this);
+      joined(List.of(node.then(), node.otherwise()));
     }
     return null;
   }
@@ -992,18 +1167,34 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
   public Void visitCaseExpression(final CaseExpressionNode node) {
     node.subject().accept(this);
     final var subjectType = resolver.resolve(node.subject());
-    final var enumName =
-        subjectType != null && enums.containsKey(subjectType.name()) ? subjectType.name() : null;
-    caseEnums.push(enumName == null ? "" : enumName);
+    final var known = subjectType != null && enums.containsKey(subjectType.name());
+    subjects.push(known ? subjectType : new TypeNode(node.line(), node.column(), ""));
     try {
       for (final var branch : node.branches()) {
         branch.accept(this);
       }
     } finally {
-      caseEnums.pop();
+      subjects.pop();
     }
     if (node.hasFallback()) {
       node.fallback().accept(this);
+    }
+    if (!node.branches().isEmpty()) {
+      final var first = results.get(node.branches().getFirst());
+      for (final var branch : node.branches()) {
+        cycles.move(first, results.get(branch), owner(), branch.result(), branch);
+      }
+      if (node.hasFallback()) {
+        final var fallback = resolver.resolve(node.fallback());
+        cycles.move(first, fallback, owner(), node.fallback(), node);
+      }
+    }
+
+    if (!unused.contains(node)
+        && !node.hasFallback()
+        && node.branches().stream().allMatch(b -> !b.isWildcard() || b.hasGuard())) {
+      final var type = resolver.resolve(node);
+      if (type == null || !"void".equals(type.name())) registry.record(node);
     }
 
     // Exhaustiveness checking for enum subjects
@@ -1042,7 +1233,11 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
   @Override
   public Void visitCaseBranch(final CaseBranchNode node) {
     if (node.pattern() instanceof EnumPatternNode pattern) {
-      final var caseEnum = caseEnums.isEmpty() ? "" : caseEnums.peek();
+      final var subject = subjects.peek();
+      final var caseEnum = subject.name();
+      final var enumeration =
+          caseEnum.isEmpty() ? resolver.owner(pattern.variant()) : enums.get(caseEnum);
+      if (enumeration != null) registry.record(pattern, enumeration);
       final var variant =
           caseEnum.isEmpty()
               ? resolver.findVariant(pattern.variant())
@@ -1061,19 +1256,26 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
       }
       nested();
       try {
+        final var fields = resolver.fields(enumeration, variant, subject);
+        final var owned = caseEnum.isEmpty() ? resolver.findEnumType(pattern.variant()) : subject;
         for (int i = 0; i < pattern.bindings().size(); i++) {
           final var binding = pattern.bindings().get(i);
-          final var type = i < variant.fields().size() ? variant.fields().get(i) : null;
-          scope().define(binding, type, false);
+          final var type = i < fields.size() ? fields.get(i) : null;
+          scope().bind(binding, type, type != null ? variant.fields().get(i) : null);
+          cycles.read(owned, type, owner(), node);
+          if (type != null) cycles.move(type, variant.fields().get(i), owner(), null, node);
         }
         if (node.hasGuard()) {
+          guarded.add(scope());
           node.guard().accept(this);
+          guarded.remove(scope());
           final var resolved = resolver.resolve(node.guard());
           if (resolved != null && !"boolean".equals(resolved.name())) {
             error("Guard condition must be boolean, got " + resolved.fullName(), node);
           }
         }
         node.result().accept(this);
+        results.put(node, resolver.resolve(node.result()));
       } finally {
         unnest();
       }
@@ -1086,6 +1288,7 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
         }
       }
       node.result().accept(this);
+      results.put(node, resolver.resolve(node.result()));
     }
     return null;
   }
@@ -1095,6 +1298,54 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
    * Qualified access to such a constant is rejected — the registry's export maps already hide it
    * from cross-module function/type/enum resolution, so this closes the same gap for constants.
    */
+  /** Check the use of a function of a module as a value. */
+  private void function(final VariableReferenceNode node, final String name) {
+    final var prefix = node.prefix();
+    final var function = registry.function(prefix, name);
+    final var builtin =
+        BuiltinRegistry.isBuiltin(name) && prefix.equals(BuiltinRegistry.module(name));
+    if (function == null) {
+      final var hidden =
+          registry.program(prefix).declarations().stream()
+              .anyMatch(
+                  declaration ->
+                      declaration instanceof FunctionDeclarationNode candidate
+                          && candidate.name().equals(name));
+      if (hidden) {
+        error("Cannot access private function '" + name + "' in module '" + prefix + "'", node);
+      } else if (builtin) {
+        error(
+            "Built-in '" + prefix + ":" + name + "' cannot be used as a value. Use a lambda", node);
+      } else if (!declares(registry.program(prefix), name)) {
+        error("Undefined variable '" + name + "' in module '" + prefix + "'", node);
+      }
+      return;
+    }
+    deterministic(function, prefix, node);
+  }
+
+  /** Record that {@code node} is the value {@code name} of {@code enumeration}, if it is one. */
+  private void unit(
+      final VariableReferenceNode node, final String name, final EnumDeclarationNode enumeration) {
+    if (enumeration != null && !resolver.findVariant(enumeration, name).hasFields()) {
+      registry.record(node, enumeration);
+    }
+  }
+
+  /** True if a module has a variable or an enum variant called {@code name}. */
+  private static boolean declares(final ProgramNode program, final String name) {
+    return Stream.concat(program.declarations().stream(), program.statements().stream())
+        .anyMatch(
+            node ->
+                switch (node) {
+                  case VariableDeclarationNode variable -> variable.name().equals(name);
+                  case EnumDeclarationNode enumeration ->
+                      enumeration.variants().stream()
+                          .anyMatch(variant -> variant.name().equals(name));
+                  default -> false;
+                });
+  }
+
   private boolean privateConstant(final String module, final String member) {
     if (member == null || registry == null || !registry.has(module)) {
       return false;
@@ -1136,6 +1387,9 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
               "Cannot access private constant '" + target + "' of module '" + node.prefix() + "'",
               node);
         }
+        final var enumeration = target != null ? registry.variant(node.prefix(), target) : null;
+        if (node.parts().size() == 1) unit(node, target, enumeration);
+        function(node, target);
       }
       return null;
     }
@@ -1148,8 +1402,10 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
     // Mark variable as used for unused-variable tracking
     scope().markUsed(name);
 
+    if (scope().owner(name) == globals) registry.system(node);
+
     // Block non-deterministic globals in strict mode
-    if (strict && NONDETERMINISTIC.contains(name)) {
+    if (strict && BuiltinRegistry.isHost(name) && registry.isSystem(node)) {
       error("Non-deterministic variable '" + name + "' not allowed in strict mode", node);
       return null;
     }
@@ -1164,11 +1420,19 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
       error("Undefined variable: " + name, node);
       return null;
     }
-    // Check selective imports for module variable access (e.g., math.PI)
-    if (registry.has(name)) {
-      usedModules.add(name);
+    final var variable = scope().has(name) && scope().owner(name) != globals;
+    if (parts.size() == 1 && !variable && !functions.containsKey(name)) {
+      unit(node, name, resolver.constructed(node, name, List.of()));
     }
-    if (parts.size() > 1 && registry.has(name)) {
+    // Check selective imports for module variable access (e.g., math.PI). A variable hides a
+    // module.
+    final var qualified = registry.has(name) && !scope().has(name);
+    if (qualified) {
+      usedModules.add(name);
+    } else if (parts.size() > 1 && registry.has(name)) {
+      registry.record(node);
+    }
+    if (parts.size() > 1 && qualified) {
       final var allowed = selective.get(name);
       final var target = parts.get(1);
       if (allowed != null && !allowed.contains(target)) {
@@ -1183,12 +1447,18 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
       if (privateConstant(name, target)) {
         error("Cannot access private constant '" + target + "' of module '" + name + "'", node);
       }
+      if (registry.function(name, target) != null) {
+        error(
+            "Function '" + target + "' of module '" + name + "' is written " + name + ":" + target,
+            node);
+      }
     }
     // Validate field chain for multi-part references (e.g., p.x.y)
-    if (parts.size() > 1 && scope().has(name) && !registry.has(name)) {
+    if (parts.size() > 1 && scope().has(name)) {
       final var root = scope().variable(name);
       if (root != null) {
         var type = types.get(root.name());
+        var place = root;
         for (int i = 1; i < parts.size(); i++) {
           if (type == null) break;
           final var field = resolver.findField(type, parts.get(i));
@@ -1202,12 +1472,15 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
                 node);
             break;
           }
-          if (i < parts.size() - 1) {
-            type = types.get(field.type().name());
-          }
+          final var found = resolver.field(field, place);
+          cycles.read(place, found, owner(), node);
+          cycles.move(found, field.type(), owner(), null, node);
+          place = found;
+          type = types.get(found.name());
         }
       }
     }
+    resolver.resolve(node); // notes the types of its parts
     return null;
   }
 
@@ -1221,7 +1494,17 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
     for (final var element : node.elements()) {
       element.accept(this);
     }
+    joined(node.elements());
     return null;
+  }
+
+  /** Checks {@code nodes} that share one type, which is the type of the first. */
+  private void joined(final List<ASTNode> nodes) {
+    if (nodes.size() < 2) return;
+    final var first = resolver.resolve(nodes.getFirst());
+    for (final var node : nodes.subList(1, nodes.size())) {
+      cycles.move(first, resolver.resolve(node), owner(), node, node);
+    }
   }
 
   @Override
@@ -1265,8 +1548,14 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
         if (index != null && !"int".equals(index.name()) && !"uint".equals(index.name())) {
           error("Index must be int or uint, got " + index.fullName(), node);
         }
-        if (name.startsWith("tuple<") && !(node.index() instanceof io.safelang.ast.LiteralNode)) {
+        if (name.startsWith("tuple<") && !(node.index() instanceof LiteralNode)) {
           error("Tuple index must be a literal integer", node);
+        }
+        if (name.startsWith("tuple<") && node.index() instanceof LiteralNode.IntLiteral literal) {
+          final var size = container.parameters().size();
+          if (literal.value() < 0 || literal.value() >= size) {
+            error("Tuple index out of bounds: " + literal.value() + " (size " + size + ")", node);
+          }
         }
       } else if (name.startsWith("map<") && !container.parameters().isEmpty()) {
         final var expected = container.parameters().get(0);
@@ -1362,6 +1651,7 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
   @Override
   public Void visitLambda(final LambdaNode node) {
     nested();
+    frames.peek().lambda = true;
     try {
       for (final var parameter : node.parameters()) {
         if (parameter.type() != null) {
@@ -1450,6 +1740,10 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
                   + receiver.name()
                   + "'",
               node);
+        } else {
+          final var found = resolver.field(field, receiver);
+          cycles.read(receiver, found, owner(), node);
+          cycles.move(found, field.type(), owner(), null, node);
         }
       }
     }
@@ -1484,14 +1778,18 @@ public class SemanticAnalyzer implements ASTVisitor<Void> {
   }
 
   private void error(final String message, final ASTNode node) {
-    throw new SemanticException(message, node.line(), node.column());
+    throw new SemanticException(UniqueName.qualify(message), node.line(), node.column());
   }
+
+  /** A clause with the scope of its function, whose variables it cannot change. */
+  private record Clause(String name, TypeEnvironment scope) {}
 
   private static final class Frame {
     final TypeEnvironment scope;
     FunctionDeclarationNode current;
     int opens;
     int closes;
+    boolean lambda;
 
     Frame(final TypeEnvironment scope, final FunctionDeclarationNode current) {
       this.scope = scope;

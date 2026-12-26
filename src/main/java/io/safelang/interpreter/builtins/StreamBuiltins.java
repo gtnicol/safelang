@@ -128,7 +128,7 @@ public final class StreamBuiltins {
   }
 
   private static int idOf(final SAFEValue stream) {
-    return (int) stream.fields().get("id").asInt();
+    return stream.fields().get("id").asIndex();
   }
 
   private static StreamHandle require(

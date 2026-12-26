@@ -1,0 +1,15 @@
+program closure_hides_builtin;
+import io;
+int number(fn(int) -> int size, int x) { return size(x); }
+int clock(fn(int) -> int time, int x) { return time(x); }
+int text(fn(int) -> int str, int x) { return str(x) + 1; }
+string length(fn(string) -> string len, string x) { return len(x) + "!"; }
+int flag(fn(int) -> int starts, int x) { return starts(x); }
+int capture(fn(int) -> int size, int x) { fn(int) -> int outer = fn(int y) -> size(y); return outer(x); }
+fn(int) -> int next = fn(int y) -> y + 1;
+io:println(number(next, 10));
+io:println(clock(next, 10));
+io:println(text(next, 10));
+io:println(length(fn(string y) -> y + "c", "ab"));
+io:println(flag(next, 10));
+io:println(capture(next, 10));

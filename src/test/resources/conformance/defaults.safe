@@ -1,0 +1,18 @@
+program defaults;
+import io;
+
+int low(int x = 5) requires(x > 0) ensures(result > x) { return x + 1; }
+int sum(int x = 2, int y = x + 1, int z = x * y) requires(y > x) { return x + y + z; }
+int down(int n, int less = 1) decreases(n) { return if (n <= 0) then 0 else down(n - less) + 1; }
+string join(string left, string right = left + "!") { return left + right; }
+
+io:println(low());
+io:println(low(7));
+io:println(sum());
+io:println(sum(3));
+io:println(sum(3, 9));
+io:println(sum(3, 9, 1));
+io:println(down(4));
+io:println(down(4, 2));
+io:println(join("a"));
+io:println(join("a", "b"));

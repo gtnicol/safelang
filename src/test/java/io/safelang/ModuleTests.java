@@ -7,6 +7,7 @@ import io.safelang.bytecode.*;
 import io.safelang.compiler.bytecode.*;
 import io.safelang.interpreter.Interpreter;
 import io.safelang.parser.SAFEParser;
+import io.safelang.runtime.HostPolicy;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
@@ -40,7 +41,7 @@ class ModuleTests {
     final var analyzer = new SemanticAnalyzer(registry);
     analyzer.analyze(program);
 
-    final var interpreter = new Interpreter();
+    final var interpreter = new Interpreter(List.of(), HostPolicy.trusted());
     interpreter.setRegistry(registry);
 
     final var old = System.out;
@@ -72,7 +73,7 @@ class ModuleTests {
     final var compiler = new BytecodeCompiler();
     compiler.setRegistry(registry);
     final var module = compiler.compile(program);
-    final var vm = new BytecodeVM(module);
+    final var vm = new BytecodeVM(module, List.of(), HostPolicy.trusted());
 
     final var old = System.out;
     final var buffer = new ByteArrayOutputStream();

@@ -6,6 +6,7 @@ import io.safelang.analyzer.SemanticAnalyzer;
 import io.safelang.analyzer.SemanticException;
 import io.safelang.interpreter.Interpreter;
 import io.safelang.parser.SAFEParser;
+import io.safelang.runtime.HostPolicy;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
@@ -52,7 +53,7 @@ class BuiltinTests {
     }
     final var analyzer = new SemanticAnalyzer(registry);
     analyzer.analyze(program);
-    final var interpreter = new Interpreter();
+    final var interpreter = new Interpreter(List.of(), HostPolicy.trusted());
     interpreter.setRegistry(registry);
 
     final var old = System.out;

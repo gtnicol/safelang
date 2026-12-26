@@ -1,0 +1,47 @@
+program nested_tuples;
+
+import collections;
+import io;
+import std;
+
+type Point { int x; string name; }
+enum Color { Red, Custom(int, string) }
+
+(int, (string, float)) made(int n) {
+    return (n, (std:str(n), 0.5));
+}
+
+const (int, (string, float)) pair = made(1);
+io:println(pair);
+const (string, float) inner = pair[1];
+io:println(inner[0] + "!");
+io:println(inner[1]);
+io:println(pair == made(1));
+io:println(pair == made(2));
+
+const (a, b) = pair;
+io:println(a);
+io:println(b);
+
+const (int, (list<int>, map<string, int>)) deep = (2, ([3, 4], {"k": 5}));
+io:println(deep);
+const (list<int>, map<string, int>) right = deep[1];
+io:println(right[0][1] + right[1]["k"]);
+
+list<(int, (string, list<int>))> rows = [];
+for i in 1..3 {
+    rows = collections:append(rows, (i, ("r" + std:str(i), [i, i * 2])));
+}
+io:println(rows);
+for row in rows {
+    (string, list<int>) cell = row[1];
+    io:println(collections:append(cell[1], 0));
+}
+io:println(rows[2][0]);
+
+(Point, Color, (Point, Color)) mixed =
+    (Point { x: 1, name: "a" }, Custom(1, "b"), (Point { x: 2, name: "b" }, Custom(3, "c")));
+io:println(mixed);
+io:println(mixed == mixed);
+const Point p = mixed[0];
+io:println(p.name);

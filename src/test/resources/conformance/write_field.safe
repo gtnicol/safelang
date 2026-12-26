@@ -1,0 +1,125 @@
+program write_field;
+import io;
+
+// Each line prints the original, which stays 1, and the written copy.
+
+type Point { int x; list<int> items; }
+type Holder { Point value; }
+enum Box { Full(Point), Empty }
+
+Point same(Point v) { return v; }
+
+int poke(Point v) {
+  v.x = 9;
+  return v.x;
+}
+
+void initialized() {
+  Point a = Point { x: 1, items: [1] };
+  Point b = a;
+  b.x = 9;
+  io:println(`initialized ${a.x} ${b.x}`);
+}
+
+void assigned() {
+  Point a = Point { x: 1, items: [1] };
+  Point b = Point { x: 1, items: [1] };
+  b = a;
+  b.x = 9;
+  io:println(`assigned ${a.x} ${b.x}`);
+}
+
+void argument() {
+  Point a = Point { x: 1, items: [1] };
+  int r = poke(a);
+  io:println(`argument ${a.x} ${r}`);
+}
+
+void returned() {
+  Point a = Point { x: 1, items: [1] };
+  Point b = same(a);
+  b.x = 9;
+  io:println(`returned ${a.x} ${b.x}`);
+}
+
+void captured() {
+  Point a = Point { x: 1, items: [1] };
+  fn() -> int f = fn() -> a.x;
+  a.x = 9;
+  int before = f();
+  io:println(`captured ${before} ${a.x}`);
+}
+
+void pattern() {
+  Point a = Point { x: 1, items: [1] };
+  Box box = Full(a);
+  int r = case box of { Full(v): poke(v); Empty: 0; };
+  int kept = case box of { Full(v): v.x; Empty: 0; };
+  io:println(`pattern ${kept} ${r}`);
+}
+
+void variant() {
+  Point a = Point { x: 1, items: [1] };
+  Box box = Full(a);
+  a.x = 9;
+  int kept = case box of { Full(v): v.x; Empty: 0; };
+  io:println(`variant ${kept} ${a.x}`);
+}
+
+void loop() {
+  Point a = Point { x: 1, items: [1] };
+  list<Point> all = [a];
+  int r = 0;
+  for b in all {
+    b.x = 9;
+    r = b.x;
+  }
+  Point kept = all[0];
+  io:println(`loop ${kept.x} ${r}`);
+}
+
+void stored() {
+  Point a = Point { x: 1, items: [1] };
+  list<Point> all = [a];
+  a.x = 9;
+  Point kept = all[0];
+  io:println(`stored ${kept.x} ${a.x}`);
+}
+
+void read() {
+  Point a = Point { x: 1, items: [1] };
+  list<Point> all = [a];
+  Point b = all[0];
+  b.x = 9;
+  Point kept = all[0];
+  io:println(`read ${kept.x} ${b.x}`);
+}
+
+void tuple() {
+  Point a = Point { x: 1, items: [1] };
+  (int, Point) pair = (0, a);
+  a.x = 9;
+  Point kept = pair[1];
+  io:println(`tuple ${kept.x} ${a.x}`);
+}
+
+void holder() {
+  Point a = Point { x: 1, items: [1] };
+  Holder holder = Holder { value: a };
+  a.x = 9;
+  Point kept = holder.value;
+  io:println(`holder ${kept.x} ${a.x}`);
+}
+
+initialized();
+assigned();
+argument();
+returned();
+captured();
+pattern();
+variant();
+loop();
+stored();
+read();
+tuple();
+holder();

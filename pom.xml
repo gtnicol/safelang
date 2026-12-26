@@ -221,9 +221,7 @@
                             <effort>Max</effort>
                             <!-- Threshold kept at High: Medium surfaces 159 findings
                                  dominated by EI_EXPOSE_REP / URF_UNREAD* — legitimate
-                                 but pervasive. Dropping to Medium is tracked as a
-                                 separate triage project (see R4 notes in the review
-                                 remediation plan). -->
+                                 but pervasive. -->
                             <threshold>High</threshold>
                             <failOnError>true</failOnError>
                             <xmlOutput>true</xmlOutput>

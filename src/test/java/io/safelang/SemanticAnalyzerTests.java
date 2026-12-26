@@ -8,8 +8,24 @@ import io.safelang.parser.SAFEParser;
 import java.nio.file.Path;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SemanticAnalyzerTests {
+
+  private static final String ELEMENTS =
+      """
+      program test;
+      import binary;
+      type Point { int x; }
+      type Word = string;
+      type Box { const list<int> fixed; const Point inner; }
+      enum Color { Red, Green }
+      %s
+      """;
+
+  private static final String PROGRAM = "program test; int twice(int x) { return x * 2; }\n";
 
   private static final String[] STDLIB_MODULES = {
     "io",
@@ -268,6 +284,40 @@ class SemanticAnalyzerTests {
                 list<int> x = [1, 2, 3];
                 x[0] = 9;
                 """));
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "(int, int) t = (1, 2); t[0] = 9; | tuple<int, int>",
+        "set<int> s = #{1, 2}; s[0] = 9; | set<int>",
+        "string s = \"ab\"; s[0] = \"c\"; | string",
+        "bytes b = binary:alloc(1); b[0] = 9; | bytes",
+        "Color c = Red; c[0] = 9; | Color",
+        "Point p = Point { x: 1 }; p[0] = 9; | Point",
+        "Word w = \"ab\"; w[0] = \"c\"; | string",
+        "list<(int, int)> l = [(1, 2)]; l[0][1] = 9; | tuple<int, int>"
+      })
+  void testElementWriteRejected(final String body, final String type) {
+    final var exception =
+        assertThrows(SemanticException.class, () -> analyze(ELEMENTS.formatted(body)));
+    assertTrue(
+        exception.getMessage().contains("Cannot assign to an element of type " + type),
+        exception.getMessage());
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "Box b = Box { fixed: [1], inner: Point { x: 1 } }; b.fixed[0] = 9;",
+        "Box b = Box { fixed: [1], inner: Point { x: 1 } }; b.inner.x = 9;"
+      })
+  void testConstFieldContentsRejected(final String body) {
+    final var exception =
+        assertThrows(SemanticException.class, () -> analyze(ELEMENTS.formatted(body)));
+    assertTrue(
+        exception.getMessage().contains("Cannot modify const field"), exception.getMessage());
   }
 
   // ======================== Check 7: Return type mismatch ========================
@@ -1557,7 +1607,7 @@ class SemanticAnalyzerTests {
                 """));
   }
 
-  // ======================== Finding #1: in operator typing ========================
+  // ======================== In operator typing ========================
 
   @Test
   void inOperatorResolvesToBoolean() {
@@ -1628,7 +1678,7 @@ class SemanticAnalyzerTests {
                 """));
   }
 
-  // ======================== Finding #3: dotted assignment validation ========================
+  // ======================== Dotted assignment validation ========================
 
   @Test
   void dottedAssignmentUndefinedVariable() {
@@ -1657,11 +1707,12 @@ class SemanticAnalyzerTests {
                 """));
   }
 
-  // ======================== Finding #4: return-path analysis ========================
+  // ======================== Return-path analysis ========================
 
   @Test
   void earlyReturnWithTrailingCode() {
-    assertDoesNotThrow(
+    assertThrows(
+        SemanticException.class,
         () ->
             analyze(
                 """
@@ -1673,7 +1724,7 @@ class SemanticAnalyzerTests {
                 """));
   }
 
-  // ======================== Finding #9: qualified variable prefix ========================
+  // ======================== Qualified variable prefix ========================
 
   @Test
   void qualifiedVariableUnknownModule() {
@@ -1791,17 +1842,32 @@ class SemanticAnalyzerTests {
   // ======================== Dead code after return ========================
 
   @Test
+  void testClauseDoesNotSeeBody() {
+    for (final var clause : List.of("requires(k > 0)", "ensures(result == k)", "decreases(k)")) {
+      final var error =
+          assertThrows(
+              SemanticException.class,
+              () -> analyze("program test;\nint f(int n) " + clause + " { int k = n; return n; }"));
+      assertTrue(error.getMessage().startsWith("Undefined variable: k"), error.getMessage());
+    }
+  }
+
+  @Test
   void deadCodeAfterReturn() {
-    final var result =
-        warnings(
-            """
-                program test;
-                int f(int x) {
-                    return x;
-                    int y = 5;
-                }
-                """);
-    assertTrue(result.stream().anyMatch(w -> w.contains("Unreachable code after return")));
+    final var error =
+        assertThrows(
+            SemanticException.class,
+            () ->
+                analyze(
+                    """
+                    program test;
+                    int f(int x) {
+                        return x;
+                        io:println(missing);
+                    }
+                    """));
+    assertEquals(
+        "Unreachable code after return in function 'f' (at line 4, column 4)", error.getMessage());
   }
 
   @Test
@@ -1816,6 +1882,20 @@ class SemanticAnalyzerTests {
                 }
                 """);
     assertFalse(result.stream().anyMatch(w -> w.contains("Unreachable")));
+  }
+
+  @Test
+  void testCalledParameterIsUsed() {
+    final var result =
+        warnings(
+            """
+                program test;
+                int twice(fn(int) -> int action, int x) {
+                    fn(int) -> int local = action;
+                    return action(local(x));
+                }
+                """);
+    assertFalse(result.stream().anyMatch(w -> w.contains("Unused variable")));
   }
 
   // ======================== Unused import warnings ========================
@@ -2094,5 +2174,50 @@ class SemanticAnalyzerTests {
                 int x = option:unwrap(option:Some(5), 0);
                 io:println(`${x}`);
                 """));
+  }
+
+  // ======================== Calls through variables ========================
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "int run(fn(string) -> int twice) { return twice(\"a\"); }",
+        "string run(fn(int) -> string twice) { string text = twice(1); return text; }",
+        "int run(fn() -> int twice) { return twice(); }",
+        "type Step = fn(string) -> int; int run(Step twice) { return twice(\"a\"); }",
+        "int run(fn(string) -> int size) { return size(\"a\"); }",
+        "int run(int twice) { return twice(twice); }",
+        "int run(fn(string) -> int twice) { return do { int twice = 1; twice(twice) }; }",
+        "fn(int) -> int run = fn(twice) -> twice + 1;"
+      })
+  void testCallGoesToNearestFunctionVariable(final String source) {
+    assertDoesNotThrow(() -> analyze(PROGRAM + source));
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "int run(fn(string) -> int twice) { return twice(1); }",
+        "int run(fn(int, int) -> int twice) { return twice(1); }",
+        "int run(fn(int) -> string twice) { int number = twice(1); return number; }"
+      })
+  void testCallThroughVariableIsCheckedAgainstItsType(final String source) {
+    assertThrows(SemanticException.class, () -> analyze(PROGRAM + source));
+  }
+
+  @Test
+  void testCallThroughUntypedVariableNeedsType() {
+    final var exception =
+        assertThrows(
+            SemanticException.class,
+            () -> analyze(PROGRAM + "fn(int) -> int run = fn(twice) -> twice(1);"));
+    assertTrue(exception.getMessage().contains("Declare the type of the variable"));
+  }
+
+  @Test
+  void testModuleParameterHidesBuiltin() {
+    assertDoesNotThrow(
+        () ->
+            analyze("module test; public int run(fn(int) -> int size, int x) { return size(x); }"));
   }
 }

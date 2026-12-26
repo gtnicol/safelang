@@ -3,15 +3,12 @@ package io.safelang.compiler.c;
 import java.util.Set;
 
 /**
- * Minimal context exposed to {@link CEnumGenerator} so it can mutate the recursive-enum set and
+ * Minimal context exposed to {@link CEnumGenerator} so it can read the recursive-enum set and
  * translate field types via {@link CTypeMapper}.
  */
 interface CEnumContext {
 
-  /** Mark a SAFE enum as self-referential (used for forward-declared pointer layout). */
-  void markRecursive(String name);
-
-  /** Mutable view of the recursive-enum set (so the generator can also read). */
+  /** The enums that are pointers, see {@link CLayout}. */
   Set<String> recursive();
 
   /** Translate a SAFE type string to its C type. */

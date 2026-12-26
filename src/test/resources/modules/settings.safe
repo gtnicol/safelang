@@ -1,0 +1,21 @@
+module settings;
+import io;
+
+public type Spot { public int x; public string name; }
+
+int noisy(int n) { io:println("settings"); return n; }
+
+public const int K = noisy(5);
+const list<int> HIDDEN = [K, 2];
+public const Spot SPOT = Spot { x: 4, name: "s" };
+public const fn(int) -> int TWICE = fn(int n) -> n * 2;
+
+public int base(int n) { return n + K; }
+public int read(int n) { return base(n) + HIDDEN[0] + HIDDEN[1]; }
+public string shout(string s) { return s + "!"; }
+public int plus(int a, int b = K) { return a + b; }
+int secret(int n) { return n + 1; }
+public fn(int) -> int give() { return secret; }
+public list<int> own(list<int> items) { items[0] = 7; return items; }
+public int down(int n)
+decreases(n) { return if (n <= 0) then 0 else 1 + down(n - 1); }

@@ -1,12 +1,15 @@
 package io.safelang.compiler.c;
 
 import io.safelang.ast.ASTNode;
+import io.safelang.ast.DestructureNode;
 import io.safelang.ast.ForStatementNode;
 import io.safelang.ast.ListLiteralNode;
 import io.safelang.ast.SetLiteralNode;
 import io.safelang.ast.VariableDeclarationNode;
+import io.safelang.ast.Writes;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.HashMap;
+import java.util.List;
 
 /**
  * Emits C code for a SAFE {@code for ... in ...} loop.
@@ -21,21 +24,22 @@ import java.util.HashSet;
 final class CForCompiler {
 
   private final CForContext context;
+  private final COwnership ownership;
+  private int counter;
 
-  CForCompiler(final CForContext context) {
+  CForCompiler(final CForContext context, final COwnership ownership) {
     this.context = context;
+    this.ownership = ownership;
   }
 
   /**
-   * Emit the statements of a loop body, then auto-release heap-typed locals declared by the body at
-   * the end of each iteration. Only fires at the top level — stdlib-module for-loops have escape
-   * patterns (values captured into containers without a matching retain) that would break under
-   * scope-release. Once retain-on-insert lands this can widen.
+   * Emit the statements of a loop body, then release what its variables hold at the end of each
+   * iteration.
    */
   private void emitBody(final ForStatementNode node, final StringBuilder builder) {
-    // Phase 7: release heap-typed locals introduced by the body at the end
+    // Release heap-typed locals introduced by the body at the end
     // of each iteration. We only release variables that are top-level
-    // VariableDeclarationNodes of the body — case/destructure bindings and
+    // declarations of the body — case bindings and
     // GCC-statement-expression locals live inside nested expressions and
     // are either already scoped by `({ ... })` braces or borrow from an
     // outer ref.
@@ -43,9 +47,14 @@ final class CForCompiler {
     for (final ASTNode statement : node.body()) {
       if (statement instanceof VariableDeclarationNode decl) {
         bodyDecls.add(decl.name());
+      } else if (statement instanceof DestructureNode tuple) {
+        bodyDecls.addAll(tuple.names());
       }
     }
-    final var snapshot = new HashSet<>(context.variables().keySet());
+    final var snapshot = new HashMap<>(context.variables());
+    // C does not let a variable of the body hide the loop variable without a block of its own.
+    final var hides = bodyDecls.contains(node.variable());
+    if (hides) line(builder, "{");
     for (final ASTNode statement : node.body()) {
       final var code = context.emit(statement);
       if (!code.trim().isEmpty()) {
@@ -55,54 +64,59 @@ final class CForCompiler {
     }
     final var live = context.variables();
     for (final String name : bodyDecls) {
-      if (snapshot.contains(name)) continue;
-      if (name.equals(node.variable())) continue;
       final String type = live.get(name);
       if (type == null) continue;
-      final var release = context.releaseForLocal(name, type);
-      if (release.isEmpty()) continue;
-      for (final var line : release.split("\n")) {
-        if (line.isEmpty()) continue;
-        context.indent(builder);
-        builder.append(line).append("\n");
-      }
+      line(builder, ownership.release(context.user(name), type));
     }
-    live.keySet().removeIf(k -> !snapshot.contains(k) && !k.equals(node.variable()));
+    if (hides) line(builder, "}");
+    live.keySet().removeIf(k -> !snapshot.containsKey(k) && !k.equals(node.variable()));
+    live.putAll(snapshot); // a name of the body can hide one with another type
+  }
+
+  private void line(final StringBuilder builder, final String code) {
+    if (code.isEmpty()) return;
+    context.indent(builder);
+    builder.append(code).append("\n");
   }
 
   String compile(final ForStatementNode node) {
+    final var hidden = context.variables().get(node.variable());
+    final var code = loop(node);
+    if (hidden != null) context.variables().put(node.variable(), hidden);
+    return code;
+  }
+
+  private String loop(final ForStatementNode node) {
+    final var held = "__source" + counter++ + "__";
     final var builder = new StringBuilder();
-    final var source = context.emit(node.iterable());
+    // The loop holds its own reference, so a write to the variable it iterates over makes a copy
+    // and the loop keeps reading the starting value.
+    final var source = ownership.own(node.iterable());
 
     // Detect string iteration
     if (isStringIterable(node.iterable())) {
       builder.append("{\n");
       context.indentInc();
-      context.indent(builder);
-      builder.append("const char* __str__ = ").append(source).append(";\n");
-      context.indent(builder);
-      builder.append("int64_t __slen__ = (int64_t)strlen(__str__);\n");
-      context.indent(builder);
-      builder.append("for (int64_t __i__ = 0; __i__ < __slen__; __i__++) {\n");
+      line(builder, "char* " + held + " = " + source + ";");
+      line(
+          builder,
+          "for (int64_t __i__ = 0, __n__; __i__ < safe_string_len("
+              + held
+              + "); __i__ += __n__) {");
       context.indentInc();
-      context.indent(builder);
-      builder
-          .append("char* ")
-          .append(context.user(node.variable()))
-          .append(" = (char*)safe_arena_alloc(2);\n");
-      context.indent(builder);
-      builder
-          .append(context.user(node.variable()))
-          .append("[0] = __str__[__i__]; ")
-          .append(context.user(node.variable()))
-          .append("[1] = '\\0';\n");
+      line(builder, "__n__ = safe_utf8_size(" + held + "[__i__]);");
+      line(
+          builder,
+          "char* "
+              + context.user(node.variable())
+              + " = safe_string_part("
+              + held
+              + " + __i__, (size_t)__n__);");
       context.variables().put(node.variable(), "string");
-
-      emitBody(node, builder);
-
+      hold(node, builder, true);
       context.indentDec();
-      context.indent(builder);
-      builder.append("}\n");
+      line(builder, "}");
+      line(builder, "safe_release(" + held + ");");
       context.indentDec();
       context.indent(builder);
       builder.append("}");
@@ -114,37 +128,48 @@ final class CForCompiler {
       builder.append("{\n");
       context.indentInc();
       context.indent(builder);
-      builder.append("SAFESet* __set__ = ").append(source).append(";\n");
+      builder.append("SAFESet* ").append(held).append(" = ").append(source).append(";\n");
       context.indent(builder);
-      builder.append("for (int64_t __i__ = 0; __i__ < __set__->length; __i__++) {\n");
+      builder
+          .append("for (int64_t __i__ = 0; __i__ < ")
+          .append(held)
+          .append("->length; __i__++) {\n");
       context.indentInc();
       final var element = setElement(node.iterable());
-      context.indent(builder);
-      switch (element) {
+      final var managed = ownership.isManaged(context.infer(node.iterable()));
+      if (managed) {
+        line(builder, declare(node, element, "safe_set_get(" + held + ", __i__)"));
+      } else {
+        context.indent(builder);
+      }
+      switch (managed ? "" : element) {
+        case "":
+          break;
         case "float":
           builder
               .append("double ")
               .append(context.user(node.variable()))
-              .append(" = __set__->data[__i__].float_val;\n");
+              .append(" = " + held + "->data[__i__].float_val;\n");
           break;
         case "string":
           builder
               .append("char* ")
               .append(context.user(node.variable()))
-              .append(" = __set__->data[__i__].string_val;\n");
+              .append(" = " + held + "->data[__i__].string_val;\n");
           break;
         default:
           builder
               .append("int64_t ")
               .append(context.user(node.variable()))
-              .append(" = __set__->data[__i__].int_val;\n");
+              .append(" = " + held + "->data[__i__].int_val;\n");
           break;
       }
       context.variables().put(node.variable(), element);
-      emitBody(node, builder);
+      hold(node, builder, COwnership.isRebuilt(context.variables().get(node.variable())));
       context.indentDec();
       context.indent(builder);
       builder.append("}\n");
+      line(builder, "safe_release(" + held + ");");
       context.indentDec();
       context.indent(builder);
       builder.append("}");
@@ -156,38 +181,29 @@ final class CForCompiler {
       builder.append("{\n");
       context.indentInc();
       context.indent(builder);
-      builder.append("SAFEList* __keys__ = safe_map_keys(").append(source).append(");\n");
+      final var key = context.keyed(context.infer(node.iterable()));
+      builder.append("SAFEMap* __map__ = ").append(source).append(";\n");
+      line(
+          builder,
+          "SAFEList* "
+              + held
+              + (CTypes.open(context.infer(node.iterable()))
+                  ? " = safe_map_list(__map__, true);"
+                  : " = safe_map_keys(__map__);"));
+      line(builder, "safe_release(__map__);");
       context.indent(builder);
-      builder.append("for (int64_t __i__ = 0; __i__ < __keys__->length; __i__++) {\n");
+      builder
+          .append("for (int64_t __i__ = 0; __i__ < ")
+          .append(held)
+          .append("->length; __i__++) {\n");
       context.indentInc();
-      final var inferred = context.infer(node.iterable());
-      final var key = context.keyed(inferred);
-      context.indent(builder);
-      switch (key) {
-        case "float":
-          builder
-              .append("double ")
-              .append(context.user(node.variable()))
-              .append(" = *((double*)((void**)__keys__->data)[__i__]);\n");
-          break;
-        case "string":
-          builder
-              .append("char* ")
-              .append(context.user(node.variable()))
-              .append(" = (char*)((void**)__keys__->data)[__i__];\n");
-          break;
-        default:
-          builder
-              .append("int64_t ")
-              .append(context.user(node.variable()))
-              .append(" = *((int64_t*)((void**)__keys__->data)[__i__]);\n");
-          break;
-      }
+      bind(builder, node, held, key);
       context.variables().put(node.variable(), key);
-      emitBody(node, builder);
+      hold(node, builder, COwnership.isRebuilt(context.variables().get(node.variable())));
       context.indentDec();
       context.indent(builder);
       builder.append("}\n");
+      line(builder, "safe_release(" + held + ");");
       context.indentDec();
       context.indent(builder);
       builder.append("}");
@@ -199,103 +215,76 @@ final class CForCompiler {
     context.indentInc();
 
     context.indent(builder);
-    builder.append("SAFEList* __list__ = ").append(source).append(";\n");
+    builder.append("SAFEList* ").append(held).append(" = ").append(source).append(";\n");
 
     context.indent(builder);
-    builder.append("for (int64_t __i__ = 0; __i__ < __list__->length; __i__++) {\n");
+    builder
+        .append("for (int64_t __i__ = 0; __i__ < ")
+        .append(held)
+        .append("->length; __i__++) {\n");
 
     context.indentInc();
-
-    // Determine element type from iterable context
     final var element = listElement(node.iterable());
-    context.indent(builder);
-    if (context.isFunctionType(element)) {
-      builder
-          .append("SAFEClosure* ")
-          .append(context.user(node.variable()))
-          .append(" = (SAFEClosure*)((void**)__list__->data)[__i__];\n");
-    } else if (context.enumerations().containsKey(element)) {
-      if (context.recursive().contains(element)) {
-        builder
-            .append(element)
-            .append("* ")
-            .append(context.user(node.variable()))
-            .append(" = ((")
-            .append(element)
-            .append("*)((void**)__list__->data)[__i__]);\n");
-      } else {
-        builder
-            .append(element)
-            .append(" ")
-            .append(context.user(node.variable()))
-            .append(" = *((")
-            .append(element)
-            .append("*)((void**)__list__->data)[__i__]);\n");
-      }
-    } else if (element != null && element.startsWith("tuple<")) {
-      builder
-          .append("SAFETuple ")
-          .append(context.user(node.variable()))
-          .append(" = *((SAFETuple*)((void**)__list__->data)[__i__]);\n");
-    } else if (context.isStruct(element)) {
-      builder
-          .append(context.translate(element))
-          .append(" ")
-          .append(context.user(node.variable()))
-          .append(" = *((")
-          .append(context.translate(element))
-          .append("*)((void**)__list__->data)[__i__]);\n");
-    } else if (context.isPointerType(element)) {
-      builder
-          .append(context.translate(element))
-          .append(" ")
-          .append(context.user(node.variable()))
-          .append(" = (")
-          .append(context.translate(element))
-          .append(")((void**)__list__->data)[__i__];\n");
-    } else {
-      switch (element) {
-        case "float":
-          builder
-              .append("double ")
-              .append(context.user(node.variable()))
-              .append(" = *((double*)((void**)__list__->data)[__i__]);\n");
-          break;
-        case "string":
-          builder
-              .append("char* ")
-              .append(context.user(node.variable()))
-              .append(" = (char*)((void**)__list__->data)[__i__];\n");
-          break;
-        default:
-          builder
-              .append("int64_t ")
-              .append(context.user(node.variable()))
-              .append(" = *((int64_t*)((void**)__list__->data)[__i__]);\n");
-          break;
-      }
-    }
+    bind(builder, node, held, element);
     context.variables().put(node.variable(), element);
 
-    emitBody(node, builder);
+    hold(node, builder, COwnership.isRebuilt(context.variables().get(node.variable())));
 
     context.indentDec();
     context.indent(builder);
     builder.append("}\n");
-
-    // A range iterable (`for i in a..b`) is a freshly allocated list that is never aliased, so
-    // release it at loop exit (count 1->0, immediate free, never buffered) — otherwise every such
-    // loop leaks its range list. Only for RangeNode sources; a variable iterable is borrowed.
-    if (node.iterable() instanceof io.safelang.ast.RangeNode) {
-      context.indent(builder);
-      builder.append("safe_release(__list__);\n");
-    }
+    line(builder, "safe_release(" + held + ");");
 
     context.indentDec();
     context.indent(builder);
     builder.append("}");
 
     return builder.toString();
+  }
+
+  /** Declare the loop variable as the current element of the list {@code held}. */
+  private void bind(
+      final StringBuilder builder,
+      final ForStatementNode node,
+      final String held,
+      final String element) {
+    if (CTypes.open(element)) {
+      line(builder, declare(node, element, "safe_list_get(" + held + ", __i__)"));
+      return;
+    }
+    line(
+        builder,
+        context.translate(element)
+            + " "
+            + context.user(node.variable())
+            + " = "
+            + ownership.unpack("((void**)" + held + "->data)[__i__]", element)
+            + ";");
+  }
+
+  /** The declaration of a loop variable that is read from the generic value {@code code}. */
+  private String declare(final ForStatementNode node, final String element, final String code) {
+    return context.translate(element)
+        + " "
+        + context.user(node.variable())
+        + " = "
+        + ownership.read(code, element)
+        + ";";
+  }
+
+  /**
+   * Emit the body. The loop variable borrows its element unless {@code owned} is set, so it takes
+   * references of its own when the body writes to it.
+   */
+  private void hold(final ForStatementNode node, final StringBuilder builder, final boolean owned) {
+    final var variable = context.user(node.variable());
+    final var element = context.variables().get(node.variable());
+    final var written = Writes.of(node.body()).contains(node.variable());
+    final var parts =
+        owned || written ? ownership.references(variable, element) : List.<String>of();
+    if (!owned && written) line(builder, ownership.retain(variable, element));
+    emitBody(node, builder);
+    if (!parts.isEmpty()) line(builder, ownership.release(variable, element));
   }
 
   private boolean isStringIterable(final ASTNode node) {

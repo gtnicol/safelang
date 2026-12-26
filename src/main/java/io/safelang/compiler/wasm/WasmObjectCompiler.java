@@ -1,10 +1,8 @@
 package io.safelang.compiler.wasm;
 
-import static io.safelang.compiler.wasm.WasmOpcode.I32_STORE;
 import static io.safelang.compiler.wasm.WasmOpcode.I64_LOAD;
 import static io.safelang.compiler.wasm.WasmOpcode.I64_STORE;
 
-import io.safelang.ast.AssignmentNode;
 import io.safelang.ast.FieldAccessNode;
 import io.safelang.ast.ObjectCreationNode;
 import io.safelang.compiler.CompilerException;
@@ -12,40 +10,20 @@ import java.util.List;
 
 final class WasmObjectCompiler {
 
-  private final WasmRuntimeContext runtime;
+  private final WasmCompilationState state;
   private final TypeRegistry types;
   private final WasmTypeResolver resolver;
   private final WasmObjectContext context;
 
   WasmObjectCompiler(
-      final WasmRuntimeContext runtime,
+      final WasmCompilationState state,
       final TypeRegistry types,
       final WasmTypeResolver resolver,
       final WasmObjectContext context) {
-    this.runtime = runtime;
+    this.state = state;
     this.types = types;
     this.resolver = resolver;
     this.context = context;
-  }
-
-  SymbolKey fieldChain(
-      final WasmFunction function,
-      final SymbolKey receiverType,
-      final List<String> parts,
-      final int start,
-      final String owner) {
-    var type = receiverType;
-    for (var index = start; index < parts.size(); index++) {
-      function.emitCall(runtime.untagPointer);
-      final var field = parts.get(index);
-      final var offset = resolver.fieldOffset(type, field);
-      if (offset < 0) {
-        throw new CompilerException("Cannot resolve field '" + field + "' on " + owner);
-      }
-      function.emitLoad(I64_LOAD, 3, 8 + offset * 8);
-      type = resolver.fieldType(type, field);
-    }
-    return type;
   }
 
   SymbolKey creation(
@@ -56,28 +34,15 @@ final class WasmObjectCompiler {
       throw new CompilerException("Unknown struct type: " + node.type());
     }
     final var count = node.fields().size();
-    final var size = 8 + count * 8;
-    // Allocate with SAFE_KIND_OBJECT and a heap-field bitmap in meta so
-    // dispose-with-children releases heap fields when refs → 0.
-    final var meta = WasmRefcount.bitmapOverFields(decl.fields());
-    function.emitI32Const(size);
-    function.emitI32Const(5 /* SAFE_KIND_OBJECT */);
-    function.emitI32Const(meta);
-    function.emitCall(runtime.rcAlloc);
-    final var pointer = function.addLocal(WasmOpcode.TYPE_I32);
-    function.emitLocalSet(pointer);
-
-    final var object = types.object(type);
-    function.emitLocalGet(pointer);
-    function.emitI32Const(object >= 0 ? object : 0);
-    function.emitStore(I32_STORE, 2, 0);
+    final var pointer = WasmEmit.block(function, state, 8 + count * 8, WasmRuntime.KIND_OBJECT);
+    WasmEmit.store(function, pointer, 0, types.object(type));
+    WasmEmit.store(function, pointer, 4, count);
 
     final var fields = types.fields(type);
-    final var declFields = decl.fields();
     for (var index = 0; index < node.fields().size(); index++) {
       function.emitLocalGet(pointer);
       final var field = node.fields().get(index);
-      context.compile(field.value());
+      context.own(field.value());
       var offset = index;
       if (fields != null) {
         final var declared = fields.indexOf(field.field());
@@ -85,69 +50,93 @@ final class WasmObjectCompiler {
           offset = declared;
         }
       }
-      // Retain aliased heap-field values so the struct owns its own ref.
-      // Fresh producers transfer their refs=1 allocation without a retain.
-      if (offset < declFields.size()
-          && WasmRefcount.isHeapType(declFields.get(offset).type().fullName())
-          && !context.isFreshProducer(field.value())) {
-        function.emitCall(runtime.retainTagged);
-      }
       function.emitStore(I64_STORE, 3, 8 + offset * 8);
     }
 
     function.emitLocalGet(pointer);
-    context.tag(WasmRuntime.TAG_OBJECT);
+    WasmEmit.value(function, WasmRuntime.TAG_OBJECT);
     return type;
   }
 
-  SymbolKey access(final WasmFunction function, final FieldAccessNode node) {
-    final var receiverType = context.compile(node.receiver());
-    function.emitCall(runtime.untagPointer);
-    final var offset = resolver.fieldOffset(receiverType, node.field());
+  /**
+   * Read a field. A borrowed receiver keeps its struct alive, so the field is borrowed too. Any
+   * other receiver is released here, after the field has a reference of its own.
+   */
+  SymbolKey access(
+      final WasmFunction function, final FieldAccessNode node, final boolean borrowed) {
+    final var type = context.compile(node.receiver());
+    final var receiver = function.addLocal(WasmOpcode.TYPE_I64);
+    function.emitLocalTee(receiver);
+    WasmEmit.pointer(function);
+    final var offset = resolver.fieldOffset(type, node.field());
     if (offset < 0) {
       throw new CompilerException("Cannot resolve field '" + node.field() + "' on receiver");
     }
     function.emitLoad(I64_LOAD, 3, 8 + offset * 8);
-    return resolver.fieldType(receiverType, node.field());
+    if (!borrowed) {
+      function.emitCall(state.host("safe_keep"));
+      function.emitLocalGet(receiver);
+      function.emitCall(state.host("safe_drop"));
+    }
+    final var known = context.read(node);
+    return known != null
+        ? resolver.unambiguous(known.getFirst())
+        : resolver.fieldType(type, node.field());
   }
 
-  void assignment(final WasmFunction function, final AssignmentNode node) {
-    final var parts = node.parts();
-    context.compile(node.value());
-    final var scratch = function.addLocal(WasmOpcode.TYPE_I64);
-    function.emitLocalSet(scratch);
-
-    final var local = context.local(parts.getFirst());
-    if (local >= 0) {
-      function.emitLocalGet(local);
-    } else {
-      final var global = context.global(parts.getFirst());
-      if (global != null) {
-        function.emitGlobalGet(global);
-      } else {
-        throw new CompilerException("Cannot assign to unknown variable '" + parts.getFirst() + "'");
-      }
+  /**
+   * Make the struct that holds the last of {@code parts} safe to write in place, and every struct
+   * on the way to it.
+   */
+  WasmPlace place(final WasmFunction function, final List<String> parts) {
+    final var root = context.local(parts.getFirst());
+    if (root < 0) {
+      throw new CompilerException("Cannot assign to unknown variable '" + parts.getFirst() + "'");
     }
+    function.emitLocalGet(root);
+    function.emitCall(state.host("safe_own"));
+    function.emitLocalSet(root);
 
-    var type = context.value(parts.getFirst());
-    for (var index = 1; index < parts.size() - 1; index++) {
-      function.emitCall(runtime.untagPointer);
-      final var field = parts.get(index);
-      final var offset = resolver.fieldOffset(type, field);
-      if (offset < 0) {
-        throw new CompilerException("Cannot resolve field '" + field + "'");
-      }
-      function.emitLoad(I64_LOAD, 3, 8 + offset * 8);
-      type = resolver.fieldType(type, field);
+    final var pointer = function.addLocal(WasmOpcode.TYPE_I32);
+    function.emitLocalGet(root);
+    WasmEmit.pointer(function);
+    function.emitLocalSet(pointer);
+    var place = field(pointer, context.value(parts.getFirst()), parts.get(1));
+    for (final var part : parts.subList(2, parts.size())) {
+      own(function, place);
+      final var type = place.type();
+      WasmEmit.pointer(function);
+      function.emitLocalSet(pointer);
+      place = field(pointer, type, part);
     }
+    return place;
+  }
 
-    function.emitCall(runtime.untagPointer);
-    final var field = parts.getLast();
-    final var offset = resolver.fieldOffset(type, field);
-    if (offset < 0) {
-      throw new CompilerException("Cannot resolve field '" + field + "'");
-    }
-    function.emitLocalGet(scratch);
-    function.emitStore(I64_STORE, 3, 8 + offset * 8);
+  private WasmPlace field(final int pointer, final SymbolKey struct, final String name) {
+    final var offset = resolver.fieldOffset(struct, name);
+    if (offset < 0) throw new CompilerException("Cannot resolve field '" + name + "'");
+    return new WasmPlace(pointer, 8 + offset * 8, resolver.fieldType(struct, name));
+  }
+
+  /** Make the value at {@code place} safe to write in place, and leave it on the stack. */
+  void own(final WasmFunction function, final WasmPlace place) {
+    final var value = function.addLocal(WasmOpcode.TYPE_I64);
+    function.emitLocalGet(place.pointer());
+    function.emitLocalGet(place.pointer());
+    function.emitLoad(I64_LOAD, 3, place.offset());
+    function.emitCall(state.host("safe_own"));
+    function.emitLocalTee(value);
+    function.emitStore(I64_STORE, 3, place.offset());
+    function.emitLocalGet(value);
+  }
+
+  /** Store the value in the local {@code value}, dropping the reference it replaces. */
+  void store(final WasmFunction function, final WasmPlace place, final int value) {
+    function.emitLocalGet(place.pointer());
+    function.emitLoad(I64_LOAD, 3, place.offset());
+    function.emitLocalGet(place.pointer());
+    function.emitLocalGet(value);
+    function.emitStore(I64_STORE, 3, place.offset());
+    function.emitCall(state.host("safe_drop"));
   }
 }

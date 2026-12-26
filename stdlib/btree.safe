@@ -4,7 +4,6 @@ import page;
 
 const int ORDER = 64;
 const int META = 0;
-const int MAXDEPTH = 32;
 const int DATASIZE = 4072;
 
 public type BTree {
@@ -53,10 +52,11 @@ public void close(BTree t) {
     binary:close(t.handle);
 }
 
-// Check if key exists
+// Check if a key exists. Its value can be empty.
 public boolean has(BTree t, bytes key) {
-    bytes result = lookup(t, t.root, key);
-    return len(result) > 0;
+    list<int> path = navigate(t, key);
+    Page leaf = page:load(t.handle, path[len(path) - 1]);
+    return present(leaf, page:readint(leaf, 8), key);
 }
 
 // Get value by key
@@ -69,7 +69,7 @@ bytes lookup(BTree t, int number, bytes key) {
     int current = number;
     bytes result = balloc(0);
     boolean done = false;
-    while (!done) bound (MAXDEPTH) {
+    while (!done) bound (t.pages) {
         Page p = page:load(t.handle, current);
         int kind = page:readint(p, 0);
         int entries = page:readint(p, 8);
@@ -96,6 +96,19 @@ bytes leafsearch(Page p, int entries, bytes key) {
         offset = offset + 16 + klen + vlen;
     }
     return result;
+}
+
+// Check if a leaf page has a key
+boolean present(Page p, int entries, bytes key) {
+    int offset = page.HEADER + 8;
+    boolean found = false;
+    for i in 0..(entries - 1) {
+        int klen = page:readint(p, offset);
+        bytes stored = page:readdata(p, offset + 8, klen);
+        found = found || bcompare(stored, key) == 0;
+        offset = offset + 16 + klen + page:readint(p, offset + 8 + klen);
+    }
+    return found;
 }
 
 // Find child page for key in internal node
@@ -220,45 +233,55 @@ Page leafupdate(Page p, int entries, bytes key, bytes value) {
     return result;
 }
 
-// Split a leaf: returns (left, right, median key)
-(Page, Page, bytes) splitleaf(Page p, int entries, int rightnum) {
-    int half = entries / 2;
-    // Build left with first half
-    Page left = page:create(p.number);
-    left = page:writeint(left, 0, page.LEAF);
-    left = page:writeint(left, 8, half);
-    left = page:writeint(left, 16, rightnum);
-    int source = page.HEADER + 8;
-    int destination = page.HEADER + 8;
-    for i in 0..(half - 1) {
-        int klen = page:readint(p, source);
-        bytes stored = page:readdata(p, source + 8, klen);
-        int vlen = page:readint(p, source + 8 + klen);
-        bytes val = page:readdata(p, source + 16 + klen, vlen);
-        left = writeentry(left, destination, stored, val);
-        source = source + 16 + klen + vlen;
-        destination = destination + 16 + klen + vlen;
+// The entries of a leaf with a new one in its place
+list<(bytes, bytes)> leafentries(Page p, int entries, bytes key, bytes value) {
+    const int position = leafposition(p, entries, key);
+    list<(bytes, bytes)> result = [];
+    int offset = page.HEADER + 8;
+    for i in 0..(entries - 1) {
+        const int klen = page:readint(p, offset);
+        const int vlen = page:readint(p, offset + 8 + klen);
+        result = if (i == position) then append(result, (key, value)) else result;
+        result = append(result, (page:readdata(p, offset + 8, klen), page:readdata(p, offset + 16 + klen, vlen)));
+        offset = offset + 16 + klen + vlen;
     }
-    // Median is first key of right half
-    int mklen = page:readint(p, source);
-    bytes median = page:readdata(p, source + 8, mklen);
-    // Build right with second half
-    int remaining = entries - half;
-    Page right = page:create(rightnum);
-    right = page:writeint(right, 0, page.LEAF);
-    right = page:writeint(right, 8, remaining);
-    right = page:writeint(right, 16, page:readint(p, 16));
-    destination = page.HEADER + 8;
-    for i in 0..(remaining - 1) {
-        int klen = page:readint(p, source);
-        bytes stored = page:readdata(p, source + 8, klen);
-        int vlen = page:readint(p, source + 8 + klen);
-        bytes val = page:readdata(p, source + 16 + klen, vlen);
-        right = writeentry(right, destination, stored, val);
-        source = source + 16 + klen + vlen;
-        destination = destination + 16 + klen + vlen;
+    return if (position == entries) then append(result, (key, value)) else result;
+}
+
+// Create a leaf page with the entries from first to last
+Page leafpage(int number, int next, list<(bytes, bytes)> all, int first, int last) {
+    Page result = page:create(number);
+    result = page:writeint(result, 0, page.LEAF);
+    result = page:writeint(result, 8, last - first + 1);
+    result = page:writeint(result, 16, next);
+    int offset = page.HEADER + 8;
+    for i in first..last {
+        const (key, value) = all[i];
+        result = writeentry(result, offset, key, value);
+        offset = offset + 16 + len(key) + len(value);
     }
-    return (left, right, median);
+    return result;
+}
+
+// How many entries belong on the left page, so that both pages have about the same size, or 0 if two
+// pages are too small: a large entry between others can need a page of its own.
+int middle(list<(bytes, bytes)> all) {
+    int total = 0;
+    for entry in all {
+        const (key, value) = entry;
+        total = total + 16 + len(key) + len(value);
+    }
+    int result = 0;
+    int best = DATASIZE + 1;
+    int left = 0;
+    for i in 0..(len(all) - 2) {
+        const (key, value) = all[i];
+        left = left + 16 + len(key) + len(value);
+        const int larger = if (left > total - left) then left else total - left;
+        result = if (larger < best) then i + 1 else result;
+        best = if (larger < best) then larger else best;
+    }
+    return result;
 }
 
 // Find insertion position in internal node
@@ -301,47 +324,57 @@ Page internalinsert(Page p, int entries, bytes key, int child) {
     return result;
 }
 
-// Split internal node: returns (left, right, median)
-(Page, Page, bytes) splitinternal(Page p, int entries, int rightnum) {
-    int half = entries / 2;
-    // Build left
-    Page left = page:create(p.number);
-    left = page:writeint(left, 0, page.INTERNAL);
-    left = page:writeint(left, 8, half);
-    left = page:writeint(left, 16, 0);
-    left = page:writeint(left, page.HEADER + 8, page:readint(p, page.HEADER + 8));
-    int source = page.HEADER + 8 + 8;
-    int destination = page.HEADER + 8 + 8;
-    for i in 0..(half - 1) {
-        int klen = page:readint(p, source);
-        bytes stored = page:readdata(p, source + 8, klen);
-        int child = page:readint(p, source + 8 + klen);
-        left = writesep(left, destination, stored, child);
-        source = source + 16 + klen;
-        destination = destination + 16 + klen;
+// The separators of an internal node with a new one in its place
+list<(bytes, int)> separators(Page p, int entries, bytes key, int child) {
+    const int position = internalposition(p, entries, key);
+    list<(bytes, int)> result = [];
+    int offset = page.HEADER + 8 + 8;
+    for i in 0..(entries - 1) {
+        const int klen = page:readint(p, offset);
+        result = if (i == position) then append(result, (key, child)) else result;
+        result = append(result, (page:readdata(p, offset + 8, klen), page:readint(p, offset + 8 + klen)));
+        offset = offset + 16 + klen;
     }
-    // Median promoted up
-    int mklen = page:readint(p, source);
-    bytes median = page:readdata(p, source + 8, mklen);
-    int medchild = page:readint(p, source + 8 + mklen);
-    source = source + 16 + mklen;
-    // Build right
-    int remaining = entries - half - 1;
-    Page right = page:create(rightnum);
-    right = page:writeint(right, 0, page.INTERNAL);
-    right = page:writeint(right, 8, remaining);
-    right = page:writeint(right, 16, 0);
-    right = page:writeint(right, page.HEADER + 8, medchild);
-    destination = page.HEADER + 8 + 8;
-    for i in 0..(remaining - 1) {
-        int klen = page:readint(p, source);
-        bytes stored = page:readdata(p, source + 8, klen);
-        int child = page:readint(p, source + 8 + klen);
-        right = writesep(right, destination, stored, child);
-        source = source + 16 + klen;
-        destination = destination + 16 + klen;
+    return if (position == entries) then append(result, (key, child)) else result;
+}
+
+// Create an internal page with the separators from first to last
+Page internalpage(int number, int child, list<(bytes, int)> all, int first, int last) {
+    Page result = page:create(number);
+    result = page:writeint(result, 0, page.INTERNAL);
+    result = page:writeint(result, 8, last - first + 1);
+    result = page:writeint(result, 16, 0);
+    result = page:writeint(result, page.HEADER + 8, child);
+    int offset = page.HEADER + 8 + 8;
+    for i in first..last {
+        const (key, next) = all[i];
+        result = writesep(result, offset, key, next);
+        offset = offset + 16 + len(key);
     }
-    return (left, right, median);
+    return result;
+}
+
+// Which separator moves up, so that the pages with those before and after it have about the same size.
+// Both always fit, because the others were on one page before the new one came.
+int median(list<(bytes, int)> all) {
+    int total = 0;
+    for separator in all {
+        const (key, child) = separator;
+        total = total + 16 + len(key);
+    }
+    int result = 0;
+    int best = 2 * DATASIZE;
+    int left = 0;
+    for i in 0..(len(all) - 1) {
+        const (key, child) = all[i];
+        const int size = 16 + len(key);
+        const int right = total - left - size;
+        const int larger = if (left > right) then left else right;
+        result = if (larger < best) then i else result;
+        best = if (larger < best) then larger else best;
+        left = left + size;
+    }
+    return result;
 }
 
 // Build path from root to leaf
@@ -349,7 +382,7 @@ list<int> navigate(BTree t, bytes key) {
     list<int> path = [t.root];
     int current = t.root;
     boolean done = false;
-    while (!done) bound (MAXDEPTH) {
+    while (!done) bound (t.pages) {
         Page p = page:load(t.handle, current);
         int kind = page:readint(p, 0);
         int entries = page:readint(p, 8);
@@ -376,19 +409,22 @@ boolean internalfit(int entries, int current, bytes key) {
 // existing entry before retrying. The runtime decreases check enforces this.
 public BTree put(BTree t, bytes key, bytes value)
 decreases(t.count) {
+    // An internal page needs room for the key and 24 bytes.
+    const int size = len(key) + (if (len(value) < 8) then 8 else len(value));
+    assert 16 + size <= DATASIZE, "btree: a key with its value can have at most " + str(DATASIZE - 16) + " bytes, and the key alone " + str(DATASIZE - 24);
     list<int> path = navigate(t, key);
     int depth = len(path);
     int leafnum = path[depth - 1];
     Page leaf = page:load(t.handle, leafnum);
     int entries = page:readint(leaf, 8);
-    boolean existing = len(leafsearch(leaf, entries, key)) > 0;
+    boolean existing = present(leaf, entries, key);
     // Check if entry fits before inserting
     int dataused = used(leaf, entries);
     int needed = if (existing) then 0 else 16 + len(key) + len(value);
     boolean fits = dataused + needed <= DATASIZE;
     return if (existing) then putupdated(t, leaf, entries, key, value)
         else if (fits) then putinsert(t, leaf, entries, key, value)
-        else putsplitfirst(t, path, leaf, entries, key, value);
+        else putsplit(t, path, leaf, entries, key, value);
 }
 
 // Update existing key — check if new value fits, else remove+reinsert via split path
@@ -462,24 +498,28 @@ BTree putinsert(BTree t, Page leaf, int entries, bytes key, bytes value) {
     return BTree { handle: t.handle, root: t.root, count: t.count + 1, pages: t.pages };
 }
 
-// Split leaf first, then insert into correct half
-BTree putsplitfirst(BTree t, list<int> path, Page leaf, int entries, bytes key, bytes value) {
-    int depth = len(path);
-    int rightnum = t.pages;
-    (Page, Page, bytes) parts = splitleaf(leaf, entries, rightnum);
-    const (leftpage, rightpage, median) = parts;
-    // Insert into left or right based on key vs median
-    boolean goleft = bcompare(key, median) < 0;
-    int leftentries = page:readint(leftpage, 8);
-    int rightentries = page:readint(rightpage, 8);
-    Page finalleft = if (goleft) then leafinsert(leftpage, leftentries, key, value) else leftpage;
-    Page finalright = if (!goleft) then leafinsert(rightpage, rightentries, key, value) else rightpage;
-    storenow(t.handle, finalleft);
-    storenow(t.handle, finalright);
-    int pagecount = t.pages + 1;
-    int newcount = t.count + 1;
-    // Propagate split upward
-    return propagate(t, path, depth, median, rightnum, pagecount, newcount);
+// Divide the entries of a full leaf and a new one between two or three pages
+BTree putsplit(BTree t, list<int> path, Page leaf, int entries, bytes key, bytes value) {
+    const list<(bytes, bytes)> all = leafentries(leaf, entries, key, value);
+    const int last = len(all) - 1;
+    const int next = page:readint(leaf, 16);
+    const int half = middle(all);
+    // With three pages, the new entry gets the second one.
+    const int first = if (half > 0) then half else leafposition(leaf, entries, key);
+    const (up, rest) = all[first];
+    storenow(t.handle, leafpage(leaf.number, t.pages, all, 0, first - 1));
+    storenow(t.handle, if (half > 0) then leafpage(t.pages, next, all, first, last)
+        else leafpage(t.pages, t.pages + 1, all, first, first));
+    const BTree split = propagate(t, path, len(path), up, t.pages, t.pages + (if (half > 0) then 1 else 2), t.count + 1);
+    return if (half > 0) then split else putthird(split, all, first + 1, last, t.pages + 1, next, key);
+}
+
+// Store the entries after a large new one on the page after it
+BTree putthird(BTree t, list<(bytes, bytes)> all, int first, int last, int number, int next, bytes key) {
+    const (up, rest) = all[first];
+    storenow(t.handle, leafpage(number, next, all, first, last));
+    const list<int> path = navigate(t, key);
+    return propagate(t, path, len(path), up, number, t.pages, t.count);
 }
 
 // Propagate a split upward through internal nodes
@@ -490,7 +530,7 @@ BTree propagate(BTree t, list<int> path, int depth, bytes median, int rightnum, 
     int level = depth - 2;
     int rootpage = t.root;
     int pages = pagecount;
-    while (splitting && level >= 0) bound (MAXDEPTH) {
+    while (splitting && level >= 0) bound (t.pages) {
         int parentnum = path[level];
         Page parent = page:load(t.handle, parentnum);
         int pentries = page:readint(parent, 8);
@@ -499,8 +539,7 @@ BTree propagate(BTree t, list<int> path, int depth, bytes median, int rightnum, 
         // If fits, insert and stop
         parent = if (fits) then internalinsert(parent, pentries, splitkey, splitchild) else parent;
         splitting = if (fits) then false else splitting;
-        // If doesn't fit, split internal — need to insert into a temp bigger buffer first
-        // We split the existing page and insert into the correct half
+        // If it does not fit, divide the separators between two pages
         splitkey = if (!fits) then splitinternalup(t.handle, parent, pentries, splitkey, splitchild, pages) else splitkey;
         splitchild = if (!fits) then pages else splitchild;
         pages = if (!fits) then pages + 1 else pages;
@@ -512,22 +551,15 @@ BTree propagate(BTree t, list<int> path, int depth, bytes median, int rightnum, 
     return BTree { handle: t.handle, root: rootpage, count: newcount, pages: pages };
 }
 
-// Split an internal node and insert separator into correct half
-// Returns the promoted median key. Stores both halves to disk.
-bytes splitinternalup(int handle, Page p, int entries, bytes key, int child, int pagecount) {
-    int rightnum = pagecount;
-    // Split existing page (without the new separator)
-    (Page, Page, bytes) parts = splitinternal(p, entries, rightnum);
-    const (left, right, median) = parts;
-    // Insert new separator into left or right half
-    boolean goleft = bcompare(key, median) < 0;
-    int leftentries = page:readint(left, 8);
-    int rightentries = page:readint(right, 8);
-    Page finalleft = if (goleft) then internalinsert(left, leftentries, key, child) else left;
-    Page finalright = if (!goleft) then internalinsert(right, rightentries, key, child) else right;
-    storenow(handle, finalleft);
-    storenow(handle, finalright);
-    return median;
+// Divide the separators of a full internal page and a new one between two pages, and store both.
+// Returns the key that moves up.
+bytes splitinternalup(int handle, Page p, int entries, bytes key, int child, int rightnum) {
+    const list<(bytes, int)> all = separators(p, entries, key, child);
+    const int half = median(all);
+    const (up, next) = all[half];
+    storenow(handle, internalpage(p.number, page:readint(p, page.HEADER + 8), all, 0, half - 1));
+    storenow(handle, internalpage(rightnum, next, all, half + 1, len(all) - 1));
+    return up;
 }
 
 // Create new root page, return its page number
@@ -549,7 +581,7 @@ public BTree remove(BTree t, bytes key) {
     int leafnum = path[len(path) - 1];
     Page leaf = page:load(t.handle, leafnum);
     int entries = page:readint(leaf, 8);
-    boolean found = len(leafsearch(leaf, entries, key)) > 0;
+    boolean found = present(leaf, entries, key);
     return if (found) then removeentry(t, leaf, entries, key) else t;
 }
 
@@ -566,7 +598,7 @@ public list<(bytes, bytes)> scan(BTree t, bytes start, bytes end, int limit) {
     int leafnum = path[len(path) - 1];
     int found = 0;
     boolean done = false;
-    while (!done && leafnum > 0) bound (1000) {
+    while (!done && leafnum > 0) bound (t.pages) {
         Page p = page:load(t.handle, leafnum);
         int entries = page:readint(p, 8);
         int offset = page.HEADER + 8;

@@ -1,0 +1,20 @@
+program regex_groups;
+import io;
+import strings;
+
+io:println(strings:replaceall("ab-cd", "([a-z])([a-z])", "$2$1"));
+io:println(strings:replaceall("k=v", "((k)=(v))", "$3$2$1$0"));
+io:println(strings:replaceall("ab", "(a)", "\\$1x$0"));
+io:println(strings:replaceall("ab", "(a)", "$12"));
+io:println(strings:replaceall("ab", "(a)", "a\\\\b"));
+io:println(strings:replaceall("abcdefghijkl", "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)", "$12$11$1"));
+io:println(strings:replaceall("a(b", "[(](b)", "<$1>"));
+io:println(strings:replaceall("a(b", "\\((b)", "<$1>"));
+io:println(strings:replaceall("x12y345", "([0-9]+)", "<$1>"));
+io:println(strings:replaceall("aab", "(a*)(b)", "$2$1"));
+io:println(strings:replaceall("ab", "x*", "$0-"));
+io:println(strings:replaceall("abxc", "x*", "-"));
+io:println(strings:replaceall("aaa", "^a", "x"));
+io:println(strings:replaceall("aaa", "z", "$9"));
+io:println(strings:findall("aaa", "^a"));
+io:println(strings:replaceall("", "(a)", "$1"));

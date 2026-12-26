@@ -168,8 +168,8 @@ public class Decompiler {
           }
         case MATCH_ENUM:
           {
-            final var offset = signed(bytecode, pos + 3);
-            final var target = pos + 1 + 4 + offset;
+            final var offset = signed(bytecode, pos + 5);
+            final var target = pos + 1 + 6 + offset;
             targets.add(target);
             break;
           }
@@ -295,7 +295,6 @@ public class Decompiler {
             break;
           }
         case GET_FIELD:
-        case SET_FIELD:
           {
             final var index = unsigned(bytecode, pos);
             pos += 2;
@@ -323,15 +322,24 @@ public class Decompiler {
           }
         case MATCH_ENUM:
           {
+            final var index = unsigned(bytecode, pos);
+            pos += 2;
             final var variant = unsigned(bytecode, pos);
             pos += 2;
             final var offset = signed(bytecode, pos);
             pos += 2;
-            final var target = start + 1 + 4 + offset;
-            builder.append(" ").append(variant).append(" L").append(target);
+            final var target = start + 1 + 6 + offset;
+            builder
+                .append(" ")
+                .append(index)
+                .append(" ")
+                .append(variant)
+                .append(" L")
+                .append(target);
             break;
           }
         case ENUM_DATA:
+        case SET_PATH:
           {
             final var index = bytecode[pos++] & 0xFF;
             builder.append(" ").append(index);
@@ -387,18 +395,6 @@ public class Decompiler {
           {
             final var arity = bytecode[pos++] & 0xFF;
             builder.append(" ").append(arity);
-            break;
-          }
-        case TAIL_CALL:
-          {
-            final var index = unsigned(bytecode, pos);
-            pos += 2;
-            final var arity = bytecode[pos++] & 0xFF;
-            builder.append(" ").append(index).append(" ").append(arity);
-            final var name = module.pool().getString(index);
-            if (name != null) {
-              builder.append("  ; ").append(name);
-            }
             break;
           }
         default:

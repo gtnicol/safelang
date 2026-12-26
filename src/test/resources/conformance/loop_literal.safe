@@ -1,0 +1,14 @@
+program loop_literal;
+import io;
+type Point { int x; list<int> items; }
+type Line { Point start; }
+Point p = Point { x: 1, items: [5] };
+for q in [Point { x: 2, items: [6, 7] }, p] {
+  q.items[0] = q.x;
+  io:println(q.x);
+  io:println(q.items);
+}
+for q in [p] { io:println(q.x + p.x); }
+for l in [Line { start: p }] { io:println(l.start.x + l.start.items[0]); }
+for row in [[p], [p, p]] { for q in row { io:println(q.x); } }
+io:println(p);

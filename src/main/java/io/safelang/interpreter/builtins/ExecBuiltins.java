@@ -1,6 +1,7 @@
 package io.safelang.interpreter.builtins;
 
 import io.safelang.runtime.BuiltinExecutors;
+import io.safelang.runtime.Limits;
 import io.safelang.runtime.SAFEValue;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -17,15 +18,15 @@ import java.util.concurrent.TimeUnit;
  * existing {@link SystemBuiltins}, which holds the {@code std}/{@code env} primitives. Commands run
  * as an argument list with no shell interpretation, so there is no injection surface.
  *
- * <p>Hardened against runaway children: each run is bounded by {@link #TIMEOUT_SECONDS} of wall
- * clock and {@link #MAX_CAPTURE} bytes of captured output per stream — a child that hangs or floods
- * is killed and the call returns {@code Err}. The two limits are package-private and non-final so
- * tests can shrink them; production keeps the documented defaults.
+ * <p>Hardened against runaway children: each run is bounded by {@link Limits#execTimeout} of wall
+ * clock and {@link Limits#execOutput} bytes of captured output per stream — a child that hangs or
+ * floods is killed with its own children and the call returns {@code Err}. The call ends with the
+ * command, even if a background child still holds its output. The input of a child is empty.
  */
 public final class ExecBuiltins {
 
-  static long TIMEOUT_SECONDS = 30;
-  static int MAX_CAPTURE = 16 * 1024 * 1024; // 16 MiB per stream
+  /** How long a stream may stay silent after the end of the command before it is given up. */
+  private static final long GRACE_MILLIS = 1000;
 
   private ExecBuiltins() {}
 
@@ -46,26 +47,30 @@ public final class ExecBuiltins {
     if (!policy.execAllowed(argv.getFirst())) {
       return err("command not allowed: " + argv.getFirst());
     }
+    final var limits = Limits.current();
+    final var timeout = limits.execTimeout().toSeconds();
     Process process = null;
     try {
       final var builder = new ProcessBuilder(argv);
       if (policy.scrubEnv()) {
         builder.environment().clear();
       }
+      final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeout);
       process = builder.start();
+      process.getOutputStream().close();
       // Drain stdout and stderr concurrently so a large stream on one cannot deadlock the other.
-      final var out = new BoundedSink(MAX_CAPTURE);
-      final var err = new BoundedSink(MAX_CAPTURE);
+      final var out = new BoundedSink(limits.execOutput());
+      final var err = new BoundedSink(limits.execOutput());
       final var pumpOut = pump(process.getInputStream(), out, process);
       final var pumpErr = pump(process.getErrorStream(), err, process);
-      if (!process.waitFor(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-        process.destroyForcibly();
-        return err("command timed out after " + TIMEOUT_SECONDS + "s");
+      if (!process.waitFor(timeout, TimeUnit.SECONDS)) {
+        stop(process);
+        return err("command timed out after " + timeout + "s");
       }
-      pumpOut.join();
-      pumpErr.join();
+      finish(pumpOut, out, deadline);
+      finish(pumpErr, err, deadline);
       if (out.overflowed() || err.overflowed()) {
-        return err("command output exceeds " + MAX_CAPTURE + " bytes");
+        return err("command output exceeds " + limits.execOutput() + " bytes");
       }
       if (out.failed() || err.failed()) {
         return err("error reading command output");
@@ -75,10 +80,32 @@ public final class ExecBuiltins {
       return err("Cannot run command: " + exception.getMessage());
     } catch (final InterruptedException exception) {
       if (process != null) {
-        process.destroyForcibly();
+        stop(process);
       }
       Thread.currentThread().interrupt();
       return err("Interrupted while running command");
+    }
+  }
+
+  /** Kill the process and its children. They can only be found while the process exists. */
+  private static void stop(final Process process) {
+    final var children = process.descendants().toList();
+    process.destroyForcibly();
+    children.forEach(ProcessHandle::destroyForcibly);
+  }
+
+  /**
+   * Wait until the output of a command that has ended is read. A background child can hold the
+   * stream open for as long as it runs, so give up when nothing more arrives.
+   */
+  private static void finish(final Thread pump, final BoundedSink sink, final long deadline)
+      throws InterruptedException {
+    var size = -1;
+    while (pump.isAlive() && size != sink.size()) {
+      final var remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+      if (remaining <= 0) return;
+      size = sink.size();
+      pump.join(Math.min(GRACE_MILLIS, remaining));
     }
   }
 
@@ -97,7 +124,7 @@ public final class ExecBuiltins {
                 int read;
                 while ((read = source.read(buffer)) != -1) {
                   if (!sink.write(buffer, read)) {
-                    process.destroyForcibly(); // capped — stop the flooding child now
+                    stop(process); // capped — stop the flooding child now
                     break;
                   }
                 }
@@ -128,6 +155,10 @@ public final class ExecBuiltins {
       }
       buffer.write(data, 0, length);
       return true;
+    }
+
+    synchronized int size() {
+      return buffer.size();
     }
 
     void markFailed() {

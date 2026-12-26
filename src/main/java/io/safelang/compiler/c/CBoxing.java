@@ -12,16 +12,18 @@ package io.safelang.compiler.c;
  *   bytes / list / map / set / struct → .ptr_val
  * </pre>
  *
- * <p>User-defined structs are heap-allocated on wrap (via {@code safe_heap_struct}) and
- * dereferenced on unwrap. Lists/maps/sets are stored as opaque pointers; the unwrap cast reapplies
- * the SAFE-to-C type translation.
+ * <p>Structs, tuples, enums and generic values are stored behind a pointer to a counted block.
+ * Lists/maps/sets are stored as opaque pointers; the unwrap cast reapplies the SAFE-to-C type
+ * translation.
  */
 final class CBoxing {
 
   private final CBoxingContext context;
+  private final COwnership ownership;
 
-  CBoxing(final CBoxingContext context) {
+  CBoxing(final CBoxingContext context, final COwnership ownership) {
     this.context = context;
+    this.ownership = ownership;
   }
 
   /**
@@ -56,10 +58,8 @@ final class CBoxing {
     if (type.startsWith("list") || type.startsWith("map") || type.startsWith("set")) {
       return "(SAFEValue){.ptr_val = " + code + "}";
     }
-    final var mapped = context.translate(type);
-    final var structs = context.structs();
-    if (structs.containsKey(type) || structs.containsKey(mapped)) {
-      return "(SAFEValue){.ptr_val = safe_heap_struct(&(" + code + "), sizeof(" + mapped + "))}";
+    if (ownership.isBoxed(type) || context.isHeap(type)) {
+      return "(SAFEValue){.ptr_val = " + ownership.pack(code, type) + "}";
     }
     return "(SAFEValue){.int_val = " + code + "}";
   }
@@ -68,10 +68,8 @@ final class CBoxing {
     if (type.startsWith("list") || type.startsWith("map") || type.startsWith("set")) {
       return "(" + context.translate(type) + ")" + code + ".ptr_val";
     }
-    final var mapped = context.translate(type);
-    final var structs = context.structs();
-    if (structs.containsKey(type) || structs.containsKey(mapped)) {
-      return "(*(" + mapped + "*)" + code + ".ptr_val)";
+    if (ownership.isBoxed(type) || context.isHeap(type)) {
+      return ownership.unpack(code + ".ptr_val", type);
     }
     return code + ".int_val";
   }

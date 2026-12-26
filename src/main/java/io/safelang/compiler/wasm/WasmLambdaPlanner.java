@@ -46,7 +46,7 @@ final class WasmLambdaPlanner {
     // that resolve as a wasm local or global in the surrounding context are captured here.
     final var free =
         io.safelang.ast.FreeVariables.of(
-            node, name -> hooks.local(name) >= 0 || hooks.global(name), false);
+            node, name -> hooks.local(name) >= 0 || hooks.global(name), hooks::closure);
 
     final var name = "__lambda_" + state.lambdaCounter++;
     final var signature = new int[1 + node.parameters().size()];

@@ -1,14 +1,19 @@
 package io.safelang.bytecode;
 
 import io.safelang.SAFEException;
+import io.safelang.interpreter.ExitException;
 import io.safelang.runtime.BinaryFileHandle;
 import io.safelang.runtime.BuiltinExecutors;
 import io.safelang.runtime.BuiltinFunction;
 import io.safelang.runtime.BuiltinRegistry;
 import io.safelang.runtime.FileHandle;
+import io.safelang.runtime.HostPolicy;
+import io.safelang.runtime.Limits;
 import io.safelang.runtime.Measures;
 import io.safelang.runtime.RangeSemantics;
 import io.safelang.runtime.SAFEValue;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
@@ -22,14 +27,14 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.Scanner;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** Stack-based virtual machine for executing SAFE bytecode. */
 public class BytecodeVM {
 
-  private static final int MAX_DEPTH = 1000;
+  private static final int MAX_STACK = 1_000_000;
   private static final int CONTRACT_SENTINEL = -2;
+  private final Limits limits;
   private final BytecodeModule module;
   private final ConstantPool pool;
   private final Deque<SAFEValue> stack;
@@ -45,6 +50,7 @@ public class BytecodeVM {
   private final Map<String, Deque<Long>> measures = new HashMap<>();
   private final BuiltinExecutors builtins = new BuiltinExecutors();
   private final Map<String, Integer> lookup = new HashMap<>();
+  private final Map<String, EnumInfo> enums = new HashMap<>();
   private byte[] obligation; // non-null when executing a contract chunk
   private byte[] bytecode; // bytecode currently executing
   private int pc; // program counter
@@ -57,7 +63,7 @@ public class BytecodeVM {
   }
 
   public BytecodeVM(final BytecodeModule module, final List<String> arguments) {
-    this(module, arguments, io.safelang.runtime.HostPolicy.trusted());
+    this(module, arguments, HostPolicy.sandbox());
   }
 
   public BytecodeVM(
@@ -71,6 +77,7 @@ public class BytecodeVM {
       final BytecodeModule module,
       final List<String> arguments,
       final io.safelang.runtime.HostPolicy policy) {
+    this.limits = policy.limits();
     this.module = module;
     this.pool = module.pool();
     this.stack = new ArrayDeque<>();
@@ -84,19 +91,14 @@ public class BytecodeVM {
     this.streams = new HashMap<>();
     this.halted = false;
 
-    // Register system globals, skipping any whose capability this policy did not grant (the
-    // host-dependent OS/ARCH/OS_VERSION/PLATFORM require ENVIRONMENT), matching the interpreter.
-    BuiltinRegistry.variables()
-        .forEach(
-            (name, value) -> {
-              final var capability = BuiltinRegistry.variableCapability(name);
-              if (capability == null || policy.capabilities().granted(capability)) {
-                globals.put(name, value);
-              }
-            });
+    // Register the system globals this policy permits, matching the interpreter.
+    globals.putAll(BuiltinRegistry.variables(policy));
+    // A variable that the program declares never shows the host value, not even before it is set.
+    for (final var global : module.globals()) globals.remove(global.name());
 
     // Register unit enum variants as globals
     for (final var info : module.enums()) {
+      enums.put(info.name(), info);
       for (int i = 0; i < info.variants().size(); i++) {
         final var variant = info.variants().get(i);
         if (!variant.hasFields()) {
@@ -110,12 +112,12 @@ public class BytecodeVM {
     // The () -> output supplier lets test runners install a capture writer
     // via setOutput() instead of rebinding System.out globally.
     final var counter = new AtomicInteger(0);
-    final var scanner = new Scanner(System.in, StandardCharsets.UTF_8);
+    final var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
     final Random[] random = {new Random()};
     io.safelang.interpreter.builtins.BuiltinRegistration.registerAll(
         builtins,
         () -> output,
-        scanner,
+        input,
         random,
         handles,
         binaries,
@@ -145,6 +147,14 @@ public class BytecodeVM {
 
   /** Execute the loaded bytecode module. */
   public void execute() {
+    limits.run(
+        () -> {
+          start();
+          return null;
+        });
+  }
+
+  private void start() {
     bytecode = module.main();
     pc = 0;
     active = -1;
@@ -158,6 +168,12 @@ public class BytecodeVM {
       while (!halted && pc < bytecode.length) {
         step();
       }
+    } catch (final SAFEException | ExitException exception) {
+      throw exception;
+    } catch (final StackOverflowError error) {
+      throw new BytecodeException("A value is nested too deeply", error);
+    } catch (final RuntimeException exception) {
+      throw new BytecodeException(exception.getMessage(), exception);
     } finally {
       cleanup();
     }
@@ -176,15 +192,24 @@ public class BytecodeVM {
   private void pushClosureFrame(
       final SAFEValue.FunctionValue functionValue, final SAFEValue[] args) {
     final var closure = functionValue.asClosure();
-    reject(closure.name(), args);
+    reject(label(closure.name()), args);
     final var position = lookup.getOrDefault(closure.name(), -1);
     if (position < 0) {
       throw new BytecodeException("Unknown closure target: " + closure.name());
     }
     final var info = module.function(position);
-    if (frames.size() >= MAX_DEPTH) {
-      throw new BytecodeException("Stack overflow: maximum call depth exceeded");
+    if (args.length != info.parameters()) {
+      final var noun = info.parameters() == 1 ? " argument" : " arguments";
+      throw new BytecodeException(
+          "Function '"
+              + label(info.name())
+              + "' takes "
+              + info.parameters()
+              + noun
+              + " but gets "
+              + args.length);
     }
+    enter(label(info.name()));
     // The frame records the caller's pc/active so RETURN restores them.
     frames.add(new CallFrame(info.name(), pc, active, info.locals()));
     final var frame = frames.getLast();
@@ -218,16 +243,29 @@ public class BytecodeVM {
     final var savedBytecode = bytecode;
     final var savedPc = pc;
     final var savedActive = active;
-    pushClosureFrame(functionValue, args);
-    final var depth = frames.size();
-    while (frames.size() >= depth && !halted) {
-      step();
+    final var savedObligation = obligation;
+    final var values = stack.size();
+    final var calls = frames.size();
+    final var sizes = Measures.sizes(measures);
+    try {
+      pushClosureFrame(functionValue, args);
+      final var depth = frames.size();
+      while (frames.size() >= depth && !halted) {
+        step();
+      }
+      return pop();
+    } catch (final RuntimeException error) {
+      // The caller can go on after an error, so nothing of the calls may remain.
+      while (frames.size() > calls) frames.removeLast();
+      while (stack.size() > values) stack.pop();
+      Measures.restore(measures, sizes);
+      obligation = savedObligation;
+      throw error;
+    } finally {
+      bytecode = savedBytecode;
+      pc = savedPc;
+      active = savedActive;
     }
-    final var result = pop();
-    bytecode = savedBytecode;
-    pc = savedPc;
-    active = savedActive;
-    return result;
   }
 
   private void step() {
@@ -296,7 +334,7 @@ public class BytecodeVM {
       case STORE_LOCAL:
         {
           final var slot = readShort();
-          frame().setLocal(slot, pop().copy());
+          frame().setLocal(slot, pop());
           break;
         }
       case LOAD_GLOBAL:
@@ -318,7 +356,7 @@ public class BytecodeVM {
           if (constants.getOrDefault(name, false)) {
             throw new BytecodeException("Cannot assign to const variable: " + name);
           }
-          globals.put(name, value.copy());
+          globals.put(name, value);
           // Mark as const after first store (initialization) if declared const
           for (final var global : module.globals()) {
             if (global.name().equals(name) && global.isConst()) {
@@ -478,7 +516,8 @@ public class BytecodeVM {
           if (target != null) {
             call(target, argc);
           } else {
-            final var executor = builtins.get(name);
+            // A leading $ marks a builtin that a function of the program would hide.
+            final var executor = builtins.get(name.startsWith("$") ? name.substring(1) : name);
             if (executor != null) {
               builtin(name, executor, argc);
             } else {
@@ -532,19 +571,6 @@ public class BytecodeVM {
           push(value);
           break;
         }
-      case SET_FIELD:
-        {
-          final var index = readShort();
-          final var field = pool.getString(index);
-          final var value = pop();
-          final var obj = pop();
-          if (!obj.isObject()) {
-            throw new BytecodeException("Cannot set field on non-object");
-          }
-          obj.setField(field, value);
-          push(value);
-          break;
-        }
 
         // Collections
       case NEW_LIST:
@@ -580,38 +606,18 @@ public class BytecodeVM {
       case GET_INDEX:
         {
           final var index = pop();
-          final var container = pop();
-          switch (container) {
-            case SAFEValue.ListValue list -> push(list.element((int) index.asInt()));
-            case SAFEValue.TupleValue(List<SAFEValue> elements) -> {
-              final var position = (int) index.asInt();
-              if (position < 0 || position >= elements.size()) {
-                throw new BytecodeException("Tuple index out of bounds: " + position);
-              }
-              push(elements.get(position));
-            }
-            case SAFEValue.MapValue map -> push(map.entry(index));
-            case SAFEValue.StringValue(String s) -> {
-              final var position = (int) index.asInt();
-              if (position < 0 || position >= s.length()) {
-                throw new BytecodeException("String index out of bounds: " + position);
-              }
-              push(SAFEValue.ofString(String.valueOf(s.charAt(position))));
-            }
-            default -> throw new BytecodeException("Cannot index into " + container.type());
-          }
+          push(SAFEValue.index(pop(), index));
           break;
         }
-      case SET_INDEX:
+      case SET_PATH:
         {
+          final var steps = new SAFEValue[readByte()];
+          final var root = pop();
           final var value = pop();
-          final var index = pop();
-          final var container = pop();
-          switch (container) {
-            case SAFEValue.ListValue list -> list.setElement((int) index.asInt(), value);
-            case SAFEValue.MapValue map -> map.setEntry(index, value);
-            default -> throw new BytecodeException("Cannot index-assign into " + container.type());
+          for (int i = steps.length - 1; i >= 0; i--) {
+            steps[i] = pop();
           }
+          push(SAFEValue.write(root, Arrays.asList(steps), value));
           break;
         }
 
@@ -634,19 +640,17 @@ public class BytecodeVM {
         }
       case MATCH_ENUM:
         {
+          final var wanted = module.enumeration(readShort());
           final var variant = readShort();
           final var offset = readSignedShort();
           final var top = pop(); // the DUPed enum value
-          if (top instanceof SAFEValue.EnumValue enumValue) {
-            // Find which enum this belongs to and check variant index
-            final var name = enumValue.variant();
-            final var enumeration = module.variant(name);
-            if (enumeration != null && enumeration.getVariantIndex(name) == variant) {
-              // Match! Push it back (the original is still on stack)
-              // Actually, the DUP was already consumed. The original subject
-              // is still deeper in the stack (from visitCaseExpression).
-              break; // continue to extract bindings
-            }
+          if (top instanceof SAFEValue.EnumValue value) {
+            // Several enums can have a variant with this name. The module does not know all enums
+            // of the builtins.
+            final var type = value.enumType();
+            final var own = type.equals(wanted.name()) || !enums.containsKey(type);
+            // The original subject is still deeper in the stack.
+            if (own && wanted.getVariantIndex(value.variant()) == variant) break;
           }
           // No match — jump
           pc += offset;
@@ -696,15 +700,11 @@ public class BytecodeVM {
           final List<SAFEValue> items =
               switch (iterable) {
                 case SAFEValue.ListValue list -> list.asList();
-                case SAFEValue.StringValue(String chars) -> {
-                  final var result = new ArrayList<SAFEValue>(chars.length());
-                  for (int i = 0; i < chars.length(); i++) {
-                    result.add(SAFEValue.ofString(String.valueOf(chars.charAt(i))));
-                  }
-                  yield result;
-                }
+                case SAFEValue.StringValue text -> text.characters();
                 case SAFEValue.SetValue set -> new ArrayList<>(set.asSet());
                 case SAFEValue.MapValue map -> new ArrayList<>(map.asMap().keySet());
+                case SAFEValue.IntValue number -> rounds(number.asInt());
+                case SAFEValue.UintValue number -> rounds(number.asInt());
                 default ->
                     throw new BytecodeException(
                         "Cannot iterate over non-list/non-string/non-set/non-map");
@@ -763,8 +763,8 @@ public class BytecodeVM {
                 case SAFEValue.MapValue map ->
                     SAFEValue.ofBoolean(map.asMap().containsKey(element));
                 case SAFEValue.SetValue set -> SAFEValue.ofBoolean(set.asSet().contains(element));
-                case SAFEValue.StringValue(String s) ->
-                    SAFEValue.ofBoolean(s.contains(element.asString()));
+                case SAFEValue.StringValue text ->
+                    SAFEValue.ofBoolean(text.value().contains(element.asString()));
                 default -> throw new BytecodeException("'in' requires list, map, set, or string");
               });
           break;
@@ -793,7 +793,7 @@ public class BytecodeVM {
           if (captures > 0) {
             captured = new SAFEValue[captures];
             for (int i = captures - 1; i >= 0; i--) {
-              captured[i] = pop().copy();
+              captured[i] = pop();
             }
           }
           push(
@@ -922,45 +922,20 @@ public class BytecodeVM {
           break;
         }
 
-        // Tail call optimization
-      case TAIL_CALL:
-        {
-          final var index = readShort();
-          final var argc = readByte();
-          final var name = pool.getString(index);
-          final var target = lookup.get(name);
-          if (target == null) {
-            throw new BytecodeException("Undefined function for tail call: " + name);
-          }
-          final var function = module.function(target);
-          // Collect arguments
-          final var args = new SAFEValue[argc];
-          for (int i = argc - 1; i >= 0; i--) {
-            args[i] = pop();
-          }
-          reject(function.name(), args);
-          // Reuse current frame - reset locals with new args
-          final var current = frame();
-          for (int i = 0; i < current.locals(); i++) {
-            current.setLocal(i, SAFEValue.ofVoid());
-          }
-          for (int i = 0; i < argc; i++) {
-            current.setLocal(i, args[i]);
-          }
-          requires(function);
-          // Pop previous decreases entry before pushing new one to prevent leak
-          measure(function);
-          decreases(function);
-          // Jump back to start of function
-          bytecode = function.bytecode();
-          pc = 0;
-          active = target;
-          break;
-        }
-
       default:
         throw new BytecodeException("Unimplemented opcode: " + op.mnemonic());
     }
+  }
+
+  /** The rounds of a {@code while} loop with the bound {@code count}, without memory for each. */
+  private static List<SAFEValue> rounds(final long count) {
+    if (count < 0)
+      throw new BytecodeException("While loop bound must be non-negative, got " + count);
+    if (count > SAFEValue.MAX_WHILE_BOUND) {
+      throw new BytecodeException(
+          "While loop bound " + count + " exceeds the maximum of " + SAFEValue.MAX_WHILE_BOUND);
+    }
+    return Collections.nCopies((int) count, SAFEValue.ofVoid());
   }
 
   private void call(final int index, final int argc) {
@@ -972,7 +947,7 @@ public class BytecodeVM {
       args[i] = pop();
     }
 
-    reject(function.name(), args);
+    reject(label(function.name()), args);
 
     // Push call frame
     final var frame =
@@ -987,9 +962,7 @@ public class BytecodeVM {
       frame.setLocal(i, args[i]);
     }
 
-    if (frames.size() >= MAX_DEPTH) {
-      throw new BytecodeException("Maximum recursion depth exceeded (" + MAX_DEPTH + ")");
-    }
+    enter(label(function.name()));
 
     frames.add(frame);
 
@@ -1022,8 +995,23 @@ public class BytecodeVM {
     try {
       final var result = executor.execute(args);
       push(result != null ? result : SAFEValue.ofVoid());
+    } catch (final ExitException exit) {
+      throw exit;
     } catch (final RuntimeException error) {
-      throw new BytecodeException(name + "(): " + error.getMessage());
+      throw new BytecodeException(error.getMessage(), error);
+    }
+  }
+
+  /** The name of a function in messages. */
+  private static String label(final String name) {
+    return name.startsWith("__lambda_") ? "lambda" : name.replace('$', ':');
+  }
+
+  private void enter(final String name) {
+    // One frame belongs to the main code.
+    if (frames.size() > limits.depth()) {
+      throw new BytecodeException(
+          "Maximum call depth exceeded (" + limits.depth() + ") in: " + name);
     }
   }
 
@@ -1068,18 +1056,24 @@ public class BytecodeVM {
   private void requires(final FunctionDefinition function) {
     if (!function.hasRequires()) return;
     final var result = execute(function.requires(), function.name());
+    // The code of the contract also fills in the default arguments.
+    for (int i = 0; i < function.parameters(); i++) {
+      reject(label(function.name()), new SAFEValue[] {frame().local(i)});
+    }
     if (!result.asBoolean()) {
-      throw new BytecodeException("Requires contract failed for function: " + function.name());
+      throw new BytecodeException(
+          "Requires contract failed for function: " + label(function.name()));
     }
   }
 
   private void ensures(final FunctionDefinition function, final SAFEValue result) {
     if (!function.hasEnsures()) return;
-    final var slot = function.locals() - 1;
-    frame().setLocal(slot, result);
+    // The compiler reserves the slot after the parameters for the returned value.
+    frame().setLocal(function.parameters(), result);
     final var check = execute(function.ensures(), function.name());
     if (!check.asBoolean()) {
-      throw new BytecodeException("Ensures contract failed for function: " + function.name());
+      throw new BytecodeException(
+          "Ensures contract failed for function: " + label(function.name()));
     }
   }
 
@@ -1087,7 +1081,7 @@ public class BytecodeVM {
     if (!function.hasDecreases()) return;
     final var measure = execute(function.decreases(), function.name()).asInt();
     try {
-      Measures.push(measures, function.name(), measure);
+      Measures.push(measures, label(function.name()), measure);
     } catch (final SAFEException error) {
       throw new BytecodeException(error.getMessage());
     }
@@ -1095,7 +1089,7 @@ public class BytecodeVM {
 
   private void measure(final FunctionDefinition function) {
     if (!function.hasDecreases()) return;
-    Measures.pop(measures, function.name());
+    Measures.pop(measures, label(function.name()));
   }
 
   private void add() {
@@ -1165,6 +1159,9 @@ public class BytecodeVM {
   }
 
   private void push(final SAFEValue value) {
+    if (stack.size() >= MAX_STACK) {
+      throw new BytecodeException("The stack exceeds " + MAX_STACK + " values");
+    }
     stack.push(value);
   }
 

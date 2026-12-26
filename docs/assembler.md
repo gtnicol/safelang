@@ -50,10 +50,11 @@ const_int @0  ; This pushes the value at pool index 0
 ### Version Directive
 
 ```
-.version 2
+.version 6
 ```
 
-Declares the bytecode format version. Currently `2`.
+Declares the bytecode format version. Currently `5`. The assembler ignores the number and always writes the
+current format.
 
 ### Constants Section
 
@@ -74,7 +75,8 @@ Defines the constant pool. Each entry has an index (`@N`), a type tag, and a val
 | `string` | UTF-8 string literal                  | Quoted with `"..."` |
 | `name`   | Identifier name (for globals, fields) | Quoted with `"..."` |
 
-Strings support the escape sequences `\\`, `\"`, `\n`, and `\t`.
+Strings support the escape sequences `\\`, `\"`, `\n`, `\t`, and `\uXXXX` with four hexadecimal digits. The decompiler writes every other
+control character in the last form.
 
 ### Types Section
 
@@ -208,7 +210,7 @@ but the assembler resolves labels by name regardless of the number used.
 ### Instruction Categories
 
 **Pool-indexed** (`@N` operand): `const_int`, `const_uint`, `const_float`, `const_str`, `load_global`, `store_global`,
-`get_field`, `set_field`, `assert`
+`get_field`, `assert`
 
 **Slot-indexed** (numeric operand): `load_local`, `store_local`, `iter_init`
 
@@ -216,7 +218,7 @@ but the assembler resolves labels by name regardless of the number used.
 
 **Multi-operand**:
 
-`call` and `tail_call` take a **constant pool index** that names the target. The VM resolves the name at dispatch
+`call` takes a **constant pool index** that names the target. The VM resolves the name at dispatch
 time against user-defined functions first, then built-ins. The assembler currently accepts these indices as plain
 numbers only (not `@N`); the decompiler emits them the same way and annotates each call with a trailing `;` comment
 that names the function.
@@ -224,7 +226,6 @@ that names the function.
 | Instruction  | Operands                          | Example                                                        |
 |--------------|-----------------------------------|----------------------------------------------------------------|
 | `call`       | `name_pool_idx argc`              | `call 7 1` (pool entry 7 names the function to invoke)         |
-| `tail_call`  | `name_pool_idx argc`              | `tail_call 7 1` (same resolution as `call`)                    |
 | `closure`    | `func_idx capture_count`          | `closure 3 2` (create closure over function 3 with 2 captures) |
 | `call_value` | `argc`                            | `call_value 1` (call function value with 1 arg)                |
 | `new_object` | `type_idx field_count`            | `new_object 0 3`                                               |
@@ -233,12 +234,13 @@ that names the function.
 | `new_tuple`  | `count`                           | `new_tuple 2`                                                  |
 | `new_set`    | `count`                           | `new_set 3`                                                    |
 | `new_enum`   | `enum_idx variant_idx data_count` | `new_enum 0 1 2`                                               |
-| `match_enum` | `variant_idx label`               | `match_enum 0 L30`                                             |
+| `match_enum` | `enum_idx variant_idx label`      | `match_enum 0 1 L30`                                           |
 | `enum_data`  | `field_idx`                       | `enum_data 0`                                                  |
+| `set_path`   | `steps`                           | `set_path 2` (replace the element at `a[i][j]`)                |
 | `iter_next`  | `var_slot label`                  | `iter_next 1 L50`                                              |
 
 **No operands**: `push_true`, `push_false`, `push_void`, `pop`, `dup`, `nop`, `add`, `sub`, `mul`, `div`, `mod`, `neg`,
-`cmp_eq`, `cmp_ne`, `cmp_lt`, `cmp_le`, `cmp_gt`, `cmp_ge`, `not`, `return`, `halt`, `get_index`, `set_index`,
+`cmp_eq`, `cmp_ne`, `cmp_lt`, `cmp_le`, `cmp_gt`, `cmp_ge`, `not`, `return`, `halt`, `get_index`,
 `assert_expr`, `in_check`, `new_range`, `new_range_step`, `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `bit_shl`,
 `bit_shr`
 
@@ -253,7 +255,7 @@ The `.safeb` format is a self-contained binary that encodes the complete program
 | Offset | Size | Field          | Description                                                      |
 |--------|------|----------------|------------------------------------------------------------------|
 | 0      | 4    | Magic          | `0x53 0x41 0x46 0x45` ("SAFE")                                   |
-| 4      | 2    | Version        | Format version (currently `2`)                                   |
+| 4      | 2    | Version        | Format version (currently `5`)                                   |
 | 6      | 2    | Main locals    | Number of local variable slots for main (0 = legacy default 256) |
 | 8      | 4    | Constant count | Number of constant pool entries                                  |
 | 12     | 4    | Type count     | Number of struct type definitions                                |
@@ -338,6 +340,34 @@ For each global:
 
 Raw bytecode bytes (length from header).
 
+### Checks
+
+`safe vm`, `safe disassemble` and `BytecodeReader` check a file completely before its first instruction runs, and `safe assemble` checks the text
+before it writes a file. A file that breaks a rule is refused with a message such as
+`Invalid bytecode in 'f' at 12: a jump into an instruction`, where 12 is the position in the code of `f`.
+
+- **File:** at most 64 MiB. The checksum is correct, nothing follows the main code, and no length is larger than the rest of the file.
+  Constants, functions, globals, the fields of a type and the variants of an enum are unique. Types and enums of different modules may
+  have the same name, because instructions refer to them by number.
+- **Limits:** a function has at most 255 parameters. A function and the main code have at most 4,096 local slots.
+- **Operands:** every constant exists and has the right kind. Every function, type, enum, variant and local slot exists. A global that
+  is used is in `.globals`, is a variant without fields, or is a host value such as `OS`. Only globals in `.globals` can be written.
+- **Jumps** end at the start of an instruction of the same block.
+- **Loops:** only `jump` goes backward, and only to an `iter_next`. That instruction ends behind the loop, no `iter_init` for the same slot
+  is inside the loop, and loops are nested or separate. Every loop therefore ends.
+- **Stack:** all paths to an instruction have the same number of values, counted from 0 in each block. A function ends with `return` and
+  exactly 1 value, the main code with `halt` and none, a contract block at its last instruction with 1 value and without `return`.
+- **Calls:** the number of arguments fits the function or builtin, and the number of fields fits the variant.
+
+Some errors are found while the program runs: a value of the wrong type, `call_value` with the wrong number of arguments, a global that is read
+before it is set, more than 1,000 calls inside each other, and more than 1,000,000 values on the stack.
+
+The checks do not limit the time or memory of a valid program. Nested loops with large bounds can run for a very long time. The checksum finds
+damage, but anyone can calculate it, so it does not show who made a file.
+
+A program that is too large for these fields is an error of `safe bytecode`, for example
+`Function 'run' is too large for the bytecode target: a jump spans 50008 bytes`. No file is written then.
+
 ---
 
 ## Examples
@@ -354,22 +384,23 @@ io:println("Hello, World!");
 io:println("SAFE Language v1.0");
 ```
 
-The bytecode compiler produces this assembly (module wrappers omitted for brevity — see the comprehensive example below
-for the full output):
+This assembly does the same. It calls the builtin `println` directly. The compiler calls it through the wrapper `io$println`; see
+the comprehensive example below for its full output:
 
 ```
-.version 2
+.version 6
 
 .constants
   @0 string "Hello, World!"
   @1 string "SAFE Language v1.0"
+  @2 name "println"
 
 .main locals=0
   const_str @0  ; "Hello, World!"
-  call 1 1      ; io$println
+  call 2 1      ; println
   pop
   const_str @1  ; "SAFE Language v1.0"
-  call 1 1      ; io$println
+  call 2 1      ; println
   pop
   halt
 .end
@@ -378,11 +409,10 @@ for the full output):
 Execution trace:
 
 1. `const_str @0` — push `"Hello, World!"` onto the stack
-2. `call 1 1` — resolve constant-pool entry 1 (the `name` `"io$println"` in a full constant pool) and call it with 1
-   argument; prints the string
+2. `call 2 1` — call the function that constant 2 names, with 1 argument; prints the string
 3. `pop` — discard the return value (void)
 4. `const_str @1` — push `"SAFE Language v1.0"`
-5. `call 1 1` — same call again
+5. `call 2 1` — same call again
 6. `pop` — discard return value
 7. `halt` — end execution
 
@@ -413,7 +443,7 @@ float area(Shape s)
 {
     return case s of {
         Circle(r): r * r * 3.14;
-        Rect(w, h): std:str(w * h);
+        Rect(w, h): std:decimal(w * h);
     };
 }
 
@@ -449,28 +479,28 @@ by index (`@N`):
   @0 name "io$print"          ; module-mangled function names
   @1 name "io$println"
   ...
-  @13 name "Point"            ; struct type name
-  @14 name "x"                ; field name
-  @15 name "y"
-  @16 name "Shape"            ; enum type name
-  @17 name "Circle"           ; variant names
-  @18 name "Rect"
-  @19 name "area"             ; user function names
-  @20 name "sum"
-  @21 float 3.14              ; literal values
-  @22 float 0.0
-  @23 int 0
-  @24 string "x"              ; field name strings for construction
-  @25 int 3
-  @26 string "y"
-  @27 int 4
-  @28 name "p"                ; global variable names
-  @29 float 2.5
-  @30 name "c"
-  @31 int 10
-  @32 int 20
-  @33 int 30
-  @34 name "result"
+  @24 name "Point"          ; struct type name
+  @25 name "x"              ; field name
+  @26 name "y"
+  @27 name "Shape"          ; enum type name
+  @28 name "Circle"         ; variant names
+  @29 name "Rect"
+  @30 name "area"           ; user function names
+  @31 name "sum"
+  @32 float 3.14            ; literal values
+  @33 float 0.0
+  @34 int 0
+  @35 string "x"            ; field name strings for construction
+  @36 int 3
+  @37 string "y"
+  @38 int 4
+  @39 name "p"              ; global variable names
+  @40 float 2.5
+  @41 name "c"
+  @42 int 10
+  @43 int 20
+  @44 int 30
+  @45 name "result"
 ```
 
 #### Type and enum declarations
@@ -504,68 +534,74 @@ contract:
 ```
 .function area params=1 locals=5
   load_local 0               ; push s (the Shape argument)
-  dup                        ; duplicate for match_enum (it peeks, not pops)
-  match_enum 0 L29           ; is it variant 0 (Circle)? if not, jump to L29
+  dup                        ; duplicate for match_enum, which pops the copy
+  match_enum 0 0 L31         ; is it variant 0 (Circle)? if not, jump to L31
   enum_data 0                ; extract field 0 (r) from Circle
-  store_local 1              ; r → local 1
+  store_local 2              ; r → local 2
   pop                        ; discard the enum value
-  load_local 1               ; push r
-  load_local 1               ; push r
+  load_local 2               ; push r
+  load_local 2               ; push r
   mul                        ; r * r
-  const_float @21            ; push 3.14
+  const_float @32            ; push 3.14
   mul                        ; r * r * 3.14
-  jump L62                   ; skip to end of case
-L29:
+  jump L70                   ; skip to end of case
+L31:
   dup                        ; still have s on stack
-  match_enum 1 L60           ; is it variant 1 (Rect)? if not, jump to L60
+  match_enum 0 1 L64         ; is it variant 1 (Rect)? if not, jump to L64
   enum_data 0                ; extract field 0 (w)
-  store_local 2              ; w → local 2
+  store_local 3              ; w → local 3
   enum_data 1                ; extract field 1 (h)
-  store_local 3              ; h → local 3
+  store_local 4              ; h → local 4
   pop                        ; discard the enum value
-  load_local 2               ; push w
-  load_local 3               ; push h
+  load_local 3               ; push w
+  load_local 4               ; push h
   mul                        ; w * h
-  call 3 1                   ; std$str(w * h)
-  jump L62                   ; skip to end of case
-L60:
+  call 14 1                  ; std$decimal(w * h)
+  jump L70                   ; skip to end of case
+L64:
   pop                        ; no match (unreachable here)
+  push_false
+  assert @33                 ; "No branch of the case matches"
   push_void
-L62:
+L70:
+  store_local 1              ; keep the result in the slot after the parameters
+  load_local 1
   return
-  push_void
+  load_local 1               ; not reached
   return
   .ensures                   ; post-condition: result >= 0.0
-    load_local 4             ; the return value is in the slot after params+locals
-    const_float @22          ; push 0.0
+    load_local 1             ; the return value is in the slot after the parameters
+    const_float @34          ; push 0.0
     cmp_ge                   ; result >= 0.0 → boolean
 .end
 ```
 
-The `.ensures` block runs after the function returns. The VM places the return value in a local slot so the contract can
-reference it. If the condition evaluates to `false`, execution halts with a contract violation.
+The `.ensures` block runs after the function returns. The VM places the return value in the slot immediately after the
+parameters so the contract can reference it. If the condition evaluates to `false`, execution halts with a contract violation.
 
 #### Function: `sum` (for-in loop)
 
 The `sum` function demonstrates how `for x in items` compiles to `iter_init` / `iter_next` / `jump`:
 
 ```
-.function sum params=1 locals=4
-  const_int @23              ; push 0
-  store_local 1              ; total = 0
+.function sum params=1 locals=5
+  const_int @34              ; push 0
+  store_local 2              ; total = 0
   load_local 0               ; push items (the list)
-  iter_init 2                ; store iterator state at slot 2
+  iter_init 3                ; store iterator state at slot 3
 L12:
-  iter_next 3 L30            ; advance iterator → local 3 (x), or jump to L30 if done
-  load_local 1               ; push total
-  load_local 3               ; push x
+  iter_next 4 L30            ; advance iterator → local 4 (x), or jump to L30 if done
+  load_local 2               ; push total
+  load_local 4               ; push x
   add                        ; total + x
-  store_local 1              ; total = total + x
+  store_local 2              ; total = total + x
   jump L12                   ; loop back
 L30:
-  load_local 1               ; push total
+  load_local 2               ; push total
+  store_local 1              ; keep the result in the slot after the parameters
+  load_local 1
   return
-  push_void
+  load_local 1               ; not reached
   return
 .end
 ```
@@ -578,43 +614,43 @@ construction uses `new_enum`, and list literals use `new_list`:
 ```
 .main locals=1
   ; Point p = Point { x: 3, y: 4 };
-  const_str @24              ; push "x"    (field name)
-  const_int @25              ; push 3      (field value)
-  const_str @26              ; push "y"
-  const_int @27              ; push 4
+  const_str @35              ; push "x"    (field name)
+  const_int @36              ; push 3      (field value)
+  const_str @37              ; push "y"
+  const_int @38              ; push 4
   new_object 0 2             ; construct Point (type 0) with 2 fields
 
-  store_global @28           ; p = <Point>
+  store_global @39           ; p = <Point>
 
   ; io:println(p.x);
-  load_global @28            ; push p
-  get_field @14              ; p.x (name index 14 = "x")
+  load_global @39            ; push p
+  get_field @25              ; p.x (name index 25 = "x")
   call 1 1                   ; io$println(p.x)
   pop
 
   ; Shape c = Circle(2.5);
-  const_float @29            ; push 2.5
+  const_float @40            ; push 2.5
   new_enum 0 0 1             ; construct Shape (enum 0), variant 0 (Circle), 1 data field
 
-  store_global @30           ; c = Circle(2.5)
+  store_global @41           ; c = Circle(2.5)
 
   ; io:println(area(c));
-  load_global @30            ; push c
-  call 13 1                  ; area(c) — pool entry 13 names "area"
+  load_global @41            ; push c
+  call 30 1                  ; area(c) — pool entry 30 names "area"
   call 1 1                   ; io$println(result)
   pop
 
   ; const int result = sum([10, 20, 30]);
-  const_int @31              ; push 10
-  const_int @32              ; push 20
-  const_int @33              ; push 30
+  const_int @42              ; push 10
+  const_int @43              ; push 20
+  const_int @44              ; push 30
   new_list 3                 ; create list [10, 20, 30] from 3 stack values
 
-  call 14 1                  ; sum([10, 20, 30]) — pool entry 14 names "sum"
-  store_global @34           ; result = 60
+  call 31 1                  ; sum([10, 20, 30]) — pool entry 31 names "sum"
+  store_global @45           ; result = 60
 
   ; io:println(result);
-  load_global @34            ; push result
+  load_global @45            ; push result
   call 1 1                   ; io$println(60)
   pop
 
@@ -642,44 +678,56 @@ generated for every symbol imported from `io` and `std`:
 ; SAFE Bytecode Assembly
 ; Decompiled output
 
-.version 2
+.version 6
 
 .constants
   @0 name "io$print"
   @1 name "io$println"
   @2 name "io$input"
-  @3 name "std$str"
-  @4 name "std$len"
-  @5 name "std$range"
-  @6 name "std$span"
-  @7 name "std$typeof"
-  @8 name "std$time"
-  @9 name "std$args"
-  @10 name "std$exit"
-  @11 name "std$integer"
-  @12 name "std$decimal"
-  @13 name "Point"
-  @14 name "x"
-  @15 name "y"
-  @16 name "Shape"
-  @17 name "Circle"
-  @18 name "Rect"
-  @19 name "area"
-  @20 name "sum"
-  @21 float 3.14
-  @22 float 0.0
-  @23 int 0
-  @24 string "x"
-  @25 int 3
-  @26 string "y"
-  @27 int 4
-  @28 name "p"
-  @29 float 2.5
-  @30 name "c"
-  @31 int 10
-  @32 int 20
-  @33 int 30
-  @34 name "result"
+  @3 name "print"
+  @4 name "println"
+  @5 name "input"
+  @6 name "std$str"
+  @7 name "std$len"
+  @8 name "std$span"
+  @9 name "std$typeof"
+  @10 name "std$time"
+  @11 name "std$args"
+  @12 name "std$exit"
+  @13 name "std$integer"
+  @14 name "std$decimal"
+  @15 name "str"
+  @16 name "len"
+  @17 name "range"
+  @18 name "typeof"
+  @19 name "time"
+  @20 name "args"
+  @21 name "exit"
+  @22 name "integer"
+  @23 name "decimal"
+  @24 name "Point"
+  @25 name "x"
+  @26 name "y"
+  @27 name "Shape"
+  @28 name "Circle"
+  @29 name "Rect"
+  @30 name "area"
+  @31 name "sum"
+  @32 float 3.14
+  @33 string "No branch of the case matches"
+  @34 float 0.0
+  @35 int 0
+  @36 string "x"
+  @37 int 3
+  @38 string "y"
+  @39 int 4
+  @40 name "p"
+  @41 float 2.5
+  @42 name "c"
+  @43 int 10
+  @44 int 20
+  @45 int 30
+  @46 name "result"
 
 .types
   type Point { x: int, y: int }
@@ -694,192 +742,208 @@ generated for every symbol imported from `io` and `std`:
 
 .functions
 
-.function io$print params=1 locals=1
+.function io$print params=1 locals=2
   load_local 0
-  call 0 1  ; print
+  call 3 1  ; print
   pop
   push_void
   return
 .end
 
-.function io$println params=1 locals=1
+.function io$println params=1 locals=2
   load_local 0
-  call 1 1  ; println
+  call 4 1  ; println
   pop
   push_void
   return
 .end
 
-.function io$input params=1 locals=1
+.function io$input params=1 locals=2
   load_local 0
-  call 2 1  ; input
+  call 5 1  ; input
+  store_local 1
+  load_local 1
   return
-  push_void
+  load_local 1
   return
 .end
 
-.function std$str params=1 locals=1
+.function std$str params=1 locals=2
   load_local 0
-  call 3 1  ; str
+  call 15 1  ; str
+  store_local 1
+  load_local 1
   return
-  push_void
+  load_local 1
   return
 .end
 
-.function std$len params=1 locals=1
+.function std$len params=1 locals=2
   load_local 0
-  call 4 1  ; len
+  call 16 1  ; len
+  store_local 1
+  load_local 1
   return
-  push_void
+  load_local 1
   return
 .end
 
-.function std$range params=1 locals=1
-  load_local 0
-  call 5 1  ; range
-  return
-  push_void
-  return
-.end
-
-.function std$span params=2 locals=2
+.function std$span params=2 locals=3
   load_local 0
   load_local 1
-  call 5 2  ; range
+  call 17 2  ; range
+  store_local 2
+  load_local 2
   return
-  push_void
+  load_local 2
   return
 .end
 
-.function std$typeof params=1 locals=1
+.function std$typeof params=1 locals=2
   load_local 0
-  call 7 1  ; typeof
+  call 18 1  ; typeof
+  store_local 1
+  load_local 1
   return
-  push_void
-  return
-.end
-
-.function std$time params=0 locals=0
-  call 8 0  ; time
-  return
-  push_void
+  load_local 1
   return
 .end
 
-.function std$args params=0 locals=0
-  call 9 0  ; args
-  return
-  push_void
-  return
-.end
-
-.function std$exit params=1 locals=1
+.function std$time params=0 locals=1
+  call 19 0  ; time
+  store_local 0
   load_local 0
-  call 10 1  ; exit
+  return
+  load_local 0
+  return
+.end
+
+.function std$args params=0 locals=1
+  call 20 0  ; args
+  store_local 0
+  load_local 0
+  return
+  load_local 0
+  return
+.end
+
+.function std$exit params=1 locals=2
+  load_local 0
+  call 21 1  ; exit
   pop
   push_void
   return
 .end
 
-.function std$integer params=1 locals=1
+.function std$integer params=1 locals=2
   load_local 0
-  call 11 1  ; int
+  call 22 1  ; integer
+  store_local 1
+  load_local 1
   return
-  push_void
+  load_local 1
   return
 .end
 
-.function std$decimal params=1 locals=1
+.function std$decimal params=1 locals=2
   load_local 0
-  call 12 1  ; float
+  call 23 1  ; decimal
+  store_local 1
+  load_local 1
   return
-  push_void
+  load_local 1
   return
 .end
 
 .function area params=1 locals=5
   load_local 0
   dup
-  match_enum 0 L29
-  enum_data 0
-  store_local 1
-  pop
-  load_local 1
-  load_local 1
-  mul
-  const_float @21  ; 3.14
-  mul
-  jump L62
-L29:
-  dup
-  match_enum 1 L60
+  match_enum 0 0 L31
   enum_data 0
   store_local 2
-  enum_data 1
-  store_local 3
   pop
   load_local 2
-  load_local 3
+  load_local 2
   mul
-  call 3 1  ; std$str
-  jump L62
-L60:
+  const_float @32  ; 3.14
+  mul
+  jump L70
+L31:
+  dup
+  match_enum 0 1 L64
+  enum_data 0
+  store_local 3
+  enum_data 1
+  store_local 4
   pop
+  load_local 3
+  load_local 4
+  mul
+  call 14 1  ; std$decimal
+  jump L70
+L64:
+  pop
+  push_false
+  assert @33  ; "No branch of the case matches"
   push_void
-L62:
+L70:
+  store_local 1
+  load_local 1
   return
-  push_void
+  load_local 1
   return
   .ensures
-    load_local 4
-    const_float @22  ; 0.0
+    load_local 1
+    const_float @34  ; 0.0
     cmp_ge
 .end
 
-.function sum params=1 locals=4
-  const_int @23  ; 0
-  store_local 1
+.function sum params=1 locals=5
+  const_int @35  ; 0
+  store_local 2
   load_local 0
-  iter_init 2
+  iter_init 3
 L12:
-  iter_next 3 L30
-  load_local 1
-  load_local 3
+  iter_next 4 L30
+  load_local 2
+  load_local 4
   add
-  store_local 1
+  store_local 2
   jump L12
 L30:
+  load_local 2
+  store_local 1
   load_local 1
   return
-  push_void
+  load_local 1
   return
 .end
 
 .main locals=1
-  const_str @24  ; "x"
-  const_int @25  ; 3
-  const_str @26  ; "y"
-  const_int @27  ; 4
+  const_str @36  ; "x"
+  const_int @37  ; 3
+  const_str @38  ; "y"
+  const_int @39  ; 4
   new_object 0 2  ; Point
-  store_global @28  ; p
-  load_global @28  ; p
-  get_field @14  ; x
+  store_global @40  ; p
+  load_global @40  ; p
+  get_field @25  ; x
   call 1 1  ; io$println
   pop
-  const_float @29  ; 2.5
+  const_float @41  ; 2.5
   new_enum 0 0 1
-  store_global @30  ; c
-  load_global @30  ; c
-  call 13 1  ; area
+  store_global @42  ; c
+  load_global @42  ; c
+  call 30 1  ; area
   call 1 1  ; io$println
   pop
-  const_int @31  ; 10
-  const_int @32  ; 20
-  const_int @33  ; 30
+  const_int @43  ; 10
+  const_int @44  ; 20
+  const_int @45  ; 30
   new_list 3
-  call 14 1  ; sum
-  store_global @34  ; result
-  load_global @34  ; result
+  call 31 1  ; sum
+  store_global @46  ; result
+  load_global @46  ; result
   call 1 1  ; io$println
   pop
   halt
@@ -946,13 +1010,13 @@ END:
 ```
   <subject>
   dup
-  match_enum VARIANT_0 NEXT_1
+  match_enum ENUM VARIANT_0 NEXT_1
   pop
   <branch 0 body>
   jump END
 NEXT_1:
   dup
-  match_enum VARIANT_1 NEXT_2
+  match_enum ENUM VARIANT_1 NEXT_2
   pop
   <branch 1 body>
   jump END
@@ -967,7 +1031,7 @@ END:
 ```
   <subject>
   dup
-  match_enum VARIANT_0 NEXT_1
+  match_enum ENUM VARIANT_0 NEXT_1
   <extract bindings>
   <guard condition>
   jump_false GUARD_FAIL
@@ -993,29 +1057,6 @@ END:
   jump END
 GUARD_FAIL:
   ; subject still on stack, try next branch
-```
-
-### Tail-Recursive Function
-
-```
-.function sum params=2 locals=2
-  load_local 0           ; n
-  const_int @0           ; 0
-  cmp_le
-  jump_false RECURSE
-  load_local 1           ; acc
-  return
-RECURSE:
-  load_local 0
-  const_int @1           ; 1
-  sub
-  load_local 1
-  load_local 0
-  add
-  tail_call 0 2          ; reuse frame, jump to start
-  push_void
-  return
-.end
 ```
 
 ### Closure Creation

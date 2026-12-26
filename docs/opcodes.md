@@ -114,6 +114,8 @@ All bitwise opcodes operate on integer values only.
 
 ## Control Flow
 
+Only `jump` can go backward, and only to an `iter_next`; see [Checks](assembler.md#checks).
+
 Jump offsets are 16-bit signed values relative to the byte immediately following the offset operand. A forward jump of
 `+0` continues to the next instruction; a negative offset jumps backward for loops.
 
@@ -134,7 +136,6 @@ Jump offsets are 16-bit signed values relative to the byte immediately following
 | Opcode      | Hex    | Size | Operands          | Stack Effect               | Description                           |
 |-------------|--------|------|-------------------|----------------------------|---------------------------------------|
 | `call`      | `0x50` | 4    | `@name:2, argc:1` | `arg₁, ..., argₙ → result` | Call function by pooled name          |
-| `tail_call` | `0xBE` | 4    | `@name:2, argc:1` | `arg₁, ..., argₙ → result` | Tail call — reuses current call frame |
 
 Both operands reference the **constant pool**: the 2-byte index names a pool entry (a string or `name` constant) and the
 VM resolves it to either a user-defined function or a built-in at dispatch time. User functions take priority over
@@ -144,17 +145,12 @@ The `call` instruction pops `argc` arguments from the stack (first argument deep
 arguments to local slots 0..argc-1, and begins executing the function's bytecode. When the function hits `return`, its
 return value is pushed onto the caller's stack.
 
-The `tail_call` instruction is an optimization for self-recursive calls in return position. Instead of pushing a new
-call frame, it resets the current frame's locals with the new arguments and jumps back to the start of the function.
-This allows unbounded self-recursion without stack overflow. The bytecode compiler emits `tail_call` automatically when
-the return expression is a direct self-call.
-
 ### Built-in Functions
 
 Built-in functions are called via the standard `call` opcode: since the operand is a pooled name, the VM can route to
 either a user-defined function or a built-in executor depending on how the name resolves at dispatch time.
 
-Built-in function IDs (102 total, organized by module):
+Built-in function IDs (114 total, organized by module):
 
 **io** (IDs 0–1, 41):
 
@@ -242,7 +238,7 @@ Built-in function IDs (102 total, organized by module):
 | 60 | `intersect`  | 2    | Set intersection                        |
 | 61 | `difference` | 2    | Set difference                          |
 
-**file** (IDs 35–40, 50–57, 75–78):
+**file** (IDs 35–40, 50–57, 75–78, 115–120):
 
 | ID | Name            | Args | Description                            |
 |----|-----------------|------|----------------------------------------|
@@ -264,6 +260,12 @@ Built-in function IDs (102 total, organized by module):
 | 76 | `mkdir`         | 1    | Create directory                       |
 | 77 | `rmdir`         | 1    | Remove directory                       |
 | 78 | `isdir`         | 1    | Check if path is directory             |
+| 115 | `sopen`        | 2    | Open a stream (path, mode)             |
+| 116 | `sclose`       | 1    | Close a stream                         |
+| 117 | `sline`        | 1    | Read a line → LineResult               |
+| 118 | `sread`        | 2    | Read up to N characters → ReadResult   |
+| 119 | `swrite`       | 2    | Write to a stream → WriteResult        |
+| 120 | `sflush`       | 1    | Flush a stream → WriteResult           |
 
 **binary** (IDs 79–97):
 
@@ -303,6 +305,22 @@ Built-in function IDs (102 total, organized by module):
 |-----|----------|------|--------------------------|
 | 101 | `getenv` | 1    | Get environment variable |
 
+**http** (IDs 110–113 and 121):
+
+| ID  | Name           | Args | Description                                                                 |
+|-----|----------------|------|-----------------------------------------------------------------------------|
+| 110 | `http_get`     | 1    | Send a GET request → HttpResult                                             |
+| 111 | `http_post`    | 2    | Send a POST request (url, body) → HttpResult                                |
+| 112 | `http_request` | 4    | Send a request (method, url, headers, body) → HttpResult                    |
+| 113 | `http_serve`   | 3    | Answer requests (port, handler, stop) until `stop` is true                  |
+| 121 | `http_serve_tls` | 5  | The same with TLS (port, handler, stop, certificate, key)                   |
+
+**system** (ID 114):
+
+| ID  | Name          | Args | Description                              |
+|-----|---------------|------|------------------------------------------|
+| 114 | `system_exec` | 1    | Run a command (list of text) → RunResult |
+
 ---
 
 ## Closures and Higher-Order Functions
@@ -324,7 +342,6 @@ value and its arguments, injecting captured variables into the new call frame af
 |--------------|--------|------|-----------------------------|------------------------|---------------------------|
 | `new_object` | `0x60` | 4    | `type_idx:2, field_count:1` | `f₁, ..., fₙ → object` | Construct struct instance |
 | `get_field`  | `0x61` | 3    | `@name:2`                   | `object → value`       | Read field by name        |
-| `set_field`  | `0x62` | 3    | `@name:2`                   | `object, value → value` | Write field by name; leaves the assigned value on the stack (so assignments can nest as expressions) |
 
 ---
 
@@ -335,7 +352,7 @@ value and its arguments, injecting captured variables into the new call frame af
 | `new_list`       | `0x70` | 3    | `count:2` | `e₁, ..., eₙ → list`         | Create list from N stack values     |
 | `new_map`        | `0x71` | 3    | `count:2` | `k₁, v₁, ..., kₙ, vₙ → map`  | Create map from N key-value pairs   |
 | `get_index`      | `0x72` | 1    | —         | `collection, index → value`  | Read element by index/key           |
-| `set_index`      | `0x73` | 1    | —         | `collection, index, value →` | Write element by index/key          |
+| `set_path`       | `0x73` | 2    | `steps:1` | `step..., value, root → root` | Replace the part of `root` at the given path. A step is a field name, an index or a key. Pushes the updated root, which the compiler stores back in the variable |
 | `new_tuple`      | `0xB2` | 3    | `count:2` | `e₁, ..., eₙ → tuple`        | Create tuple from N stack values    |
 | `new_set`        | `0xB3` | 3    | `count:2` | `e₁, ..., eₙ → set`          | Create set from N stack values      |
 | `new_range`      | `0xB1` | 1    | —         | `start, end → list`          | Create list from range [start..end] |
@@ -348,7 +365,7 @@ value and its arguments, injecting captured variables into the new call frame af
 | Opcode       | Hex    | Size | Operands                                  | Stack Effect               | Description                                            |
 |--------------|--------|------|-------------------------------------------|----------------------------|--------------------------------------------------------|
 | `new_enum`   | `0x80` | 6    | `enum_idx:2, variant_idx:2, data_count:1` | `d₁, ..., dₙ → enum_value` | Construct enum variant with data fields                |
-| `match_enum` | `0x81` | 5    | `variant_idx:2, offset:2`                 | `enum_value → enum_value`  | If variant doesn't match, jump; otherwise fall through |
+| `match_enum` | `0x81` | 7    | `type_idx:2, variant_idx:2, offset:2`     | `enum_value →`             | If enum or variant doesn't match, jump; otherwise fall through |
 | `enum_data`  | `0x82` | 2    | `field_idx:1`                             | `enum_value → enum_value, field_value` | Extract data field without consuming the enum (enables chained extraction in case bodies) |
 
 ---
@@ -361,7 +378,8 @@ value and its arguments, injecting captured variables into the new call frame af
 | `assert_expr` | `0x91` | 1    | —        | `cond, msg →` | Pop condition and message; if false, halt with the message string |
 
 Functions may also have attached `requires` and `ensures` bytecode chunks. The `requires` contract is evaluated before
-the function body with parameters loaded; the `ensures` contract is evaluated after the return value is computed.
+the function body with parameters loaded; the `ensures` contract is evaluated after the return value is computed, with
+the return value in the local slot immediately after the parameters.
 
 ---
 
@@ -371,7 +389,7 @@ SAFE uses iterator-based for loops. Iterators are stored in local variable slots
 
 | Opcode      | Hex    | Size | Operands                   | Stack Effect          | Description                                                                           |
 |-------------|--------|------|----------------------------|-----------------------|---------------------------------------------------------------------------------------|
-| `iter_init` | `0xA0` | 3    | `slot:2`                   | `iterable →`          | Pop iterable (list), store iterator state at slot                                     |
+| `iter_init` | `0xA0` | 3    | `slot:2`                   | `iterable →`          | Pop a list, string, set, map or number of rounds; start the iterator of the slot      |
 | `iter_next` | `0xA1` | 5    | `var_slot:2, end_offset:2` | `→ element` (or jump) | Advance iterator; push next element into var_slot, or jump to end_offset if exhausted |
 
 A typical for loop compiles as:
@@ -381,6 +399,21 @@ A typical for loop compiles as:
   iter_init ITER_SLOT
 LOOP_START:
   iter_next VAR_SLOT LOOP_END
+  <loop body>
+  jump LOOP_START
+LOOP_END:
+```
+
+The iterator slot is the slot before `VAR_SLOT`. With an `int` or `uint` from 0 to 1,000,000,000, `iter_init` starts that many rounds, and
+`iter_next` stores `void`. A `while` loop uses this for its bound, so every loop in bytecode has the same form:
+
+```
+  <push bound>
+  iter_init ITER_SLOT
+LOOP_START:
+  iter_next UNUSED_SLOT LOOP_END
+  <condition>
+  jump_false LOOP_END
   <loop body>
   jump LOOP_START
 LOOP_END:
@@ -402,7 +435,7 @@ Quick reference of all opcodes sorted by hex value:
 
 ```
 0x01  const_int         0x30  cmp_eq           0x72  get_index
-0x02  const_float       0x31  cmp_ne           0x73  set_index
+0x02  const_float       0x31  cmp_ne           0x73  set_path
 0x03  const_str         0x32  cmp_lt           0x80  new_enum
 0x04  push_true         0x33  cmp_le           0x81  match_enum
 0x05  push_false        0x34  cmp_gt           0x82  enum_data
@@ -417,11 +450,10 @@ Quick reference of all opcodes sorted by hex value:
 0x13  store_global                           0xB4  closure
 0x20  add               0x60  new_object       0xB5  call_value
 0x21  sub               0x61  get_field        0xB7  bit_and
-0x22  mul               0x62  set_field        0xB8  bit_or
+0x22  mul                                      0xB8  bit_or
 0x23  div               0x70  new_list         0xB9  bit_xor
 0x24  mod               0x71  new_map          0xBA  bit_not
 0x25  neg                                      0xBB  bit_shl
                                                0xBC  bit_shr
                                                0xBD  new_range_step
-                                               0xBE  tail_call
 ```

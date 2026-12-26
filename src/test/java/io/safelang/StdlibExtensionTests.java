@@ -7,10 +7,10 @@ import java.nio.file.*;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 
-/** Tests for all 5 standard library additions (B1-B5). */
+/** Tests for all 5 standard library additions. */
 class StdlibExtensionTests {
 
-  // ========== B1: Trig/Math Builtins ==========
+  // ========== Trig/Math Builtins ==========
 
   @TempDir Path directory;
 
@@ -98,7 +98,7 @@ class StdlibExtensionTests {
     assertTrue(output.startsWith("2.718"));
   }
 
-  // ========== B2: Random Number Generation ==========
+  // ========== Random Number Generation ==========
 
   @Test
   void logarithm10() {
@@ -172,7 +172,7 @@ class StdlibExtensionTests {
                 """));
   }
 
-  // ========== B3: Functional Module ==========
+  // ========== Functional Module ==========
 
   @Test
   void seedChangesOutput() {
@@ -320,7 +320,7 @@ class StdlibExtensionTests {
                 """));
   }
 
-  // ========== B4: Regex Support ==========
+  // ========== Regex Support ==========
 
   @Test
   void convergeSqrt() {
@@ -402,7 +402,7 @@ class StdlibExtensionTests {
                 """));
   }
 
-  // ========== B5: Directory Operations ==========
+  // ========== Directory Operations ==========
 
   @Test
   void replaceallDigits() {

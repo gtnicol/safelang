@@ -1,0 +1,27 @@
+program captures;
+
+// A lambda captures only the variables that it reads from outside, although other places have used the same names.
+import functional;
+import io;
+import std;
+
+enum Shape { Named(string), Sized(int), Plain }
+
+Shape shape = Named("x");
+io:println(case shape of { Named(v): v; Sized(v): std:str(v); Plain: "plain"; });
+fn(Shape) -> string text = fn(Shape s) -> case s of { Named(v): v + "!"; Sized(v): std:str(v + 1); Plain: "plain"; };
+io:println(text(shape) + text(Sized(1)) + text(Plain));
+
+int limit = 5;
+fn(Shape) -> boolean large = fn(Shape s) -> case s of { Sized(n) if n > limit: true; default: false; };
+io:println([large(Sized(5)), large(Sized(6)), large(shape)]);
+
+for item in ["a", "b"] { io:println(item); }
+int total = 7;
+fn(int) -> int sum = fn(int n) -> do { int item = n * 2; int total = item + 1; total };
+io:println(`${sum(4)} ${total}`);
+string v = "outer";
+fn(Shape) -> string mixed = fn(Shape s) -> v + (case s of { Named(v): v; default: v; }) + v;
+io:println(mixed(shape) + " " + mixed(Plain));
+fn(int) -> list<int> twice = fn(int n) -> functional:map([1, 2], fn(int m) -> m * n + limit);
+io:println(twice(10));

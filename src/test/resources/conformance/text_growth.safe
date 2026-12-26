@@ -1,0 +1,100 @@
+program text_growth;
+import io;
+import std;
+import strings;
+
+type Sheet { string text; string name; }
+enum Mode { Twice, Once(string), Skip }
+
+string note(string text) { io:println("note " + text); return "<" + text + ">"; }
+
+string local(int n) {
+  string s = "";
+  for i in 1..n { s = s + i + "," + note("n"); }
+  return s;
+}
+
+string argument(string s) { s = s + "!"; return s; }
+
+string advance(string s, Mode mode) {
+  s = case mode of { Twice: s + "a" + "b"; Once(t): s + t; Skip: s; };
+  s = if (std:len(s) > 3) then s + "+" else "-" + s;
+  s = do { string t = "d"; s + t };
+  return s;
+}
+
+string s = "a" + 1;
+string t = s;
+s = s + "b";
+io:println(s);
+io:println(t);
+s = s + s;
+io:println(s);
+s = s + s[0] + strings:upper(s);
+io:println(s);
+
+string literal = "same";
+string other = "same";
+literal = literal + "x";
+io:println(literal);
+io:println(other);
+
+s = s + (do { s = s + "z"; "y" });
+io:println(s);
+s = s + note("1") + note("2") + (do { s = "lost"; s });
+io:println(s);
+io:println(local(3));
+
+string given = "g" + 1;
+io:println(argument(given));
+io:println(given);
+
+string held = "h" + 1;
+fn(int) -> string grow = fn(int n) -> do { held = held + n; held };
+io:println(grow(1));
+io:println(grow(2));
+io:println(held);
+held = held + "x";
+io:println(grow(3));
+io:println(held);
+
+list<string> list = ["l" + 1, "m"];
+string first = list[0];
+first = first + "x";
+list[1] = list[1] + first;
+list[0] = list[0] + list[0];
+io:println(list);
+io:println(first);
+map<string, string> map = {"k": "v" + 1};
+string value = map["k"];
+value = value + "w";
+map["k"] = map["k"] + value;
+io:println(map);
+string key = "k";
+key = key + "2";
+map[key] = key;
+key = key + "3";
+io:println(map);
+
+Sheet sheet = Sheet { text: "p" + 1, name: "n" };
+Sheet copy = sheet;
+sheet.text = sheet.text + "q" + sheet.name;
+sheet.text = sheet.text + "r";
+io:println(sheet);
+io:println(copy);
+
+io:println(advance("s" + 1, Twice));
+io:println(advance("s" + 1, Once("o")));
+io:println(advance("s" + 1, Skip));
+
+string mixed = "";
+mixed = mixed + 1 + 2.5 + std:str(true) + std:str([1, 2]);
+io:println(mixed);
+string empty = "";
+empty = empty + "";
+io:println(std:len(empty));
+for i in 1..1000 { empty = empty + (i % 10); }
+io:println(std:len(empty));
+io:println(empty[999] + empty[0]);
+for c in "xyz" { c = c + "-"; empty = c; }
+io:println(empty);

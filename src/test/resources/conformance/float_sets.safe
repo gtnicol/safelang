@@ -1,0 +1,19 @@
+program float_sets;
+
+// An empty set of floats has the same rule for zeros and NaN as one with elements.
+import io;
+import collections;
+
+type Holder { set<float> values; }
+
+set<float> grown = #{};
+for zero in [0.0, -0.0, 1.5] { grown = collections:add(grown, zero); }
+io:println(grown);
+Holder holder = Holder { values: #{} };
+holder.values = collections:add(holder.values, -0.0);
+holder.values = collections:add(holder.values, 0.0);
+io:println(holder.values);
+set<float> none = collections:intersect(#{1.5}, #{2.5});
+none = collections:add(none, 0.0);
+none = collections:add(none, -0.0);
+io:println(none);

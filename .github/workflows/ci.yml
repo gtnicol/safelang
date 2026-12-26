@@ -32,3 +32,25 @@ jobs:
 
       - name: Build and verify (quality gate)
         run: mvn -B -Pquality verify
+        env:
+          SAFE_REQUIRE_TARGETS: "true"
+
+  # Generated C and the native runtime under AddressSanitizer and UndefinedBehaviorSanitizer. Leak
+  # detection is off because the variables at the top level of a program are not released at exit.
+  sanitize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Native tests with sanitizers
+        run: mvn -B test "-Dtest=NativeTests,CCodeGenTests,TestRunnerTests,ConformanceTests"
+        env:
+          SAFE_CC: ${{ github.workspace }}/scripts/sanitize-cc.sh
+          ASAN_OPTIONS: detect_leaks=0

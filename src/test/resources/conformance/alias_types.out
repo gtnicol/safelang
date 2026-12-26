@@ -1,0 +1,9 @@
+3
+1.5
+10
+[a, b]
+{r: [x], s: [y, z]}
+Box { items: [i], size: 4, hue: Hue.Mix(1, 0.5) }
+6
+2 one
+true

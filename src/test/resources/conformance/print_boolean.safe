@@ -1,0 +1,26 @@
+program print_boolean;
+import io;
+import collections;
+import sorting;
+import strings;
+
+type Inner { boolean on; }
+
+type Flag { boolean on; Inner inner; }
+
+boolean positive(int n) { return n > 0; }
+
+int blank(int n) { return n; }
+
+const Flag FLAG = Flag { on: true, inner: Inner { on: false } };
+
+io:println(positive(1));
+io:println(blank(1));
+io:println(sorting:sorted([1, 2], sorting:ascending));
+io:println(sorting:sorted([1, 2], fn(int a, int b) -> a > b));
+io:println(strings:starts("abc", "a"));
+io:println(strings:blank("abc"));
+io:println(collections:contains([1], 1));
+io:println(FLAG.on);
+io:println(FLAG.inner.on);
+io:println(`${positive(1)} ${FLAG.on}`);

@@ -1,7 +1,9 @@
 package io.safelang.compiler.c;
 
 import io.safelang.ast.ASTNode;
+import io.safelang.ast.FunctionCallNode;
 import io.safelang.ast.LambdaNode;
+import io.safelang.ast.ParameterNode;
 import java.util.List;
 import java.util.Map;
 
@@ -9,13 +11,6 @@ interface CLambdaContext {
 
   /** Mangle a user-supplied identifier to avoid collision with C reserved words. */
   String user(String name);
-
-  /**
-   * Emit {@code safe_retain(lvalue.fieldN);} for each heap-RC field of the given struct type, or
-   * empty string if the type isn't a user struct or has no heap-RC fields. Used by the
-   * closure-capture path so captured structs own their own counted references to heap fields.
-   */
-  String retainStructFields(String lvalue, String type);
 
   boolean has(LambdaNode node);
 
@@ -33,10 +28,6 @@ interface CLambdaContext {
 
   String translate(String type);
 
-  boolean struct(String type);
-
-  boolean enumeration(String type);
-
   /**
    * True when the type is a heap-RC kind (list/map/set/bytes/recursive enum). Closure captures of
    * such types bump the refcount on store and release it when the closure disposes.
@@ -45,6 +36,9 @@ interface CLambdaContext {
 
   String infer(ASTNode node);
 
+  /** True when {@code call} runs the function held by a variable. */
+  boolean closure(FunctionCallNode call);
+
   String body(LambdaNode node);
 
   void define(String code);
@@ -52,4 +46,10 @@ interface CLambdaContext {
   void indent(StringBuilder builder);
 
   void pad(StringBuilder builder);
+
+  /** The type of a parameter, which may follow from the place that the lambda is used in. */
+  String type(ParameterNode parameter);
+
+  /** The type of the result, or null. */
+  String result(LambdaNode node);
 }

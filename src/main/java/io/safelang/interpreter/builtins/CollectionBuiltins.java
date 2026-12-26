@@ -63,7 +63,7 @@ public final class CollectionBuiltins {
             switch (args.getFirst()) {
               case SAFEValue.ListValue list -> SAFEValue.ofInt(list.asList().size());
               case SAFEValue.MapValue map -> SAFEValue.ofInt(map.asMap().size());
-              case SAFEValue.StringValue(String s) -> SAFEValue.ofInt(s.length());
+              case SAFEValue.StringValue text -> SAFEValue.ofInt(text.size());
               case SAFEValue.SetValue set -> SAFEValue.ofInt(set.asSet().size());
               default ->
                   throw new InterpreterException(
@@ -74,13 +74,13 @@ public final class CollectionBuiltins {
         "remove",
         args -> {
           final var list = args.getFirst().asList();
-          final var position = (int) args.get(1).asInt();
+          final var position = args.get(1).asInt();
           if (position < 0 || position >= list.size()) {
             throw new InterpreterException(
                 "remove: index out of bounds (" + position + ", size=" + list.size() + ")");
           }
           final List<SAFEValue> result = new ArrayList<>(list);
-          result.remove(position);
+          result.remove((int) position);
           return SAFEValue.ofList(result);
         });
 
@@ -88,8 +88,8 @@ public final class CollectionBuiltins {
         "slice",
         args -> {
           final var list = args.getFirst().asList();
-          final var start = (int) args.get(1).asInt();
-          final var end = (int) args.get(2).asInt();
+          final var start = args.get(1).asInt();
+          final var end = args.get(2).asInt();
           if (start < 0 || end < start || end > list.size()) {
             throw new InterpreterException(
                 "slice: index out of bounds (start="
@@ -100,7 +100,7 @@ public final class CollectionBuiltins {
                     + list.size()
                     + ")");
           }
-          return SAFEValue.ofList(new ArrayList<>(list.subList(start, end)));
+          return SAFEValue.ofList(new ArrayList<>(list.subList((int) start, (int) end)));
         });
 
     executors.register(
@@ -125,7 +125,7 @@ public final class CollectionBuiltins {
                 if (left.isFloat() || right.isFloat())
                   return Double.compare(left.asFloat(), right.asFloat());
                 if (left.isString() && right.isString())
-                  return left.asString().compareTo(right.asString());
+                  return order(left.asString(), right.asString());
                 if (left.isBoolean() && right.isBoolean())
                   return Boolean.compare(left.asBoolean(), right.asBoolean());
                 throw new InterpreterException(
@@ -166,5 +166,26 @@ public final class CollectionBuiltins {
           result.removeAll(args.get(1).asSet());
           return SAFEValue.ofSet(result);
         });
+  }
+
+  /**
+   * Compares by code point, as C and Wasm do with the UTF-8 bytes. {@code compareTo} puts
+   * characters above U+FFFF before U+E000, because Java stores them as two surrogates.
+   */
+  private static int order(final String left, final String right) {
+    final var length = Math.min(left.length(), right.length());
+    for (int i = 0; i < length; i++) {
+      final var first = left.charAt(i);
+      final var second = right.charAt(i);
+      if (first != second) {
+        final var surrogate = Character.isSurrogate(first);
+        if (surrogate != Character.isSurrogate(second)) {
+          final var other = surrogate ? second : first;
+          if (other > Character.MAX_SURROGATE) return surrogate ? 1 : -1;
+        }
+        return first - second;
+      }
+    }
+    return left.length() - right.length();
   }
 }

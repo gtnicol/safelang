@@ -1,0 +1,96 @@
+program write_while_used;
+
+// A later part of an expression writes to a variable whose value an earlier part still uses. The earlier part keeps
+// the old value, and the parts are evaluated from left to right.
+import collections;
+import functional;
+import io;
+import std;
+import strings;
+
+enum Tree { Leaf, Node(string, string) }
+type Part { string s; }
+type Whole { list<string> v; Part part; }
+
+string first(string a, int n) { return a + "|"; }
+string both(string a, string b = "d") { return a + b; }
+int digits(int a, int b, int c) { return a * 100 + b * 10 + c; }
+int show(int n) { io:println(n); return n; }
+string parts(Part a, string b, int n) { return a.s + b; }
+string text(string s) { return s + " long enough for the heap " + std:str(1); }
+
+// Arguments of functions, of variables with functions, and of builtins
+string x = text("a");
+io:println(first(x, do { x = "b"; string y = text("c"); std:len(y) }));
+x = first(x, do { x = text("d"); 1 });
+io:println(x);
+io:println(both(x, do { x = text("e"); x }));
+int n = 1;
+io:println(digits(n, do { n = 2; n }, n));
+io:println(digits(show(1), show(2), show(3)));
+fn(string, int) -> string h = fn(string a, int n) -> a + std:str(n);
+io:println(h(x, do { x = "b"; 5 }));
+io:println(h("k", do { h = fn(string a, int n) -> "new"; 6 }));
+fn(int, int) -> int pair = fn(int a, int b) -> a * 10 + b;
+io:println(pair(n, do { n = 3; n }));
+x = text("f");
+io:println(strings:replace(x, "f", do { x = text("g"); "w" }));
+set<string> s = #{text("h")};
+io:println(collections:union(s, do { s = #{}; #{"y"} }));
+list<string> l = [text("i")];
+io:println(functional:map(l, do { l = [text("j")]; fn(string s) -> s + "!" }));
+
+// Operators
+list<int> m = [1, 2, 3];
+io:println(m == (do { m = [4]; list<int> y = [7, 8, 9]; y }));
+Part p = Part { s: text("k") };
+io:println(p == (do { p.s = text("l"); p }));
+io:println(p.s + (do { p.s = text("m"); p.s }));
+io:println((do { n = 4; n }) * 10 + n);
+io:println(show(1) + show(2) * show(3));
+x = "a1";
+io:println(x in (do { x = text("n"); ["a1"] }));
+x = x + (do { x = "o"; "p" });
+io:println(x);
+
+// Subjects of case, with a write in a branch and in a guard
+Tree t = Node(text("q"), "r");
+io:println(case t of { Node(a, b): do { t = Leaf; string y = text("s"); a + y }; Leaf: "none"; });
+t = Node(text("q"), "r");
+io:println(case t of { Node(a, b) if (do { t = Leaf; string y = text("s"); b == "x" }): a; Node(a, b): b + a; Leaf: "none"; });
+n = 1;
+io:println(case n of { 1 if (do { n = 2; false }): "one"; 2: "two"; 1: "uno"; _: "none"; });
+
+// Containers, with a write in the index
+l = [text("t"), "b"];
+io:println(l[do { l = ["x", "y"]; 0 }]);
+map<string, string> k = {"k": text("u")};
+io:println(k[do { k = {"k": "w"}; "k" }]);
+list<list<string>> deep = [[text("v")], ["b"]];
+io:println(deep[0][do { deep = [["x"], ["y"]]; 0 }]);
+Whole w = Whole { v: [text("w")], part: Part { s: text("x") } };
+io:println(w.v[do { w.v[0] = "new"; 0 }]);
+io:println(w.v[do { w = Whole { v: [text("y")], part: Part { s: text("z") } }; 0 }]);
+io:println(parts(w.part, w.part.s, do { w.part.s = "new"; w.part = Part { s: "x" }; 1 }));
+x = "abc";
+io:println(x[do { x = text("z"); 0 }]);
+map<string, list<string>> groups = {"k": [text("a")]};
+io:println(groups[do { groups["k"][0] = "new"; "k" }]);
+
+// Appending to the variable that is written
+l = [text("b")];
+l = collections:append(l, do { l = ["z"]; "c" });
+io:println(l);
+m = [1, 2];
+m = collections:append(m, do { m[0] = 9; 3 });
+io:println(m);
+w.v = collections:append(w.v, do { w = Whole { v: [], part: Part { s: "" } }; "d" });
+io:println(w);
+
+// Literals and ranges
+n = 1;
+io:println((n, do { n = 2; n }, n));
+io:println([n, do { n = 3; n }, n]);
+io:println([show(1), show(2)]);
+for i in n..(do { n = 5; n }) { io:println(i); }
+io:println(`${n} ${(do { n = 6; n })} ${n}`);

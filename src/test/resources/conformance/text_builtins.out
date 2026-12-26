@@ -1,0 +1,121 @@
+ AB-CD 
+ AB-CD 
+ AB-CD 
+ ab-cd 
+ ab-cd 
+ ab-cd 
+Ab-cd
+Ab-cd
+Ab-cd
+[ , A, b, -, c, d,  ]
+[ , A, b, -, c, d,  ]
+[ , A, b, -, c, d,  ]
+false
+false
+false
+false
+false
+false
+ dc-bA 
+ dc-bA 
+ dc-bA 
+7
+7
+7
+ Ab-cd 
+ Ab-cd 
+ Ab-cd 
+string
+string
+string
+IEFiLWNkIA==
+IEFiLWNkIA==
+IEFiLWNkIA==
+[ Ab, cd ]
+[ Ab, cd ]
+[ Ab, cd ]
+2
+2
+2
+Ab
+Ab
+Ab
+A
+A
+A
+ A-b--cd 
+ A-b--cd 
+ A-b--cd 
+true
+true
+true
+true
+true
+true
+ Ab-cd  Ab-cd 
+ Ab-cd  Ab-cd 
+ Ab-cd  Ab-cd 
+** Ab-cd 
+** Ab-cd 
+** Ab-cd 
+ Ab-cd **
+ Ab-cd **
+ Ab-cd **
+1
+1
+1
+true
+true
+true
+[b, c, d]
+[b, c, d]
+[b, c, d]
+ Ax-xx 
+ Ax-xx 
+ Ax-xx 
+ Ab-cd  Ab-cd  Ab-cd 
+ Ab-cd  Ab-cd  Ab-cd 
+ Ab-cd  Ab-cd  Ab-cd 
+true
+true
+true
+true
+true
+true
+true
+true
+true
+ Ab-cd  Ab-cd  Ab-cd 
+ Ab-cd  Ab-cd  Ab-cd 
+ Ab-cd  Ab-cd  Ab-cd 
+ Ab-cd /x
+ Ab-cd /x
+ Ab-cd /x
+x Ab-cd y
+x Ab-cd y
+x Ab-cd y
+1
+1
+1
+true
+true
+true
+0
+0
+0
+ Ab-cd  Ab-cd x
+ Ab-cd  Ab-cd x
+ Ab-cd  Ab-cd x
+1
+1
+1
+true
+true
+true
+#{ Ab-cd }
+#{ Ab-cd }
+#{ Ab-cd }
+ Ab-cd 
+15
+1.5
+1AB2

@@ -115,7 +115,7 @@ class StringTests {
     assertEquals("42\ntrue\n3.14", output);
   }
 
-  // ======================== String iteration (Finding #2) ========================
+  // ======================== String iteration ========================
 
   @Test
   void forLoopOverString() {
@@ -146,7 +146,7 @@ class StringTests {
     assertEquals("done", output);
   }
 
-  // ======================== String in operator (Finding #1) ========================
+  // ======================== String in operator ========================
 
   @Test
   void inOperatorOnString() {
@@ -161,7 +161,7 @@ class StringTests {
     assertEquals("true\nfalse", output);
   }
 
-  // ======================== Escape sequences (Finding #7) ========================
+  // ======================== Escape sequences ========================
 
   @Test
   void verticalTabEscape() {

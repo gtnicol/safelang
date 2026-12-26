@@ -1,0 +1,47 @@
+s2s1
+s2
+s1long1
+s3long1
+s1news1
+[s5, s2, s4]
+[s2, s2, s4]
+s4
+s4!
+[s5, s2, s4]
+[s4!, s4, s2]
+[a1, b1, c]
+[s1, s2]
+true
+{s1: long1x, k: long1, s9: s1}
+{s1: s2, k: long1}
+[s1, k, s9]
+[long1x, long1, s1]
+true
+{d: [s1y], e: [p, q]}
+{1: s1s1}
+2
+#{s1, s2, s3}
+#{s1, s2, s3, u}
+#{s2}
+#{s1, s3}
+s6
+(other, 6)
+Name { first: s7z, more: [s7z] }
+Name { first: s7, more: [s8] }
+s1s1bads7
+[Reply.Good(s1, [s1, long1]), Reply.Bad, Reply.Named(Name { first: s7z, more: [s7z] })]
+two
+gone
+[s1, long1, t]
+s3-long1s3s4long1
+[s3s1long1, s3mlong1]
+[w2]
+s1s2
+s2
+cba
+s.1.2.
+s1long1[s5, s2, s4]1s7zs1
+true
+0
+[w1, w2]
+long1

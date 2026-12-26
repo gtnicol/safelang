@@ -1,0 +1,109 @@
+program generic_types;
+
+import collections;
+import io;
+import std;
+import stack;
+import queue;
+import tree;
+
+enum Opt { Has(?T), Nothing }
+enum Seq { Stop, More(?T, Seq) }
+type Pair { ?A left; ?B right; }
+type Bag { list<?T> items; int size; }
+type Point { int x; string name; }
+
+Pair pair(?A a, ?B b) {
+    return Pair { left: a, right: b };
+}
+
+Pair swap(Pair p) {
+    return Pair { left: p.right, right: p.left };
+}
+
+Bag put(Bag bag, ?T item) {
+    return Bag { items: collections:append(bag.items, item), size: bag.size + 1 };
+}
+
+int length(Seq s) {
+    return case s of {
+        Stop: 0;
+        More(x, rest): 1 + length(rest);
+    };
+}
+
+list<?T> listed(Seq s) {
+    return case s of {
+        Stop: [];
+        More(x, rest): collections:append(listed(rest), x);
+    };
+}
+
+?T either(Opt o, ?T other) {
+    return case o of {
+        Has(x): x;
+        Nothing: other;
+    };
+}
+
+const Opt text = Has("a");
+io:println(text);
+io:println(Nothing);
+io:println(either(text, "b"));
+io:println(either(Nothing, 1.5));
+io:println(either(Has(Has(1)), Nothing));
+io:println(Has([1, 2]) == Has([1, 2]));
+io:println(Has(1) == Has("1"));
+io:println(case text of { Has(x): std:str(x) + "!"; Nothing: "none"; });
+
+const Pair p = pair("k", 2.5);
+io:println(p);
+io:println(swap(p));
+io:println(p.left);
+io:println(swap(swap(p)) == p);
+io:println(pair([1], Point { x: 1, name: "n" }));
+Pair changed = p;
+changed.left = 7;
+io:println(changed);
+io:println(p);
+float value = p.right;
+io:println(value + 1.0);
+
+Bag bag = Bag { items: [], size: 0 };
+bag = put(bag, "a");
+bag = put(bag, "b");
+io:println(bag);
+Bag numbers = put(put(Bag { items: [], size: 0 }, 1), 2);
+io:println(numbers.items);
+io:println(put(numbers, 3).size);
+io:println(numbers);
+
+const Seq seq = More(1, More(2, More(3, Stop)));
+io:println(seq);
+io:println(length(seq));
+io:println(listed(seq));
+io:println(length(More("a", Stop)));
+io:println(listed(More(Point { x: 1, name: "a" }, Stop)));
+
+stack:Stack s = stack:create();
+s = stack:push(s, Point { x: 1, name: "p" });
+s = stack:push(s, Point { x: 2, name: "q" });
+const Point top = stack:peek(s);
+io:println(top.name);
+io:println(stack:depth(stack:pop(s)));
+io:println(stack:peek(stack:push(stack:create(), "text")));
+queue:Queue q = queue:enqueue(queue:enqueue(queue:create(), 1.5), 2.5);
+io:println(queue:front(q));
+io:println(queue:front(queue:dequeue(q)));
+
+tree:Tree t = tree:insert(tree:insert(tree:insert(Empty, 5), 3), 8);
+io:println(tree:find(t, 3));
+io:println(tree:find(t, 4));
+io:println(tree:smallest(t));
+io:println(tree:largest(t));
+io:println(tree:count(t));
+const list<Opt> opts = [Has(1), Nothing, Has("x")];
+io:println(opts);
+for o in opts {
+    io:println(either(o, "-"));
+}

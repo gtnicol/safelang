@@ -1,0 +1,17 @@
+program value_keeps_function;
+import io;
+import shadow;
+int twice(int x) { return x * 2; }
+int parameter(int twice) { return twice(twice); }
+int local() { int twice = 10; return twice(twice); }
+int loop() { int result = 0; for twice in [10] { result = twice(twice); } return result; }
+int capture(int twice) { fn(int) -> int outer = fn(int y) -> twice(twice); return outer(1); }
+int lambda(fn(int) -> int outer) { return outer(10); }
+int inner(fn(int) -> int twice) { return do { int twice = 10; twice(twice) }; }
+io:println(parameter(10));
+io:println(local());
+io:println(loop());
+io:println(capture(10));
+io:println(lambda(fn(int twice) -> twice(twice)));
+io:println(inner(fn(int y) -> y + 1));
+io:println(shadow:text("abc"));

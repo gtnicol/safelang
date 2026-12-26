@@ -1,0 +1,23 @@
+module clock;
+import std;
+
+public type Box { public fn() -> int go; }
+
+int tick() { return time(); }
+int steady() { return 7; }
+
+public fn() -> int get() { return tick; }
+public fn() -> int calm() { return steady; }
+public Box box() { return Box { go: tick }; }
+
+public int down(int n)
+decreases(n + time() * 0) { return if (n <= 0) then 0 else down(n - 1); }
+
+public int left(int n)
+decreases(n) { return if (n <= 0) then 0 else right(n - 1); }
+public int right(int n)
+decreases(n) { return if (n <= 0) then time() else left(n - 1); }
+
+public int host() { return std:len(OS); }
+public int guest(int OS) { return OS; }
+public int late(string s, string OS = OS) { return std:len(OS); }

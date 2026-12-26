@@ -1,15 +1,18 @@
 package io.safelang.runtime;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 /**
  * The host-access policy an embedder imposes on a SAFE program. It carries the coarse {@link
  * Capabilities} (on/off per category) plus finer refinements that apply <em>within</em> a granted
  * capability: a filesystem root jail, an HTTP egress allowlist, an exec command/env policy, and the
- * server bind address.
+ * server bind address. It also carries the {@link Limits}.
  *
  * <p>Immutable. The trusted CLI uses {@link #trusted()} (everything granted, no restrictions); an
  * embedder running untrusted code uses {@link #sandbox()} (nothing granted) and opts in.
@@ -22,6 +25,7 @@ public final class HostPolicy {
   private final Set<String> execAllow; // null ⇒ any command
   private final boolean scrubEnv;
   private final String serveBind;
+  private final Limits limits; // null ⇒ those of the thread or the environment
 
   private HostPolicy(
       final Capabilities capabilities,
@@ -29,30 +33,32 @@ public final class HostPolicy {
       final Set<String> netAllow,
       final Set<String> execAllow,
       final boolean scrubEnv,
-      final String serveBind) {
+      final String serveBind,
+      final Limits limits) {
     this.capabilities = capabilities != null ? capabilities : Capabilities.none();
     this.fsRoot = fsRoot;
     this.netAllow = netAllow;
     this.execAllow = execAllow;
     this.scrubEnv = scrubEnv;
     this.serveBind = serveBind != null ? serveBind : "127.0.0.1";
+    this.limits = limits;
   }
 
   /**
    * Everything granted, no path/host/command restrictions — the trusted local CLI / AOT default.
    */
   public static HostPolicy trusted() {
-    return new HostPolicy(Capabilities.all(), null, null, null, false, "127.0.0.1");
+    return new HostPolicy(Capabilities.all(), null, null, null, false, "127.0.0.1", null);
   }
 
   /** Nothing granted — the deny-by-default for embedded/untrusted code. */
   public static HostPolicy sandbox() {
-    return new HostPolicy(Capabilities.none(), null, null, null, false, "127.0.0.1");
+    return new HostPolicy(Capabilities.none(), null, null, null, false, "127.0.0.1", null);
   }
 
   /** A policy granting exactly {@code capabilities}, with no finer restrictions. */
   public static HostPolicy of(final Capabilities capabilities) {
-    return new HostPolicy(capabilities, null, null, null, false, "127.0.0.1");
+    return new HostPolicy(capabilities, null, null, null, false, "127.0.0.1", null);
   }
 
   public Builder toBuilder() {
@@ -69,6 +75,11 @@ public final class HostPolicy {
 
   public String serveBind() {
     return serveBind;
+  }
+
+  /** The limits that were set, or else {@link Limits#current()}. */
+  public Limits limits() {
+    return limits != null ? limits : Limits.current();
   }
 
   /** True when {@code argv0} is permitted by the exec command allowlist (no list ⇒ any command). */
@@ -93,50 +104,49 @@ public final class HostPolicy {
    * Egress policy for an HTTP client request, resolving the URL host to its IP(s) so a name cannot
    * smuggle a request to an internal address (SSRF). When an allowlist is configured, only listed
    * hosts are reachable (a listed host may be internal — the embedder trusts it deliberately).
-   * Otherwise (open egress) any host is reachable <em>except</em> one resolving to a loopback,
-   * link-local/metadata, private, or wildcard address — blocked by default. (DNS may rebind between
-   * this check and the JDK client's own resolution at connect time; this is best-effort.)
+   * Otherwise (open egress) any host is reachable <em>except</em> one resolving to an address in
+   * {@link SpecialAddresses}. Only {@code http} and {@code https} are permitted. (DNS may rebind
+   * between this check and the JDK client's own resolution at connect time; this is best-effort.)
    */
   public boolean egressAllowed(final String url) {
+    return egress(url).isEmpty();
+  }
+
+  /** Why a request to {@code url} is refused, or nothing if it is allowed. */
+  public Optional<String> egress(final String url) {
+    final var refused = Optional.of("host not allowed by egress policy: " + url);
+    if (url.chars().anyMatch(character -> character <= ' ' || character > '~')) return refused;
     final String host;
+    final String scheme;
+    final int port;
     try {
-      host = java.net.URI.create(url).getHost();
+      final var uri = java.net.URI.create(url);
+      host = uri.getHost();
+      scheme = uri.getScheme();
+      port = uri.getPort();
     } catch (final IllegalArgumentException malformed) {
-      return false;
+      return refused;
     }
-    if (host == null) {
-      return false;
+    if (host == null
+        || port > 65535
+        || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+      return refused;
     }
     if (netAllow != null) {
-      return hostAllowed(host);
+      // An IPv6 address is in brackets in the URL and without them in the list.
+      final var name = host.startsWith("[") ? host.substring(1, host.length() - 1) : host;
+      return hostAllowed(name) ? Optional.empty() : refused;
     }
     try {
       for (final var address : java.net.InetAddress.getAllByName(host)) {
-        if (isInternal(address)) {
-          return false;
+        if (SpecialAddresses.contains(address)) {
+          return refused;
         }
       }
     } catch (final java.net.UnknownHostException unresolved) {
-      return false;
+      return Optional.of("cannot resolve host: " + url);
     }
-    return true;
-  }
-
-  private static boolean isInternal(final java.net.InetAddress address) {
-    if (address.isLoopbackAddress()
-        || address.isLinkLocalAddress() // 169.254/16 (incl. 169.254.169.254 metadata), fe80::/10
-        || address.isSiteLocalAddress() // 10/8, 172.16/12, 192.168/16, fec0::/10
-        || address.isAnyLocalAddress() // 0.0.0.0, ::
-        || address.isMulticastAddress()) {
-      return true;
-    }
-    // Ranges the JDK's classifiers miss: IPv6 unique-local fc00::/7 (not site-local per the JDK)
-    // and IPv4 carrier-grade NAT 100.64.0.0/10.
-    final var bytes = address.getAddress();
-    if (bytes.length == 16 && (bytes[0] & 0xfe) == 0xfc) {
-      return true;
-    }
-    return bytes.length == 4 && (bytes[0] & 0xff) == 100 && (bytes[1] & 0xc0) == 0x40;
+    return Optional.empty();
   }
 
   /**
@@ -152,6 +162,7 @@ public final class HostPolicy {
    * operation is a residual window; the jail is hardened-best-effort against a co-located attacker.
    */
   public Path resolve(final String path) throws IOException {
+    if (path.indexOf('\0') >= 0) throw new IOException("path contains a zero byte");
     if (fsRoot == null) {
       return Path.of(path);
     }
@@ -161,7 +172,9 @@ public final class HostPolicy {
       throw new IOException("path escapes the sandbox root: " + path);
     }
     var ancestor = candidate;
-    while (ancestor != null && !java.nio.file.Files.exists(ancestor)) {
+    // NOFOLLOW_LINKS: a dangling symlink counts as existing, so toRealPath rejects it below instead
+    // of its name being treated as a new file that a later write would create outside the root.
+    while (ancestor != null && !Files.exists(ancestor, LinkOption.NOFOLLOW_LINKS)) {
       ancestor = ancestor.getParent();
     }
     if (ancestor == null) {
@@ -182,6 +195,7 @@ public final class HostPolicy {
     private Set<String> execAllow;
     private boolean scrubEnv;
     private String serveBind;
+    private Limits limits;
 
     private Builder(final HostPolicy base) {
       this.capabilities = base.capabilities;
@@ -190,6 +204,7 @@ public final class HostPolicy {
       this.execAllow = base.execAllow;
       this.scrubEnv = base.scrubEnv;
       this.serveBind = base.serveBind;
+      this.limits = base.limits;
     }
 
     public Builder capabilities(final Capabilities value) {
@@ -222,8 +237,13 @@ public final class HostPolicy {
       return this;
     }
 
+    public Builder limits(final Limits value) {
+      this.limits = value;
+      return this;
+    }
+
     public HostPolicy build() {
-      return new HostPolicy(capabilities, fsRoot, netAllow, execAllow, scrubEnv, serveBind);
+      return new HostPolicy(capabilities, fsRoot, netAllow, execAllow, scrubEnv, serveBind, limits);
     }
   }
 }

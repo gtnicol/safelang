@@ -1,0 +1,22 @@
+program print_types;
+import io;
+import std;
+
+int max(int a, int b) { return if (a > b) then a else b; }
+
+int sum(list<int> items) {
+    int total = 0;
+    for item in items { total = total + item; }
+    return total;
+}
+
+const string TEXT = "SAFE";
+const set<int> ITEMS = #{1, 3};
+
+io:println(max(3, 5));
+io:println(sum([1, 2]));
+io:println(TEXT[0]);
+io:println(TEXT[0] + TEXT[3]);
+io:println(`${TEXT[1]} ${3 in ITEMS} ${2 in ITEMS}`);
+io:println(std:str(3 in ITEMS));
+io:println(3 in [1, 2]);

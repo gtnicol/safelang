@@ -1,8 +1,7 @@
 package io.safelang.compiler.c;
 
 import io.safelang.ast.ASTNode;
-import io.safelang.ast.EnumDeclarationNode;
-import java.util.Map;
+import java.util.List;
 
 /**
  * Context exposed to {@link CBuiltinResolver} so it can compile sub-expressions, query inferred
@@ -14,15 +13,26 @@ interface CBuiltinContext {
   /** Recursively compile an AST node back through the top-level visitor. */
   String emit(ASTNode node);
 
+  /** The value of {@code node}, with a reference that the receiver takes over. */
+  String own(ASTNode node);
+
+  /** Statements that drop the references {@code value} holds. */
+  String release(String value, String type);
+
+  /** True for a value that nothing else holds. */
+  boolean isTemporary(ASTNode node);
+
+  /** The SAFE_KIND_* constant for the type, or "0". */
+  String kind(String type);
+
+  /** The text of the value of {@code node}, as a string that the receiver owns. */
+  String render(ASTNode node);
+
   /** Best-effort SAFE type inference. */
   String infer(ASTNode node);
 
-  /**
-   * Whether {@code node} produces a FRESH, OWNED heap value (a +1 the receiver must release) — a
-   * heap-RC type that is a fresh producer (call / constructor / map read), not a borrowed alias.
-   * Used to release throwaway heap temporaries passed to a borrowing builtin.
-   */
-  boolean isFreshHeap(ASTNode node);
+  /** Emit the builtin {@code append(list, value)}. */
+  String append(List<ASTNode> arguments);
 
   /** Wrap a raw C value as a {@code SAFEValue} union of the given SAFE type. */
   String wrap(String code, String type);
@@ -33,19 +43,12 @@ interface CBuiltinContext {
   /** {@code map<K, V>} → key type {@code K}. */
   String keyed(String type);
 
-  boolean isPointerType(String type);
+  /** True for types whose values are stored behind a pointer. */
+  boolean isCompound(String type);
 
   boolean isIntegerKeyed(String key);
 
   boolean isFloatKeyed(String key);
-
-  boolean isGenericType(String type);
-
-  /** Map a SAFE type name to SAFE_KIND_* constant ("0" for scalars). */
-  String safeKindOf(String type);
-
-  /** Enum registry — for distinguishing enum-typed values during list append. */
-  Map<String, EnumDeclarationNode> enumerations();
 
   /** Printf format specifier for an expression (delegates to {@link CFormatResolver}). */
   String format(ASTNode node);
@@ -57,6 +60,9 @@ interface CBuiltinContext {
 
   /** C-escape a Java string literal for embedding in printf. */
   String escape(String text);
+
+  /** The string {@code value} as a value of the program. */
+  String text(String value);
 
   /**
    * True for compound types ({@code list}/{@code tuple}/{@code map}/struct/enum) needing a

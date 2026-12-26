@@ -1,0 +1,17 @@
+program top_level;
+import io;
+
+int poke(list<int> v) {
+  v[0] = 9;
+  return v[0];
+}
+
+list<int> a = [1, 2];
+list<int> b = a;
+int r = poke(a);
+b[1] = 8;
+fn() -> int f = fn() -> a[0];
+a[0] = 5;
+io:println(`1 ${r}`);
+io:println(`${a[1]} ${b[1]}`);
+io:println(f());

@@ -1,0 +1,13 @@
+program unused_case;
+
+// A case without a matching branch does nothing if nothing uses its value, also inside other expressions.
+import io;
+
+int show(int n) { io:println(n); return n; }
+
+int x = 1;
+case x of { 1: case x of { 2: show(2); }; _: show(3); };
+do { case x of { 2: show(4); } };
+if (x == 1) then (case x of { 2: show(5); }) else show(6);
+case x of { 1: do { show(7); case x of { 2: show(8); } }; };
+io:println("end");

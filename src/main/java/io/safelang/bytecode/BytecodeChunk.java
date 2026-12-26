@@ -2,13 +2,21 @@ package io.safelang.bytecode;
 
 import java.util.Arrays;
 
-/** Growable byte array for emitting bytecode instructions. */
+/**
+ * Growable byte array for emitting bytecode instructions. A number that does not fit into its field
+ * is an error.
+ */
 public class BytecodeChunk {
 
+  private final String owner;
   private byte[] data;
   private int size;
 
-  public BytecodeChunk() {
+  /**
+   * @param owner the function that the code belongs to, or null for the main code
+   */
+  public BytecodeChunk(final String owner) {
+    this.owner = owner;
     this.data = new byte[256];
     this.size = 0;
   }
@@ -20,6 +28,7 @@ public class BytecodeChunk {
 
   /** Emit a single byte */
   public void emitByte(final int b) {
+    limit(b, 0xFF);
     ensure(1);
     data[size++] = (byte) b;
   }
@@ -31,6 +40,7 @@ public class BytecodeChunk {
 
   /** Emit a 2-byte unsigned short (big-endian) */
   public void emitShort(final int value) {
+    limit(value, 0xFFFF);
     ensure(2);
     data[size++] = (byte) ((value >> 8) & 0xFF);
     data[size++] = (byte) (value & 0xFF);
@@ -50,10 +60,25 @@ public class BytecodeChunk {
     return position;
   }
 
-  /** Patch a 2-byte value at the given position (for jump targets) */
-  public void patch(final int position, final int value) {
-    data[position] = (byte) ((value >> 8) & 0xFF);
-    data[position + 1] = (byte) (value & 0xFF);
+  /** Let the jump whose 2-byte offset is at {@code position} end at {@code target}. */
+  public void patch(final int position, final int target) {
+    final var offset = target - (position + 2);
+    if (offset < Short.MIN_VALUE || offset > Short.MAX_VALUE) {
+      throw tooLarge(owner, "a jump spans " + Math.abs(offset) + " bytes");
+    }
+    data[position] = (byte) ((offset >> 8) & 0xFF);
+    data[position + 1] = (byte) (offset & 0xFF);
+  }
+
+  private void limit(final int value, final int maximum) {
+    if (value < 0) throw new BytecodeException("Negative operand: " + value);
+    if (value > maximum) throw tooLarge(owner, value + " exceeds " + maximum);
+  }
+
+  static BytecodeException tooLarge(final String owner, final String reason) {
+    final var subject =
+        owner == null ? "The main code" : "Function '" + owner.replace('$', ':') + "'";
+    return new BytecodeException(subject + " is too large for the bytecode target: " + reason);
   }
 
   /** Get the compiled bytecode as a byte array */

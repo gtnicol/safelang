@@ -1,0 +1,130 @@
+program text_sharing;
+import io;
+import std;
+import strings;
+import collections;
+import option;
+import functional;
+import stack;
+
+type Name { string first; list<string> more; }
+enum Reply { Good(string, list<string>), Named(Name), Bad }
+enum Tree { Leaf(string), Node(Tree, Tree) }
+
+const string LONG = "long" + 1;
+const list<string> WORDS = ["w" + 1, "w" + 2];
+
+string make(int n) { return "s" + n; }
+string same(string s) { return s; }
+?T any(?T x) { return x; }
+string chosen(boolean b, string s) { return if (b) then s else LONG; }
+string changed(string s) { string old = s; s = "new"; return old + s; }
+Reply reply(int n) { return if (n > 0) then Good(make(n), [make(n), LONG]) else Bad; }
+string read(Reply r) {
+  return case r of { Good(s, l): s + l[0]; Named(n): n.first; Bad: "bad"; };
+}
+list<string> leaves(Tree t) {
+  return case t of { Leaf(s): [s]; Node(a, b): functional:fold(leaves(b), leaves(a), fn(list<string> x, string y) -> collections:append(x, y)); };
+}
+fn(string) -> string bind(string s) { return fn(string t) -> s + t + LONG; }
+
+string a = make(1);
+string b = a;
+a = make(2);
+io:println(a + b);
+a = same(a);
+a = a;
+io:println(a);
+io:println(any(any(b)) + any(LONG));
+io:println(chosen(true, make(3)) + chosen(false, make(3)));
+io:println(changed(b) + b);
+
+list<string> items = [a, a, make(4)];
+list<string> copy = items;
+items[0] = make(5);
+a = "gone";
+io:println(items);
+io:println(copy);
+string element = copy[2];
+copy = [];
+io:println(element);
+for x in items { x = x + "!"; element = x; }
+io:println(element);
+io:println(items);
+io:println(collections:reverse(collections:slice(collections:append(items, element), 1, 4)));
+io:println(collections:sort(["b" + 1, "a" + 1, "c"]));
+io:println(collections:unique([make(1), make(1), make(2)]));
+io:println(collections:contains(items, make(5)));
+
+map<string, string> table = {make(1): make(2), "k": LONG};
+string key = make(1);
+map<string, string> kept = table;
+table[key] = table["k"];
+table[make(1)] = table[make(1)] + "x";
+table[make(9)] = key;
+key = "gone";
+io:println(table);
+io:println(kept);
+io:println(collections:keys(table));
+io:println(collections:values(table));
+io:println(make(9) in table);
+map<string, list<string>> deep = {"d": [make(1)]};
+deep["d"][0] = deep["d"][0] + "y";
+deep["e"] = strings:split("p,q", ",");
+io:println(deep);
+map<int, string> numbers = {1: make(1)};
+numbers[1] = numbers[1] + numbers[1];
+io:println(numbers);
+
+set<string> group = #{make(1), make(1), make(2)};
+io:println(collections:size(group));
+group = collections:add(collections:add(group, make(3)), make(3));
+io:println(group);
+io:println(collections:union(group, #{"u"}));
+io:println(collections:intersect(group, #{make(2)}));
+io:println(collections:difference(group, #{make(2)}));
+
+(string, int) pair = (make(6), 6);
+const (left, right) = pair;
+pair = ("other", right);
+io:println(left);
+io:println(pair);
+
+Name name = Name { first: make(7), more: [make(8)] };
+Name twin = name;
+name.first = twin.first + "z";
+name.more[0] = name.first;
+io:println(name);
+io:println(twin);
+
+Reply good = reply(1);
+Reply again = good;
+good = reply(0);
+io:println(read(again) + read(good) + read(Named(twin)));
+io:println([again, good, Named(name)]);
+io:println(case make(2) of { "s1": "one"; "s2": "two"; default: "none"; });
+io:println(case a + "" of { "gone": a; default: "none"; });
+Tree tree = Node(Leaf(make(1)), Node(Leaf(LONG), Leaf("t")));
+io:println(leaves(tree));
+
+fn(string) -> string tied = bind(make(3));
+io:println(tied("-") + tied(make(4)));
+io:println(functional:map([make(1), "m"], tied));
+io:println(functional:filter(WORDS, fn(string w) -> w == "w" + 2));
+io:println(option:unwrap(Some(make(1)), "none") + option:unwrap(None, make(2)));
+io:println(stack:peek(stack:push(stack:push(stack:create(), make(1)), make(2))));
+
+string e = "";
+for part in strings:split("a-b-c", "-") { e = part + e; }
+io:println(e);
+for c in make(12) { io:print(c + "."); }
+io:println("");
+io:println(`${make(1)}${LONG}${items}${1}${name.first}${same(b)}`);
+io:println(make(1) == make(1) && make(1) != make(2));
+int left_over = 2;
+while (std:len(make(left_over)) == 2 && left_over > 0) bound (5) { left_over = left_over - 1; }
+io:println(left_over);
+make(1);
+[make(1), LONG];
+io:println(WORDS);
+io:println(LONG);

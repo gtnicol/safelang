@@ -1,0 +1,30 @@
+program qualified;
+
+// A type of a module is the same type with and without its module, although file has other enums with Ok and Err.
+import datetime;
+import file;
+import io;
+import json;
+
+enum Reply { Has(json:ParseResult), No }
+type Box { json:ParseResult result; }
+
+string kind(json:ParseResult r) { return case r of { Ok(v): json:kind(v); Err(e): e; }; }
+json:ParseResult read(string text) { return json:parse(text); }
+int count(Reply r) { return case r of { Has(p): case p of { Ok(v): json:count(v); Err(e): 0; }; No: -1; }; }
+int year(datetime:Timestamp t) { return t.millis / 31556952000 + 1970; }
+
+io:println(kind(json:parse("1")) + ", " + kind(Err("none")));
+io:println(case read("[1]") of { Ok(v): json:count(v); Err(e): 0; });
+json:ParseResult single = json:parse("[1, 2]");
+io:println(case single of { Ok(v): json:count(v); Err(e): 0; });
+Box box = Box { result: single };
+io:println(case box.result of { Ok(v): json:count(v); Err(e): 0; });
+list<json:ParseResult> all = [single, json:parse("x")];
+for r in all { io:println(kind(r)); }
+map<string, json:ParseResult> named = {"a": single};
+io:println(case named["a"] of { Ok(v): json:count(v); Err(e): 0; });
+fn(json:ParseResult) -> int size = fn(json:ParseResult r) -> case r of { Ok(v): json:count(v); Err(e): 0; };
+io:println(size(single));
+io:println(`${count(Has(single))} ${count(No)}`);
+io:println(year(datetime:create(2020, 6, 2, 3, 4, 5)));

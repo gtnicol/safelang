@@ -1,0 +1,12 @@
+module fallback;
+
+import std;
+
+const int SIZE = 5;
+public const string NAME = "module";
+
+int twice(int n = SIZE) { return n * 2; }
+
+public int sum(int a, int b = twice(), int c = twice(a) + SIZE) { return a * 10000 + b * 100 + c; }
+public string label(string s = NAME, int n = len(s)) { return s + std:str(n); }
+public ?T pick(list<?T> l, int at = std:len(l) - 1) { return l[at]; }

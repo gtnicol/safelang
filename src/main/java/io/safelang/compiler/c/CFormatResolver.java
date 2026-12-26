@@ -1,8 +1,11 @@
 package io.safelang.compiler.c;
 
 import io.safelang.ast.*;
+import java.util.Set;
 
 final class CFormatResolver {
+
+  private static final Set<String> SCALARS = Set.of("int", "uint", "float", "string", "boolean");
 
   private final CFormatContext context;
 
@@ -20,7 +23,10 @@ final class CFormatResolver {
         case LiteralNode.BoolLiteral ignored -> "%d";
       };
     }
-    if (node instanceof FunctionCallNode call) {
+    if (node instanceof FunctionCallNode call && !context.closure(call)) {
+      // The names below are only for builtins whose type is not known here.
+      final var type = context.infer(call);
+      if (type != null && SCALARS.contains(type)) return specifier(type);
       final var name = call.name();
       if ("len".equals(name)
           || "int".equals(name)

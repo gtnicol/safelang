@@ -1,0 +1,119 @@
+program generic_values;
+
+import io;
+import std;
+import option;
+import result;
+
+type Point { int x; string name; }
+enum Color { Red, Green, Custom(int, string) }
+enum Chain { End, Link(string, Chain) }
+
+?T same(?T value) {
+    return value;
+}
+
+?T choose(boolean first, ?T a, ?T b) {
+    return if (first) then a else b;
+}
+
+string show(?T value) {
+    return `<${value}> ` + std:str(value);
+}
+
+boolean equal(?T a, ?T b) {
+    return a == b;
+}
+
+boolean before(?T a, ?T b) {
+    return a < b;
+}
+
+?T twice(?T value) {
+    ?T copy = value;
+    copy = copy + value;
+    return copy;
+}
+
+int kept(?T value, int times) {
+    ?T last = value;
+    for i in 0..times {
+        last = same(last);
+    }
+    return if (last == value) then times else 0;
+}
+
+io:println(same(1));
+io:println(same(7u));
+io:println(same(-2.5));
+io:println(same("text"));
+io:println(same(true));
+io:println(same(Point { x: 1, name: "one" }));
+io:println(same(Custom(3, "teal")));
+io:println(same(Red));
+io:println(same(Link("a", Link("b", End))));
+io:println(same([1, 2]));
+io:println(same(["a", "b"]));
+io:println(same({"k": [1.5]}));
+io:println(same(#{3, 1}));
+io:println(same((1, "two", 3.5)));
+
+const Point p = same(Point { x: 7, name: "seven" });
+io:println(p.x + 1);
+int n = same(20) + same(22);
+io:println(n);
+string s = same("a") + same("b");
+io:println(s);
+float f = same(1.5) * 2.0;
+io:println(f);
+boolean flag = !same(false) && same(true);
+io:println(flag);
+
+io:println(choose(true, 1.5, 2.5));
+io:println(choose(false, "x", "y"));
+io:println(choose(false, [1], [2, 3]));
+io:println(choose(true, Point { x: 2, name: "p" }, Point { x: 3, name: "q" }));
+
+io:println(show(1));
+io:println(show(2.0));
+io:println(show("s"));
+io:println(show(false));
+io:println(show([Point { x: 1, name: "z" }]));
+io:println(show(Green));
+io:println(show((1, ("in", 2.5))));
+
+io:println(equal(1, 1));
+io:println(equal("ab", "a" + "b"));
+io:println(equal(0.5, 0.25));
+io:println(equal([1, 2], [1, 2]));
+io:println(equal([[1], [2]], [[1], [3]]));
+io:println(equal(Point { x: 1, name: "a" }, Point { x: 1, name: "a" }));
+io:println(equal(Custom(1, "a"), Custom(1, "b")));
+io:println(equal(Link("a", End), Link("a", End)));
+io:println(equal({"a": 1, "b": 2}, {"b": 2, "a": 1}));
+io:println(equal(#{1, 2}, #{2, 1}));
+io:println(equal((1, "a"), (1, "a")));
+
+io:println(before(1, 2));
+io:println(before(2.5, 1.5));
+io:println(before(1u, 7u));
+io:println(twice(21));
+io:println(twice(1.25));
+io:println(twice("ab"));
+
+io:println(kept([Point { x: 1, name: "a" }], 50));
+io:println(kept("text", 50));
+
+io:println(option:unwrap(option:Some(2.5), 0.0));
+io:println(option:unwrap(option:Some("a"), "b"));
+io:println(option:unwrap(option:Some([1, 2]), [0]));
+io:println(option:Some(Point { x: 5, name: "five" }));
+const option:Option none = None;
+io:println(option:unwrap(none, "default"));
+io:println(result:unwrap(result:Ok(["a"]), ["b"]));
+
+io:println([1, 2] == [1, 2]);
+io:println(Point { x: 1, name: "a" } != Point { x: 2, name: "a" });
+io:println(Custom(2, "b") == Custom(2, "b"));
+io:println((1, "a") == (1, "b"));
+io:println({"a": [1]} == {"a": [1]});

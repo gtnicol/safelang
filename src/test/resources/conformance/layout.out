@@ -1,0 +1,14 @@
+First { second: Second { third: Third { x: 4 } }, choice: Choice.Picked(Third { x: 5 }) }
+First { second: Second { third: Third { x: 6 } }, choice: Choice.Empty }
+false
+Link { next: Next.More(Link { next: Next.More(Link { next: Next.More(Link { next: Next.More(Link { next: Next.End, name: ai }, [Link { next: Next.End, name: l }]), name: a }, [Link { next: Next.More(Link { next: Next.End, name: ai }, [Link { next: Next.End, name: l }]), name: a }, Link { next: Next.End, name: b }]), name: n1 }, [Link { next: Next.More(Link { next: Next.End, name: ai }, [Link { next: Next.End, name: l }]), name: a }, Link { next: Next.End, name: b }]), name: n2 }, [Link { next: Next.More(Link { next: Next.End, name: ai }, [Link { next: Next.End, name: l }]), name: a }, Link { next: Next.End, name: b }]), name: n3 }
+[Link { next: Next.More(Link { next: Next.End, name: ai }, [Link { next: Next.End, name: l }]), name: a }, Link { next: Next.End, name: b }]
+false
+{k: Next.End, m: Next.More(Link { next: Next.End, name: ai }, [Link { next: Next.End, name: l }])}
+true
+Next.End
+Value.Object(Fields.Field(a, Value.Number(1), Fields.Field(b, Value.Object(Fields.Done), Fields.Done)))
+101
+Gamma { alpha: Alpha.ToBeta(Beta.ToGamma(Gamma { alpha: Alpha.Stop, either: 1, pair: (1, Late { text: x }) })), either: Alpha.ToBeta(Beta.Halt), pair: (2, Late { text: y }) }
+true
+Mine { outer: Outer { inner: Inner { x: 3 }, kind: Kind.Late(Text { text: t }) } }

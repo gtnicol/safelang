@@ -1,0 +1,16 @@
+?T id(?T x) { return x; } ## io:println(id(5)); io:println(id("a")); io:println(id([1, 2])); io:println(id({"a": 1})); io:println(id(1.5) + 1.0); io:println(id(#{3})); io:println(id((1, "b")));
+?T pick(boolean c, ?T a, ?T b) { return if (c) then a else b; } ## io:println(pick(true, 1, 2)); io:println(pick(false, "x", "y")); io:println(pick(true, [1], [2]));
+list<?T> twice(list<?T> l) { return collections:append(l, l[0]); } ## io:println(twice([1, 2])); io:println(twice(["a"])); io:println(twice([(1, "a")]));
+int|float add(int|float a, int|float b) { return a + b; } ## io:println(add(1, 2)); io:println(add(1, 2.5)); io:println(add(1.5, 2.5));
+float half(float x) { return x / 2.0; } ## float z = 0.0; io:println(half(5.0)); io:println(half(z / z));
+int f(int x) requires(x > 0) ensures(result > x) { return x * 2 - 3; } ## io:println(f(5)); io:println(f(2));
+int f(int x) requires(x > 0) { return x; } ## io:println(f(3)); io:println(f(0));
+int x = 3; assert(x == 3); io:println("ok"); assert(x == 4);
+list<int> l = [1, 2, 3]; io:println(functional:map(l, fn(int x) -> x * 2)); io:println(functional:filter(l, fn(int x) -> x > 1)); io:println(functional:fold(l, 0, fn(int a, int b) -> a + b));
+list<int> l = [3, 1, 2]; io:println(functional:map(l, fn(int x) -> `<${x}>`)); io:println(functional:flatmap(l, fn(int x) -> [x, x]));
+int k = 10; fn(int) -> int f = fn(int x) -> x + k; k = 20; io:println(f(1)); io:println([f(2), f(3)]);
+int add(int a, int b = 5) { return a + b; } ## io:println(add(1)); io:println(add(1, 2));
+const int A = 2; const int B = A * 3; ## io:println(A + B);
+(int, string) pair() { return (4, "four"); } ## const (n, s) = pair(); io:println(n); io:println(s); io:println(pair());
+io:println(collections:contains([[1], [2]], [2])); io:println([2] in [[1], [2]]); io:println(collections:contains([(1, "a")], (1, "a"))); io:println(collections:count([[1], [1]], [1])); io:println(collections:unique([[1], [1], [2]]));
+enum E { A, B(string) } ## list<E> l = [A, B("x")]; io:println(B("x") in l); io:println(collections:contains(l, B("y"))); io:println(collections:contains(#{A, B("x")}, B("x"))); io:println(collections:contains({B("k"): 1}, B("k")));

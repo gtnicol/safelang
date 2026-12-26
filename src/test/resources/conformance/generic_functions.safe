@@ -1,0 +1,81 @@
+program generic_functions;
+
+import collections;
+import io;
+import std;
+import functional;
+
+type Point { int x; string name; }
+
+?U apply(?T value, fn(?T) -> ?U change) {
+    return change(value);
+}
+
+fn(?T) -> ?T both(fn(?T) -> ?T first, fn(?T) -> ?T second) {
+    return fn(?T value) -> second(first(value));
+}
+
+fn(int) -> ?T constant(?T value) {
+    return fn(int ignored) -> value;
+}
+
+list<?U> mapped(list<?T> items, fn(?T) -> ?U change) {
+    list<?U> result = [];
+    for item in items {
+        result = collections:append(result, change(item));
+    }
+    return result;
+}
+
+int next(int n) {
+    return n + 1;
+}
+
+string label(Point p) {
+    return p.name + std:str(p.x);
+}
+
+float half(float f) {
+    return f / 2.0;
+}
+
+const list<Point> points = [Point { x: 1, name: "a" }, Point { x: 2, name: "b" }];
+
+io:println(apply(1, next));
+io:println(apply(5.0, half));
+io:println(apply(points[1], label));
+io:println(apply("a", fn(string s) -> [s, s]));
+io:println(apply([1, 2, 3], fn(list<int> xs) -> std:len(xs)));
+const Point created = apply(2, fn(int n) -> Point { x: n, name: "made" });
+io:println(created.name);
+const fn(int) -> int two = both(next, next);
+io:println(two(1));
+const fn(float) -> float quarter = both(half, half);
+io:println(quarter(1.0));
+const fn(string) -> string loud = both(fn(string s) -> s + "!", fn(string s) -> s + "?");
+io:println(loud("a"));
+const fn(int) -> list<string> fixed = constant(["c"]);
+io:println(fixed(0));
+io:println(collections:append(fixed(1), "d"));
+
+io:println(mapped([1, 2], next));
+io:println(mapped(points, label));
+io:println(mapped([1, 2], fn(int n) -> n * 1.5));
+io:println(mapped(["a"], fn(string s) -> (s, 1)));
+io:println(functional:map([1, 2, 3], fn(x) -> x * 2));
+io:println(functional:map([1.5, 2.5], fn(x) -> x * 2.0));
+io:println(functional:map(["a", "b"], fn(x) -> x + "!"));
+io:println(functional:map([1, 2], fn(x) -> [x]));
+io:println(functional:filter([1, 2, 3, 4], fn(x) -> x % 2 == 0));
+io:println(functional:filter(points, fn(Point p) -> p.x > 1));
+io:println(functional:filter(["a", "bb"], fn(string s) -> std:len(s) > 1));
+io:println(functional:fold([1, 2, 3], 0, fn(a, x) -> a + x));
+io:println(functional:fold([1.5, 2.5], 0.0, fn(a, x) -> a + x));
+io:println(functional:fold(["a", "b"], "", fn(a, x) -> a + x));
+io:println(functional:fold([1, 2], "", fn(string a, int x) -> a + std:str(x)));
+io:println(functional:fold(points, 0, fn(int a, Point p) -> a + p.x));
+io:println(functional:fold([1, 2], [], fn(list<int> a, int x) -> collections:append(a, x)));
+io:println(functional:flatmap([1, 2], fn(x) -> [x, x * 10]));
+io:println(functional:flatmap(["a"], fn(string s) -> [s, s]));
+functional:each(["x", "y"], fn(string s) -> io:println(s));
+functional:each(points, fn(Point p) -> io:println(p));

@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.safelang.runtime.PersistentMap;
 import io.safelang.runtime.SAFEValue;
 import java.util.ArrayList;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /** Structural-sharing map: insertion order, value semantics, and scale (no O(N²) clone). */
@@ -59,12 +60,10 @@ class PersistentMapTests {
   }
 
   @Test
-  void testMapValueSemanticsViaCopy() {
+  void testMapWriteLeavesReceiverUnchanged() {
     // A SAFE map copy is unaffected by a mutation of the original (value semantics).
-    final var original = SAFEValue.ofMap(new java.util.LinkedHashMap<>());
-    original.setEntry(k(1), v("a"));
-    final var copy = original.copy();
-    original.setEntry(k(1), v("mutated"));
+    final var copy = SAFEValue.ofMap(Map.of(k(1), v("a")));
+    final var original = copy.with(k(1), v("mutated"));
     assertEquals(v("a"), copy.entry(k(1)), "the copy must not see the original's later mutation");
     assertEquals(v("mutated"), original.entry(k(1)));
   }

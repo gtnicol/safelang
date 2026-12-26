@@ -3,11 +3,11 @@ package io.safelang.interpreter.builtins;
 import io.safelang.runtime.BinaryFileHandle;
 import io.safelang.runtime.BuiltinExecutors;
 import io.safelang.runtime.FileHandle;
+import java.io.BufferedReader;
 import java.io.Writer;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.Scanner;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
@@ -23,14 +23,14 @@ public final class BuiltinRegistration {
 
   /**
    * Register every builtin category against {@code executors}. The supplier and handle tables let
-   * callers install their own output writer / stdin scanner / random source / file-handle maps;
-   * this helper does not own any shared state beyond delegating the eight {@code
-   * *Builtins.register} calls.
+   * callers install their own output writer / stdin input / random source / file-handle maps; this
+   * helper does not own any shared state beyond delegating the eight {@code *Builtins.register}
+   * calls.
    */
   public static void registerAll(
       final BuiltinExecutors executors,
       final Supplier<Writer> output,
-      final Scanner scanner,
+      final BufferedReader input,
       final Random[] random,
       final Map<Integer, FileHandle> handles,
       final Map<Integer, BinaryFileHandle> binaries,
@@ -38,7 +38,7 @@ public final class BuiltinRegistration {
       final AtomicInteger counter,
       final List<String> arguments,
       final io.safelang.runtime.HostPolicy policy) {
-    IoBuiltins.register(executors, output, scanner);
+    IoBuiltins.register(executors, output, input);
     MathBuiltins.register(executors, random);
     StringBuiltins.register(executors);
     CollectionBuiltins.register(executors);
@@ -61,8 +61,9 @@ public final class BuiltinRegistration {
   private static void gate(
       final BuiltinExecutors executors, final io.safelang.runtime.Capabilities capabilities) {
     for (final var builtin : io.safelang.runtime.BuiltinRegistry.all()) {
-      final var capability = io.safelang.runtime.BuiltinRegistry.capability(builtin.name());
-      if (capability != null && !capabilities.granted(capability)) {
+      for (final var capability :
+          io.safelang.runtime.BuiltinRegistry.capabilities(builtin.name())) {
+        if (capabilities.granted(capability)) continue;
         executors.register(
             builtin.name(),
             args -> {

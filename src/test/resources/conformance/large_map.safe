@@ -1,0 +1,26 @@
+program large_map;
+import io;
+import collections;
+map<string, int> words = {"start": 0};
+map<int, string> numbers = {0: "0"};
+map<float, list<int>> lists = {0.5: [0]};
+for i in 1..200 {
+    words[`w${i}`] = i;
+    numbers[i * 1024] = `${i}`;
+    lists[i + 0.5] = [i];
+}
+map<string, int> before = words;
+words["w1"] = 1001;
+numbers[1024] = "back";
+lists[1.5] = [1, 1];
+io:println(words["w1"] + words["w200"]);
+io:println(numbers[1024] + numbers[204800]);
+io:println(lists[1.5]);
+io:println(lists[200.5]);
+io:println(collections:size(words) + collections:size(numbers) + collections:size(lists));
+io:println(before["w1"]);
+io:println(collections:size(before));
+io:println(before["w77"]);
+int total = 0;
+for key in collections:keys(before) { total = total * 3 % 1000003 + before[key]; }
+io:println(total);

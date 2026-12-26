@@ -1,0 +1,28 @@
+6
+3
+odd
+half 2
+2
+Pair { first: b, second: 1 }
+b!
+1
+6
+2
+2
+Pair { first: P { x: 5, l: [1, 2] }, second: [a, z] }
+2
+a
+z
+6
+P { x: 9, l: [1, 2] }
+true
+[10, 20]
+[Res.Good(1), Res.Bad(x), Res.Good(2)]
+0
+Pair { first: [], second: {k: 1} }
+2
+5
+t
+3.0
+t
+true

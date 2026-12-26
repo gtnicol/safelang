@@ -1,0 +1,32 @@
+program system_values;
+
+import io;
+import std;
+
+const string PLATFORM = "constant";
+
+// A function reads the system value, although the program has a variable of that name.
+int limit() { return MAX_LIST_SIZE; }
+string version() { return VERSION; }
+boolean host() { return OS == "own"; }
+int inner(int n) { fn(int) -> int f = fn(int k) -> k + MAX_TUPLE_SIZE; return f(n); }
+int missing(int n = MAX_TUPLE_SIZE) { return n; }
+
+// A constant hides it everywhere, and so does a parameter or variable of the function.
+string constant() { return PLATFORM; }
+string given(string OS) { return OS; }
+string local() { string VERSION = VERSION + "!"; return VERSION; }
+
+const boolean known = std:len(OS) > 0;
+io:println(`${MAX_LIST_SIZE} ${VERSION} ${known} ${MAX_TUPLE_SIZE}`);
+fn(int) -> int early = fn(int n) -> n + MAX_TUPLE_SIZE;
+int MAX_LIST_SIZE = 3;
+int MAX_TUPLE_SIZE = MAX_TUPLE_SIZE + 1;
+string OS = "own";
+const (VERSION, ARCH) = ("a", ["b"]);
+fn(int) -> int late = fn(int n) -> n + MAX_TUPLE_SIZE;
+MAX_LIST_SIZE = MAX_LIST_SIZE + 1;
+OS = OS + "ed";
+io:println(`${MAX_LIST_SIZE} ${VERSION} ${OS} ${ARCH[0]} ${MAX_TUPLE_SIZE} ${early(1)} ${late(1)}`);
+io:println(`${limit()} ${version()} ${host()} ${inner(1)} ${missing()}`);
+io:println(`${constant()} ${PLATFORM} ${given("p")} ${local()}`);

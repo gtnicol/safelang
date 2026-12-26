@@ -1,0 +1,34 @@
+program p; import io; import std; import collections; import functional;
+type Pair<A, B> { A first; B second; }
+enum Tree<T> { Leaf, Node(Tree<T>, T, Tree<T>) }
+enum Res<T, E> { Good(T), Bad(E) }
+type P { int x; list<int> l; }
+int total(Tree<int> t) { return case t of { Leaf: 0; Node(a, v, b): total(a) + v + total(b); }; }
+int depth(Tree<?T> t) { return case t of { Leaf: 0; Node(a, v, b): 1 + depth(a) + depth(b); }; }
+Res<int, string> half(int n) { return if (n % 2 == 0) then Good(n / 2) else Bad("odd"); }
+?T first(Pair<?T, ?U> p) { return p.first; }
+Pair<?B, ?A> swap(Pair<?A, ?B> p) { return Pair { first: p.second, second: p.first }; }
+int size(Tree<list<int>> t) { return case t of { Leaf: 0; Node(a, v, b): std:len(v) + v[0]; }; }
+Tree<int> t = Node(Node(Leaf, 1, Leaf), 2, Node(Leaf, 3, Leaf));
+io:println(total(t)); io:println(depth(t));
+for n in [3, 4] { io:println(case half(n) of { Good(v): "half " + std:str(v); Bad(e): e; }); }
+Pair<int, string> p = Pair { first: 1, second: "b" };
+io:println(first(p) + 1); io:println(swap(p)); string s = swap(p).first; io:println(s + "!");
+io:println(std:len(swap(p).first));
+Pair<P, list<string>> q = Pair { first: P { x: 5, l: [1, 2] }, second: ["a"] };
+io:println(q.first.x + 1); io:println(std:len(q.first.l)); io:println(q.first.l[1]);
+q.second = collections:append(q.second, "z"); io:println(q); io:println(std:len(q.second));
+for w in q.second { io:println(w); }
+io:println(size(Node(Leaf, [4, 5], Leaf)));
+P c = q.first; c.x = 9; q.first = c; io:println(q.first);
+io:println("z" in q.second);
+list<Pair<int, string>> ps = [p, Pair { first: 2, second: "c" }];
+io:println(functional:map(ps, fn(Pair<int, string> i) -> i.first * 10));
+io:println([Good(1), Bad("x"), Good(2)]);
+Pair<list<int>, map<string, int>> e = Pair { first: [], second: {} };
+io:println(std:len(e.first)); e.second["k"] = 1; io:println(e); io:println(e.second["k"] + 1);
+Pair<fn(int) -> int, int> f = Pair { first: fn(int x) -> x + 1, second: 4 };
+fn(int) -> int g = f.first; io:println(g(f.second));
+Pair<(int, string), float> tu = Pair { first: (1, "t"), second: 1.5 };
+const (ta, tb) = tu.first; io:println(tb); io:println(tu.second * 2.0); io:println(tu.first[1]);
+io:println(p == Pair { first: 1, second: "b" });

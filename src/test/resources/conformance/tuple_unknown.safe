@@ -1,0 +1,8 @@
+program tuple_unknown;
+import io;
+import binary;
+import pairs;
+
+const (number, data) = pairs:pair();
+io:println(number);
+io:println(binary:length(data));

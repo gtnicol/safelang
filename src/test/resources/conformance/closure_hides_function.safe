@@ -1,0 +1,26 @@
+program closure_hides_function;
+import io;
+enum Box { Full(fn(int) -> int) }
+int twice(int x) { return x * 2; }
+int parameter(fn(int) -> int twice, int x) { return twice(x); }
+int local(int x) { fn(int) -> int twice = fn(int y) -> y + 1; return twice(x); }
+int loop(list<fn(int) -> int> all, int x) {
+  int result = 0;
+  for twice in all { result = twice(x); }
+  return result;
+}
+int pattern(Box box, int x) { return case box of { Full(twice): twice(x); }; }
+int guard(Box box, int x) { return case box of { Full(twice) if twice(x) == 11: 11; _: 0; }; }
+int destructured((fn(int) -> int, int) pair) { const (twice, x) = pair; return twice(x); }
+int block(int x) { return do { fn(int) -> int twice = fn(int y) -> y + 1; twice(x) }; }
+int apply(fn(fn(int) -> int) -> int outer) { return outer(fn(int y) -> y + 1); }
+fn(int) -> int next = fn(int y) -> y + 1;
+io:println(parameter(next, 10));
+io:println(local(10));
+io:println(loop([next], 10));
+io:println(pattern(Full(next), 10));
+io:println(guard(Full(next), 10));
+io:println(destructured((next, 10)));
+io:println(block(10));
+io:println(apply(fn(fn(int) -> int twice) -> twice(10)));
+io:println(twice(10));

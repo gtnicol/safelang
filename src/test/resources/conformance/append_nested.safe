@@ -1,0 +1,24 @@
+program append_nested;
+import io;
+import std;
+import strings;
+import collections;
+
+// The value of an outer append can read the list while an inner one has already changed it.
+list<int> a = [42];
+list<int> x = a;
+x = collections:append(collections:append(x, 2), do { a = []; x[0] });
+io:println(x);
+
+list<int> y = [10];
+y = collections:append(collections:append(y, 20), do { int n = 0; std:len(y) + n });
+io:println(y);
+y = collections:append(collections:append(y, 30), std:len(y));
+io:println(y);
+y = collections:append(collections:append(y, y[0]), 5);
+io:println(y);
+
+list<string> p = [strings:repeat("ab", 30)];
+list<string> q = p;
+q = collections:append(collections:append(q, "z"), do { p = []; q[0] });
+io:println(q);

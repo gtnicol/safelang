@@ -3,8 +3,14 @@ package io.safelang.interpreter.builtins;
 import io.safelang.interpreter.InterpreterException;
 import io.safelang.runtime.BuiltinExecutors;
 import io.safelang.runtime.FileHandle;
+import io.safelang.runtime.Limits;
 import io.safelang.runtime.SAFEValue;
+import io.safelang.runtime.Size;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -16,19 +22,34 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public final class FileBuiltins {
 
-  // Bound whole-file reads (and the write-handle buffer) so a guest script cannot exhaust the host
-  // heap by opening a multi-gigabyte file. Package-private and non-final so tests can shrink it.
-  static long MAX_FILE_BYTES = 64L * 1024 * 1024; // 64 MiB
-
   private FileBuiltins() {}
 
-  /** True when {@code path} is a regular file larger than {@link #MAX_FILE_BYTES}. */
-  private static boolean oversized(final Path path) {
-    try {
-      return Files.isRegularFile(path) && Files.size(path) > MAX_FILE_BYTES;
-    } catch (final IOException exception) {
-      return false; // let the actual read surface the I/O error
+  /**
+   * The text of a file, or null if it has more than {@link Limits#file} bytes. Pipes and devices
+   * have no size, so the limit counts what was read.
+   */
+  private static String text(final Path path) throws IOException {
+    final var limit = Limits.current().file();
+    if (Files.isRegularFile(path) && Files.size(path) > limit) return null;
+    try (var input = Files.newInputStream(path)) {
+      // The other methods of the stream need the position in the file, which a pipe does not have.
+      final var content = new ByteArrayOutputStream();
+      final var part = new byte[8192];
+      int count;
+      while (content.size() <= limit && (count = input.read(part)) > 0) {
+        content.write(part, 0, count);
+      }
+      final var bytes = content.toByteArray();
+      return bytes.length > limit
+          ? null
+          : StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
     }
+  }
+
+  private static String reason(final IOException exception) {
+    return exception instanceof CharacterCodingException
+        ? "not valid UTF-8 text"
+        : exception.getMessage();
   }
 
   public static void register(
@@ -42,15 +63,14 @@ public final class FileBuiltins {
         args -> {
           try {
             final var path = args.getFirst().asString();
-            final var resolved = policy.resolve(path);
-            if (oversized(resolved)) {
+            final var content = text(policy.resolve(path));
+            if (content == null) {
               throw new InterpreterException(
-                  "File exceeds the " + MAX_FILE_BYTES + "-byte read limit: " + path);
+                  "File exceeds the " + Limits.current().file() + "-byte read limit: " + path);
             }
-            return SAFEValue.ofString(Files.readString(resolved));
+            return SAFEValue.ofString(content);
           } catch (IOException exception) {
-            throw new InterpreterException(
-                "Cannot read file: " + exception.getMessage(), exception);
+            throw new InterpreterException("Cannot read file: " + reason(exception), exception);
           }
         });
 
@@ -114,20 +134,14 @@ public final class FileBuiltins {
         args -> {
           try {
             final var path = args.getFirst().asString();
-            final var resolved = policy.resolve(path);
-            if (oversized(resolved)) {
+            final var content = text(policy.resolve(path));
+            if (content == null) {
               throw new InterpreterException(
-                  "File exceeds the " + MAX_FILE_BYTES + "-byte read limit: " + path);
+                  "File exceeds the " + Limits.current().file() + "-byte read limit: " + path);
             }
-            final var lines = Files.readAllLines(resolved);
-            final List<SAFEValue> result = new ArrayList<>();
-            for (final var line : lines) {
-              result.add(SAFEValue.ofString(line));
-            }
-            return SAFEValue.ofList(result);
+            return SAFEValue.ofList(content.lines().map(SAFEValue::ofString).toList());
           } catch (IOException exception) {
-            throw new InterpreterException(
-                "Cannot read file: " + exception.getMessage(), exception);
+            throw new InterpreterException("Cannot read file: " + reason(exception), exception);
           }
         });
 
@@ -155,22 +169,25 @@ public final class FileBuiltins {
           final var id = counter.getAndIncrement();
           final var handle = new FileHandle(id, resolved.toString(), mode);
           if ("r".equals(mode)) {
-            if (oversized(resolved)) {
-              return SAFEValue.ofEnum(
-                  "OpenResult",
-                  "Err",
-                  List.of(
-                      SAFEValue.ofString(
-                          "File exceeds the " + MAX_FILE_BYTES + "-byte read limit: " + path)));
-            }
             try {
-              final var content = Files.readString(resolved);
+              final var content = text(resolved);
+              if (content == null) {
+                return SAFEValue.ofEnum(
+                    "OpenResult",
+                    "Err",
+                    List.of(
+                        SAFEValue.ofString(
+                            "File exceeds the "
+                                + Limits.current().file()
+                                + "-byte read limit: "
+                                + path)));
+              }
               handle.setContent(content);
             } catch (IOException exception) {
               return SAFEValue.ofEnum(
                   "OpenResult",
                   "Err",
-                  List.of(SAFEValue.ofString("Cannot open file: " + exception.getMessage())));
+                  List.of(SAFEValue.ofString("Cannot open file: " + reason(exception))));
             }
           } else {
             handle.setBuffer(new StringBuilder());
@@ -182,7 +199,7 @@ public final class FileBuiltins {
     executors.register(
         "fileclose",
         args -> {
-          final var id = (int) args.getFirst().asInt();
+          final var id = args.getFirst().asIndex();
           final var handle = handles.get(id);
           if (handle == null || !handle.isOpen()) {
             return SAFEValue.ofVoid();
@@ -203,7 +220,7 @@ public final class FileBuiltins {
     executors.register(
         "fileread",
         args -> {
-          final var id = (int) args.getFirst().asInt();
+          final var id = args.getFirst().asIndex();
           final var handle = handles.get(id);
           if (handle == null || !handle.isOpen()) {
             return SAFEValue.ofEnum(
@@ -222,7 +239,7 @@ public final class FileBuiltins {
     executors.register(
         "filewrite",
         args -> {
-          final var id = (int) args.getFirst().asInt();
+          final var id = args.getFirst().asIndex();
           final var content = args.get(1).asString();
           final var handle = handles.get(id);
           if (handle == null || !handle.isOpen()) {
@@ -236,22 +253,22 @@ public final class FileBuiltins {
                 List.of(SAFEValue.ofString("Cannot write to a read-mode handle")));
           }
           // The write handle buffers in memory until fileclose — bound it like a read.
-          if ((long) handle.buffer().length() + content.length() > MAX_FILE_BYTES) {
+          if (handle.size() + Size.bytes(content) > Limits.current().file()) {
             return SAFEValue.ofEnum(
                 "WriteResult",
                 "Err",
                 List.of(
                     SAFEValue.ofString(
-                        "Buffered write exceeds the " + MAX_FILE_BYTES + "-byte limit")));
+                        "Buffered write exceeds the " + Limits.current().file() + "-byte limit")));
           }
-          handle.buffer().append(content);
+          handle.append(content);
           return SAFEValue.ofEnum("WriteResult", "Done", List.of());
         });
 
     executors.register(
         "filereadlines",
         args -> {
-          final var id = (int) args.getFirst().asInt();
+          final var id = args.getFirst().asIndex();
           final var handle = handles.get(id);
           if (handle == null || !handle.isOpen()) {
             return SAFEValue.ofEnum(
@@ -274,7 +291,7 @@ public final class FileBuiltins {
     executors.register(
         "filevalid",
         args -> {
-          final var id = (int) args.getFirst().asInt();
+          final var id = args.getFirst().asIndex();
           final var handle = handles.get(id);
           return SAFEValue.ofBoolean(handle != null && handle.isOpen());
         });
@@ -284,22 +301,24 @@ public final class FileBuiltins {
         args -> {
           final var path = args.getFirst().asString();
           try {
-            final var resolved = policy.resolve(path);
-            if (oversized(resolved)) {
+            final var content = text(policy.resolve(path));
+            if (content == null) {
               return SAFEValue.ofEnum(
                   "ReadResult",
                   "Err",
                   List.of(
                       SAFEValue.ofString(
-                          "File exceeds the " + MAX_FILE_BYTES + "-byte read limit: " + path)));
+                          "File exceeds the "
+                              + Limits.current().file()
+                              + "-byte read limit: "
+                              + path)));
             }
-            final var content = Files.readString(resolved);
             return SAFEValue.ofEnum("ReadResult", "Ok", List.of(SAFEValue.ofString(content)));
           } catch (IOException exception) {
             return SAFEValue.ofEnum(
                 "ReadResult",
                 "Err",
-                List.of(SAFEValue.ofString("Cannot read file: " + exception.getMessage())));
+                List.of(SAFEValue.ofString("Cannot read file: " + reason(exception))));
           }
         });
 

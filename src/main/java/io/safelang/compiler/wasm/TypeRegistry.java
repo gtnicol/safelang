@@ -3,11 +3,17 @@ package io.safelang.compiler.wasm;
 import io.safelang.ModuleRegistry;
 import io.safelang.analyzer.ImportResolver;
 import io.safelang.ast.EnumDeclarationNode;
+import io.safelang.ast.EnumVariantNode;
+import io.safelang.ast.FieldDeclarationNode;
+import io.safelang.ast.ImportNode;
 import io.safelang.ast.ProgramNode;
 import io.safelang.ast.TypeDeclarationNode;
 import io.safelang.ast.TypeNode;
+import io.safelang.ast.UniqueName;
 import io.safelang.compiler.CompilerException;
 import java.util.*;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Global type ID coordinator for the WASM backend.
@@ -86,16 +92,13 @@ public final class TypeRegistry {
   }
 
   private void registerImports(final String module, final ProgramNode program) {
-    final var imported = new ArrayList<String>();
-    for (final var entry : program.imports()) {
-      imported.add(entry.module());
-    }
     final var folded = ImportResolver.fold(program.imports());
     final var selective = new LinkedHashMap<String, List<String>>();
     for (final var entry : folded.entrySet()) {
       selective.put(entry.getKey(), List.copyOf(entry.getValue()));
     }
-    importedModules.put(module, List.copyOf(imported));
+    importedModules.put(
+        module, program.imports().stream().map(ImportNode::module).distinct().toList());
     selectiveImports.put(module, Collections.unmodifiableMap(selective));
   }
 
@@ -172,13 +175,6 @@ public final class TypeRegistry {
   private SymbolKey localEnumReference(final SymbolKey owner, final TypeNode type) {
     if (type == null || type.isVariable() || type.isUnion()) {
       return null;
-    }
-    if (type.isQualified()) {
-      if (type.parts().size() < 2 || !owner.module().equals(type.parts().getFirst())) {
-        return null;
-      }
-      final var key = new SymbolKey(owner.module(), type.parts().getLast());
-      return enums.containsKey(key) ? key : null;
     }
     final var key = new SymbolKey(owner.module(), type.name());
     return enums.containsKey(key) ? key : null;
@@ -264,12 +260,6 @@ public final class TypeRegistry {
     if (type == null || type.isVariable() || type.isUnion()) {
       return null;
     }
-    if (type.isQualified()) {
-      if (type.parts().size() < 2) {
-        return null;
-      }
-      return directNominal(type.parts().getFirst(), type.parts().getLast());
-    }
     return nominal(module, type.name());
   }
 
@@ -297,6 +287,25 @@ public final class TypeRegistry {
   public int object(final SymbolKey key) {
     final var id = objects.get(key);
     return id != null ? id : -1;
+  }
+
+  /** One line for each struct, in the order of the object IDs: its name and its fields. */
+  public String structNames() {
+    return structs.values().stream()
+        .map(type -> line(type.name(), type.fields().stream().map(FieldDeclarationNode::name)))
+        .collect(Collectors.joining());
+  }
+
+  /** One line for each enum, in the order of the type IDs: its name and its variants. */
+  public String enumNames() {
+    return enums.values().stream()
+        .map(type -> line(type.name(), type.variants().stream().map(EnumVariantNode::name)))
+        .collect(Collectors.joining());
+  }
+
+  private static String line(final String name, final Stream<String> members) {
+    return Stream.concat(Stream.of(UniqueName.show(name)), members)
+        .collect(Collectors.joining(" ", "", "\n"));
   }
 
   /** Get the enum declaration. Returns null if not found. */
@@ -362,6 +371,16 @@ public final class TypeRegistry {
       if (field.name().equals(target)) {
         return nominal(key.module(), field.type());
       }
+    }
+    return null;
+  }
+
+  /** The declared type of a struct field, or null when the struct or field is unknown. */
+  WasmTyped declared(final SymbolKey key, final String target) {
+    final var struct = structs.get(key);
+    if (struct == null) return null;
+    for (final var field : struct.fields()) {
+      if (field.name().equals(target)) return new WasmTyped(key.module(), field.type());
     }
     return null;
   }
@@ -444,6 +463,15 @@ public final class TypeRegistry {
     return importedVariant(module, name, candidates);
   }
 
+  /** The variant of the enum that the analyzer found. */
+  Variant variant(final EnumDeclarationNode owner, final String name) {
+    return enums.entrySet().stream()
+        .filter(entry -> entry.getValue() == owner)
+        .findFirst()
+        .map(entry -> resolve(entry.getKey(), name))
+        .orElse(null);
+  }
+
   private Variant importedVariant(
       final String module, final String name, final List<SymbolKey> candidates) {
     final var imports = importedModules.getOrDefault(module, List.of());
@@ -454,11 +482,11 @@ public final class TypeRegistry {
     final var matches = new ArrayList<SymbolKey>();
     for (final var imported : imports) {
       final var symbols = selective.get(imported);
-      if (symbols != null && !symbols.contains(name)) {
-        continue;
-      }
       for (final var candidate : candidates) {
-        if (candidate.module().equals(imported)) {
+        // An enum brings its variants.
+        final var chosen =
+            symbols == null || symbols.contains(name) || symbols.contains(candidate.name());
+        if (chosen && candidate.module().equals(imported)) {
           matches.add(candidate);
         }
       }

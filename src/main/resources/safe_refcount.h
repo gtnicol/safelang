@@ -28,10 +28,9 @@
  *   BYTES, RAW -> 0
  *   STRING     -> 0
  *   TUPLE      -> bitmap; bit N set means element N is heap-refcounted
- *                 (fields 0..7 tracked; overflow spills to a side table)
- *   OBJECT     -> bitmap over declared struct fields (0..7 fast path)
- *   ENUM       -> bitmap over variant payload slots (0..7 fast path)
- *   CLOSURE    -> bitmap over captured variables (0..7 fast path)
+ *   OBJECT     -> bitmap over declared struct fields
+ *   ENUM       -> bitmap over variant payload slots
+ *   CLOSURE    -> number of counted captures, which come first
  *
  * This header provides:
  *   - SAFEHeader layout + kind constants + immortal sentinel
@@ -41,7 +40,6 @@
  *
  * Each including runtime provides:
  *   - void* safe_alloc(size_t size, uint8_t kind, uint8_t meta)
- *   - void  safe_release(void* body)
  *   - void  safe_dispose(void* body)     // invoked by safe_release at refs==0
  */
 #ifndef SAFE_REFCOUNT_H
@@ -55,9 +53,9 @@ typedef struct {
     uint8_t  kind;          /* SAFE_KIND_* — see meta-per-kind table at top */
     uint8_t  size_class;    /* 0..SAFE_SIZECLASS_COUNT-1; 0xFF = oversize */
     uint16_t meta;          /* elem-kind for LIST/SET/MAP (low byte),
-                             * 16-bit bitmap for TUPLE/OBJECT/ENUM/CLOSURE.
-                             * Widened from 8 bits in Phase-7 audit so
-                             * closures/tuples/structs with up to 16 heap
+                             * 16-bit bitmap for TUPLE/OBJECT/ENUM.
+                             * It has 16 bits so that
+                             * tuples/structs with up to 16 heap
                              * slots retain/release correctly. */
 } SAFEHeader;
 
@@ -110,9 +108,8 @@ static inline size_t safe_sizeclass_bytes(int cls) {
  * The native runtime adds a synchronous trial-deletion cycle collector so
  * cyclic object graphs (a.next=b; b.next=a) don't leak. The refcount word is
  * partitioned: [31:30]=color, [29]=buffered, [28:0]=count. SAFE_REFS_IMMORTAL
- * (~0u) stays an exact-compare sentinel — a live object's count never reaches
- * 0x1FFFFFFF, so it never collides. WASM has its own header/runtime and is
- * unaffected by these. */
+ * (~0u) stays an exact-compare sentinel: a live object's count never reaches
+ * 0x1FFFFFFF, so it never collides. */
 #define SAFE_RC_COLOR_SHIFT 30
 #define SAFE_RC_COLOR_MASK  (3u << SAFE_RC_COLOR_SHIFT)
 #define SAFE_RC_BUFFERED    (1u << 29)
@@ -196,10 +193,42 @@ static inline int safe_kind_is_heap(uint8_t kind) {
 
 /* Bitmap-kinded meta helper. For TUPLE/OBJECT/ENUM/CLOSURE, bit N of meta
  * signals "slot N is heap-refcounted". Dispose paths use this to know
- * which slots to release. Slot counts above 16 require a side table —
- * codegen emits a compile-time diagnostic before reaching that limit. */
+ * which slots to release. Only 16 slots fit: what later ones refer to is
+ * kept until the program ends. */
 static inline int safe_meta_bit(uint16_t meta, int slot) {
     return (slot >= 0 && slot < 16) ? ((meta >> slot) & 1) : 0;
+}
+
+/* Defined later by the runtime. */
+static inline void safe_dispose(void* body);
+static inline void safe_free_block(void* body);
+static inline void safe_collect_possible_root(void* body);
+static void safe_collect_cycles(void);
+
+static inline void safe_release(void* body) {
+    if (!body) return;
+    SAFEHeader* hdr = safe_header(body);
+    if (hdr->refs == SAFE_REFS_IMMORTAL) return;
+    uint32_t count = safe_rc_count(hdr);
+    if (count == 0) return; /* defensive — already released */
+    count -= 1;
+    safe_rc_set_count(hdr, count);
+    if (count == 0) {
+        if (safe_rc_buffered(hdr)) {
+            /* This block is sitting in the cycle-collector roots buffer; freeing
+             * it now would leave a dangling pointer there. Leave it black/count-0
+             * for the collector's MarkRoots pass to dispose and free. */
+            safe_rc_set_color(hdr, SAFE_COLOR_BLACK);
+        } else {
+            safe_dispose(body);
+            safe_free_block(body);
+        }
+    } else {
+        /* Still referenced — but a dropped reference to a container could be
+         * the last external pointer keeping a cycle alive. Buffer it as a
+         * possible cycle root for the collector to examine. */
+        safe_collect_possible_root(body);
+    }
 }
 
 #endif /* SAFE_REFCOUNT_H */

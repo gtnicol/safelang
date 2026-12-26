@@ -8,6 +8,9 @@ import file;
 const int N = 10000;
 const string DIR = "/tmp/_safe_bench_lsm_w";
 
+file:mkdir(DIR);
+for stale in file:listdir(DIR) { file:delete(DIR + "/" + stale); }
+
 int t0 = std:time();
 LSM db = lsm:create(DIR);
 

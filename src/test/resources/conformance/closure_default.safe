@@ -1,0 +1,5 @@
+program closure_default;
+import io;
+int twice(int x) { return x * 2; }
+int run(fn(int) -> int twice, int x = twice(10)) { return x; }
+io:println(run(fn(int y) -> y + 1));

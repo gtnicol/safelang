@@ -1,0 +1,13 @@
+program write_during_value;
+import io;
+
+void go() {
+  list<int> a = [1, 2];
+  a[0] = do { a[1] = 5; 7 };
+  io:println(a);
+  list<list<int>> b = [[1], [2]];
+  b[0][0] = do { b[1][0] = 5; 8 };
+  io:println(b);
+}
+
+go();

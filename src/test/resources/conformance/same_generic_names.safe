@@ -1,0 +1,9 @@
+program same_generic_names;
+
+// Two modules have a type with the same name and parameters.
+import io;
+import box_a;
+import box_b;
+
+io:println(box_a:wrap("x"));
+io:println(box_b:wrap("x"));

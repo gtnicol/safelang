@@ -1,7 +1,9 @@
 package io.safelang.compiler.c;
 
 import io.safelang.ast.ASTNode;
+import io.safelang.ast.CaseExpressionNode;
 import io.safelang.ast.EnumDeclarationNode;
+import io.safelang.ast.EnumPatternNode;
 import java.util.Map;
 import java.util.Set;
 
@@ -31,6 +33,12 @@ interface CCaseContext {
 
   /** Enum registry — keyed by SAFE enum type name. */
   Map<String, EnumDeclarationNode> enumerations();
+
+  /** The enum that the analyzer found for a pattern, or null. */
+  EnumDeclarationNode owner(EnumPatternNode pattern);
+
+  /** True if the program must stop when no branch matches. */
+  boolean isPartial(CaseExpressionNode node);
 
   /** Recursive-enum set — these use {@code ->} (pointer) field access. */
   Set<String> recursive();

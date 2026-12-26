@@ -1,0 +1,12 @@
+program constant_copy;
+import io;
+
+void go() {
+  const list<int> a = [1, 2];
+  list<int> b = a;
+  b[0] = 9;
+  io:println(a[0]);
+  io:println(b[0]);
+}
+
+go();

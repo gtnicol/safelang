@@ -60,17 +60,16 @@ public enum OpCode {
   // Objects
   NEW_OBJECT(0x60, "new_object", 3), // type_idx:2, field_count:1
   GET_FIELD(0x61, "get_field", 2), // name_idx:2
-  SET_FIELD(0x62, "set_field", 2), // name_idx:2
 
   // Collections
   NEW_LIST(0x70, "new_list", 2), // count:2
   NEW_MAP(0x71, "new_map", 2), // count:2
   GET_INDEX(0x72, "get_index", 0),
-  SET_INDEX(0x73, "set_index", 0),
+  SET_PATH(0x73, "set_path", 1), // steps:1, pops root, value, steps; pushes the updated root
 
   // Enums
   NEW_ENUM(0x80, "new_enum", 5), // type_idx:2, variant_idx:2, data_count:1
-  MATCH_ENUM(0x81, "match_enum", 4), // variant_idx:2, jump_offset:2
+  MATCH_ENUM(0x81, "match_enum", 6), // type_idx:2, variant_idx:2, jump_offset:2
   ENUM_DATA(0x82, "enum_data", 1), // field_idx:1
 
   // Assert
@@ -106,10 +105,7 @@ public enum OpCode {
   BIT_SHR(0xBC, "bit_shr", 0),
 
   // Range with step
-  NEW_RANGE_STEP(0xBD, "new_range_step", 0), // Pops step, end, start; pushes list<int>
-
-  // Tail call optimization
-  TAIL_CALL(0xBE, "tail_call", 3); // func_idx:2, argc:1
+  NEW_RANGE_STEP(0xBD, "new_range_step", 0); // Pops step, end, start; pushes list<int>
 
   private static final OpCode[] BY_CODE = new OpCode[256];
   private static final Map<String, OpCode> BY_MNEMONIC = new HashMap<>();
@@ -132,6 +128,10 @@ public enum OpCode {
   }
 
   /** Lookup OpCode by its numeric code value */
+  static boolean exists(final int value) {
+    return BY_CODE[value] != null;
+  }
+
   public static OpCode fromCode(final int value) {
     final var op = (value >= 0 && value < 256) ? BY_CODE[value] : null;
     if (op == null) throw new BytecodeException("Unknown opcode: 0x" + Integer.toHexString(value));

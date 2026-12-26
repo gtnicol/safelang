@@ -1,0 +1,17 @@
+program append_argument;
+import io;
+import collections;
+
+int grow(list<int> v) {
+  v = collections:append(v, 3);
+  return collections:size(v);
+}
+
+void go() {
+  list<int> a = [1, 2];
+  int size = grow(a);
+  io:println(collections:size(a));
+  io:println(size);
+}
+
+go();

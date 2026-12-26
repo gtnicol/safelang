@@ -1,8 +1,6 @@
 package io.safelang.compiler.c;
 
 import io.safelang.ast.ASTNode;
-import io.safelang.ast.EnumDeclarationNode;
-import java.util.Map;
 
 /**
  * Context exposed to {@link CCollectionEmitter} so it can compile sub-expressions, query inferred
@@ -19,9 +17,6 @@ interface CCollectionContext {
 
   /** Wrap a raw C value as a {@code SAFEValue} union of the given SAFE type. */
   String wrap(String code, String type);
-
-  /** Translate a SAFE type to its C type (delegates to {@link CTypeMapper}). */
-  String translate(String type);
 
   /** {@code map<K, V>} → key type {@code K} (used to pick the right put function). */
   String keyed(String type);
@@ -40,19 +35,6 @@ interface CCollectionContext {
 
   /** Runtime function prefix for map insertion, dispatched on key type. */
   String putter(String key);
-
-  boolean isPointerType(String type);
-
-  boolean isFunctionType(String type);
-
-  /** True if {@code type} is a user-defined struct (boxed by heap-copy in list elements). */
-  boolean isStruct(String type);
-
-  /** True if {@code type} is a recursive enum/struct (its C value is already a pointer). */
-  boolean isRecursive(String type);
-
-  /** Enum registry — required to detect arena-boxed enum values. */
-  Map<String, EnumDeclarationNode> enumerations();
 
   /** Append the current indent prefix to {@code builder}. */
   void indent(StringBuilder builder);

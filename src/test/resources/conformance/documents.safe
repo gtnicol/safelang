@@ -1,0 +1,22 @@
+program documents;
+
+// The libraries json and xml: long documents, numbers that are not valid, entities and default values.
+import io;
+import json;
+import std;
+import strings;
+import xml;
+
+string members = "{\"k0\": 0";
+for i in 1..5000 { members = members + ", \"k" + std:str(i) + "\": " + std:str(i); }
+io:println(case json:parse(members + "}") of { Ok(v): json:count(v); Err(e): -1; });
+io:println(case json:parse("[" + strings:repeat("[1, {}],", 5000) + "1]") of { Ok(v): json:count(v); Err(e): -1; });
+for text in ["1-2", "1e", "1E-2", "{\"a\": 1, \"a\": [2, {}]}", "[1,]", "{\"a\": 1, }", "{", "[", "1.", "01", "-0.5", "1e999", "\"\\,\"", "\"\t\"", "\"\\t\""] { io:println(json:parse(text)); }
+
+io:println(case xml:parse("<a>" + strings:repeat("<b/>", 3000) + "</a>") of { Ok(v): xml:count(v); Err(e): -1; });
+io:println(xml:parse("<a/><!-- c --><?p d?>"));
+io:println(xml:parse("<!DOCTYPE a [<!ENTITY e \"<b/><![CDATA[x < y]]>\">]><a>&e;</a>"));
+io:println(xml:parse("<!DOCTYPE a [<!ENTITY e SYSTEM 'file'>]><a>&e;&f;</a>"));
+io:println(xml:parse("<!DOCTYPE a [<!ENTITY e '&e;'>]><a>&e;</a>"));
+io:println(xml:parse("<!DOCTYPE a [<!ENTITY e 'v'><!ATTLIST a x CDATA '[&e;]' y (p|q) #REQUIRED x CDATA 'second' z CDATA #FIXED 'f'>]><a z='own'/>"));
+io:println(xml:parse("<!DOCTYPE a [<!ATTLIST b x CDATA '" + strings:repeat("x", 2000) + "'>]><a>" + strings:repeat("<b/>", 3000) + "</a>"));

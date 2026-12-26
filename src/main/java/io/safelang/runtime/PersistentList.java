@@ -73,9 +73,9 @@ public final class PersistentList<T> extends AbstractList<T> {
 
   public PersistentList<T> append(final T element) {
     // Single choke point for list growth on every Java backend (interpreter, bytecode VM, JVM):
-    // enforce the advertised MAX_LIST_SIZE so a "terminating" program cannot exhaust the heap.
-    if (count + 1L > SAFEValue.MAX_LIST_SIZE) {
-      throw new SAFEException("list size exceeds the maximum of " + SAFEValue.MAX_LIST_SIZE);
+    // enforce the limit so a "terminating" program cannot exhaust the heap.
+    if (count >= Limits.SMALL_LIST && count >= Limits.current().list()) {
+      throw new SAFEException("list size exceeds maximum of " + Limits.current().list());
     }
     // Room in tail?
     if (count - offset() < WIDTH) {

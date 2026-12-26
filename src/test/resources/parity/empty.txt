@@ -1,0 +1,10 @@
+io:println([]); io:println([[]]); io:println({}); io:println(#{}); io:println(std:len([]));
+io:println([[], [1]]); io:println([[1], []]); io:println([] == []); io:println(`${[]} ${{}}`); io:println("" + std:str([])); io:println(([], 1)); io:println(1 in []);
+list<int> l = []; io:println(l == []); for x in [] { io:println(x); } list<list<string>> n = [[]]; io:println(n); io:println(collections:size([])); io:println(collections:reverse([]));
+type P { list<int> l; map<string, int> m; } ## P p = P { l: [], m: {} }; io:println(p); io:println(p == P { l: [], m: {} });
+int f(list<int> l) { return std:len(l); } ## io:println(f([])); io:println(functional:map([], fn(int x) -> x)); io:println(collections:append([], 1));
+io:println(collections:append([], 1)); io:println(collections:keys({})); io:println(collections:values({})); io:println("a" in {}); io:println(std:str({}) + "x"); io:println(collections:union(#{}, #{1})); io:println(collections:sort([]));
+io:println(strings:join([], ",")); io:println(strings:join(strings:split("", ","), "-")); io:println(collections:slice([], 0, 0)); io:println([[], []] == [[], []]); io:println([{}, {}]); io:println(if (true) then [] else [1]);
+set<?T> pick(set<?T> a, set<?T> b) { return if (std:len(a) > 0) then a else b; } ?T last(list<?T> a, list<?T> b) { return if (std:len(a) > 5) then a[0] else b[0]; } ## io:println(pick(#{}, #{1})); io:println(pick(#{}, #{"a"})); io:println(last([], [1.5])); io:println(last([], ["x"]));
+io:println(collections:union(#{}, #{"a"})); io:println(collections:union(#{"a"}, #{})); io:println(collections:difference(#{}, #{"b"})); io:println(collections:difference(#{"b"}, #{})); io:println(collections:intersect(#{}, #{1.5}));
+io:println(collections:contains([], 1)); io:println(collections:contains({}, "a")); io:println(collections:contains(#{}, 1.5));

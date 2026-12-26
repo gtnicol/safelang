@@ -1,0 +1,5 @@
+program module_selection;
+import io;
+import settings { read };
+
+io:println(settings:read(1));

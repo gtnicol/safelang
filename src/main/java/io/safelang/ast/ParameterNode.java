@@ -17,6 +17,11 @@ public record ParameterNode(
     this(line, column, type, name, isConst, null);
   }
 
+  /** True for a parameter of {@link LambdaNode#of}, which the called function checks. */
+  public boolean isPassed() {
+    return name.startsWith("$");
+  }
+
   public boolean hasDefault() {
     return initial != null;
   }

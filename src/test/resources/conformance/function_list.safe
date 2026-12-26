@@ -1,0 +1,20 @@
+program function_list;
+import io;
+import functional;
+
+int inc(int n) { return n + 1; }
+
+list<int> pair(int n) { return [n, n * 2]; }
+
+list<int> first(list<int> items) { items[0] = 9; return items; }
+
+for action in [inc, inc] { io:println(action(10)); }
+for action in [fn(int x) -> x + 1, fn(int x) -> x * 2] { io:println(action(10)); }
+io:println(functional:map([[1], [2]], first));
+io:println(functional:map([1, 2], pair));
+io:println(functional:map([1, 2], fn(int x) -> [x, x]));
+io:println(functional:map([1, 2], fn(int x) -> [[x], [x]]));
+io:println(functional:map(["a", "b"], fn(string s) -> s + "!"));
+io:println(functional:map([1, 2], fn(int x) -> `n${x}`));
+io:println(functional:map([1, 2], fn(int x) -> x > 1));
+io:println(functional:filter([[1], [2, 3]], fn(list<int> x) -> x[0] > 1));

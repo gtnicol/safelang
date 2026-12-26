@@ -1,0 +1,44 @@
+program temporaries;
+import io;
+import std;
+import collections;
+
+type Box {
+  list<list<int>> rows;
+  map<string, string> names;
+}
+
+list<int> same(list<int> v) { return v; }
+
+Box pack(list<int> v) { return Box { rows: [v, v], names: {"a": "x" + std:str(v[0])} }; }
+
+const list<int> a = [3, 1, 2];
+
+// A part of a value that no variable holds stays valid, and may be written to.
+list<int> part = pack(a).rows[1];
+part[0] = 9;
+io:println(part);
+io:println(pack(a).rows[0]);
+io:println(pack(a).names["a"]);
+io:println([[1, 2], [3, 4]][1]);
+io:println(collections:append(a, 4)[3]);
+io:println(collections:size(collections:append(a, 4)));
+io:println(collections:sort(collections:append(a, 0)));
+io:println(collections:values({1: a, 2: same(a)})[1]);
+io:println((if (collections:size(a) > 2) then collections:append(a, 5) else a)[3]);
+io:println((if (collections:size(a) > 5) then collections:append(a, 5) else a)[0]);
+
+// The subject of a case is still there for the arms.
+io:println(case same(a)[1] of { 1: "one"; _: "other"; });
+
+// The result of a block may be one of its variables, or a part of one.
+const list<int> whole = do { list<int> b = a; b[0] = 7; b };
+const list<int> row = do { Box b = pack(a); b.rows[0][0] = 8; b.rows[0] };
+const int last = do { list<int> b = collections:append(a, 6); b[3] };
+io:println(whole);
+io:println(row);
+io:println(last);
+
+collections:append(a, 1);
+same(a);
+io:println(a);

@@ -20,7 +20,7 @@ final class BytecodeImportCompiler {
     if (registry == null) {
       return;
     }
-    final var selective = ImportResolver.fold(program.imports());
+    final var selective = ImportResolver.needed(program.imports(), registry);
 
     for (final var module : registry.modules()) {
       final var selected = selective.get(module);
@@ -54,12 +54,16 @@ final class BytecodeImportCompiler {
       final String module, final Set<String> selected, final ASTNode declaration) {
     switch (declaration) {
       case TypeDeclarationNode type -> {
-        if (type.isPublic() && (selected == null || selected.contains(type.name()))) {
+        if (selected == null || !type.isPublic() || selected.contains(type.name())) {
           context.type(type);
         }
       }
       case EnumDeclarationNode enumeration -> {
-        if (selected == null || !enumeration.isPublic() || selected.contains(enumeration.name())) {
+        if (selected == null
+            || !enumeration.isPublic()
+            || selected.contains(enumeration.name())
+            || enumeration.variants().stream()
+                .anyMatch(variant -> selected.contains(variant.name()))) {
           context.enumeration(enumeration);
         }
       }

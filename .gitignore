@@ -48,6 +48,24 @@ CLAUDE.md
 AGENTS.md
 GEMINI.md
 .claude
+CLAUDE.local.md
+.mcp.json
+.agents/
+.antigravity/
+.codex/
+.gemini/
+.cursor/
+.cursorrules
+.cursorignore
+.windsurf/
+.windsurfrules
+.aider*
+.continue/
+.junie/
+.github/copilot-instructions.md
+
+### Specs and plans
+tasks/
 
 ### Generated artifacts (reproducible from .safe sources) ###
 # bytecode / native binaries / WASM / emitted C / runtime shim copies

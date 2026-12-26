@@ -107,7 +107,7 @@ public final class SafeFrontend {
 
   /** Run the full frontend pipeline on the given source. */
   public static CompilerFrontEnd.ParseResult bootstrap(final String source, final Options options) {
-    final var program = SAFEParser.parse(source);
+    final var parsed = SAFEParser.parse(source);
     final var loader = new ModuleLoader(options.source(), options.modulePath());
     final var registry = new ModuleRegistry();
 
@@ -125,9 +125,10 @@ public final class SafeFrontend {
     }
 
     // Imports declared by the main program — these are NEVER tolerated.
-    for (final var imported : program.imports()) {
+    for (final var imported : parsed.imports()) {
       loader.load(imported.module());
     }
+    final var program = loader.link(parsed, source);
 
     // Register everything the loader picked up (transitive imports included).
     for (final var entry : loader.loaded().entrySet()) {
@@ -138,7 +139,7 @@ public final class SafeFrontend {
     for (final var entry : loader.loaded().entrySet()) {
       final var name = entry.getKey();
       final var module = entry.getValue();
-      final var dependencies = new ModuleRegistry();
+      final var dependencies = new ModuleRegistry(registry);
       for (final var imported : module.imports()) {
         final var dependency = loader.loaded().get(imported.module());
         if (dependency != null) {

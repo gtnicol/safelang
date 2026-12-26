@@ -154,4 +154,16 @@ class HostPolicyTests {
     assertEquals("127.0.0.1", HostPolicy.trusted().serveBind());
     assertEquals("127.0.0.1", HostPolicy.sandbox().serveBind());
   }
+
+  @Test
+  void testDanglingSymlinkRejected() throws IOException {
+    final var target = Files.createTempDirectory("safe-outside").resolve("created.txt");
+    try {
+      Files.createSymbolicLink(root.resolve("dangling"), target);
+      assertThrows(IOException.class, () -> jailed().resolve("dangling"));
+      assertThrows(IOException.class, () -> jailed().resolve("dangling/child.txt"));
+    } finally {
+      Files.delete(target.getParent());
+    }
+  }
 }

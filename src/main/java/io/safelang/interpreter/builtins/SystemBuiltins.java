@@ -2,9 +2,11 @@ package io.safelang.interpreter.builtins;
 
 import io.safelang.interpreter.InterpreterException;
 import io.safelang.runtime.BuiltinExecutors;
+import io.safelang.runtime.Limits;
 import io.safelang.runtime.SAFEValue;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 public final class SystemBuiltins {
 
@@ -16,7 +18,7 @@ public final class SystemBuiltins {
         args ->
             switch (args.getFirst()) {
               case SAFEValue.ListValue list -> SAFEValue.ofInt(list.asList().size());
-              case SAFEValue.StringValue(String s) -> SAFEValue.ofInt(s.length());
+              case SAFEValue.StringValue text -> SAFEValue.ofInt(text.size());
               case SAFEValue.MapValue map -> SAFEValue.ofInt(map.asMap().size());
               case SAFEValue.SetValue set -> SAFEValue.ofInt(set.asSet().size());
               case SAFEValue.BytesValue(byte[] b) -> SAFEValue.ofInt(b.length);
@@ -51,18 +53,17 @@ public final class SystemBuiltins {
           }
           // Overflow-safe element count: |end - start| via subtractExact (a span wider than
           // Long range is rejected, not wrapped), then ceil-divided by |step|.
+          final var maximum = Limits.current().list();
           final long span;
           try {
             span = Math.subtractExact(step > 0 ? end : start, step > 0 ? start : end);
           } catch (final ArithmeticException overflow) {
-            throw new InterpreterException(
-                "range size exceeds maximum of " + SAFEValue.MAX_LIST_SIZE);
+            throw new InterpreterException("range size exceeds maximum of " + maximum);
           }
           final var magnitude = Math.abs(step);
           final var size = span / magnitude + (span % magnitude == 0 ? 0 : 1);
-          if (size > SAFEValue.MAX_LIST_SIZE || size < 0) {
-            throw new InterpreterException(
-                "range size " + size + " exceeds maximum of " + SAFEValue.MAX_LIST_SIZE);
+          if (size > maximum || size < 0) {
+            throw new InterpreterException("range size " + size + " exceeds maximum of " + maximum);
           }
           for (long i = 0, value = start; i < size; i++, value += step) {
             result.add(SAFEValue.ofInt(value));
@@ -81,7 +82,8 @@ public final class SystemBuiltins {
     executors.register("decimal", args -> SAFEValue.ofFloat(args.getFirst().asFloat()));
 
     executors.register(
-        "typeof", args -> SAFEValue.ofString(args.getFirst().type().name().toLowerCase()));
+        "typeof",
+        args -> SAFEValue.ofString(args.getFirst().type().name().toLowerCase(Locale.ROOT)));
 
     executors.register(
         "exit",

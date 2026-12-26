@@ -1,0 +1,12 @@
+program closure_contract;
+import io;
+int twice(int x) { return x * 2; }
+int requires_call(fn(int) -> int twice, int x) requires(twice(x) == 11) { return x; }
+int ensures_call(fn(int) -> int twice, int x) ensures(twice(result) == 11) { return x; }
+int countdown(fn(int) -> int twice, int n) decreases(twice(n)) {
+  return if (n <= 0) then 0 else countdown(twice, n - 1);
+}
+fn(int) -> int next = fn(int y) -> y + 1;
+io:println(requires_call(next, 10));
+io:println(ensures_call(next, 10));
+io:println(countdown(next, 3));

@@ -5,9 +5,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import org.junit.jupiter.api.Test;
 
 /**
- * Phase 4 (fourth-round audit) regression tests for object printing.
+ * Regression tests for object printing.
  *
- * <p>Before this phase, objects stringified via raw {@code Map.toString()} leaked Java internals:
+ * <p>Before the fix, objects stringified via raw {@code Map.toString()} leaked Java internals:
  * {@code Point { x: 1, y: 2 }} printed as {@code {__type__=Point, __fields__={x=1, y=2}}}. The fix:
  * LinkedHashMap storage keyed by declaration order, explicit {@code Type { field: value, ... }}
  * format in {@link io.safelang.runtime.SAFEValue#asString()}.

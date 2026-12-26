@@ -1,0 +1,12 @@
+program same_element_twice;
+import io;
+
+void go() {
+  list<int> r = [1];
+  list<list<int>> a = [r, r];
+  a[0][0] = 9;
+  io:println(a[0][0]);
+  io:println(a[1][0]);
+}
+
+go();

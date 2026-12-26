@@ -5,15 +5,127 @@ import io.safelang.parser.generated.SAFEGrammarBaseVisitor;
 import io.safelang.parser.generated.SAFEGrammarLexer;
 import io.safelang.parser.generated.SAFEGrammarParser;
 import io.safelang.parser.generated.SAFEGrammarParser.*;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import org.antlr.v4.runtime.*;
 import org.antlr.v4.runtime.Token;
 
 public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
 
+  /** The most aliases that one type can contain. Aliases that contain others twice grow fast. */
+  private static final int LIMIT = 10_000;
+
+  private final Map<String, TypeNode> imported;
+  private final Map<String, String> unique;
+  private final Map<String, TypeContext> aliases = new HashMap<>();
+  private final List<TypeNode> named = new ArrayList<>(); // see ProgramNode.types
+  private Set<String> generics = Set.of(); // type parameters of the declaration being read
+  private final Set<String> active = new HashSet<>(); // the aliases that are being replaced
+  private int replaced; // since the outermost of them
+
+  ASTBuilder(final Map<String, TypeNode> imported, final Map<String, String> unique) {
+    this.imported = new HashMap<>(imported);
+    this.unique = unique;
+  }
+
+  /** Find the aliases first, because a declaration can use one that comes later. */
+  private void collect(final List<DeclarationContext> declarations) {
+    for (final var declaration : declarations) {
+      if (declaration.typeAlias() != null) {
+        final var alias = declaration.typeAlias();
+        aliases.putIfAbsent(alias.IDENTIFIER().getText(), alias.type());
+      } else if (declaration.typeDeclaration() != null) {
+        declare(declaration.typeDeclaration().IDENTIFIER().getText());
+      } else if (declaration.enumDeclaration() != null) {
+        declare(declaration.enumDeclaration().IDENTIFIER().getText());
+      }
+    }
+  }
+
+  /** Starts a declaration, in which each type parameter is a type variable. */
+  private void enter(final TypeParametersContext context) {
+    generics = new LinkedHashSet<>();
+    if (context == null) return;
+    for (final var id : context.IDENTIFIER()) generics.add(id.getText());
+  }
+
+  /**
+   * Ends a declaration with fields of {@code types} and returns its type parameters. If it declares
+   * none, they are its type variables, so {@code enum Option { Some(?T), None }} has one.
+   */
+  private List<String> leave(final List<TypeNode> types) {
+    final var parameters = generics;
+    generics = Set.of();
+    if (parameters.isEmpty()) variables(types, parameters);
+    return List.copyOf(parameters);
+  }
+
+  private static void variables(final List<TypeNode> types, final Set<String> found) {
+    for (final var type : types) {
+      if (type.isVariable()) found.add(type.name());
+      variables(type.members(), found);
+      variables(type.parameters(), found);
+    }
+  }
+
+  /** A type of this file hides an imported one. */
+  private void declare(final String name) {
+    imported.put(name, new TypeNode(0, 0, unique(name)));
+  }
+
+  private String unique(final String name) {
+    return unique.getOrDefault(name, name);
+  }
+
+  /**
+   * The type that {@code type} is an alias of, or {@code type} itself. An alias inside its own
+   * target stays, and the analyzer reports it.
+   */
+  private TypeNode expand(final TypeNode type) {
+    final var name = type.name();
+    final var alias = aliases.get(name);
+    if (alias == null) {
+      if (imported.containsKey(name)) return at(type, imported.get(name));
+      // Types with equal names are in imported, so the last part is enough.
+      return type.isQualified() ? at(type, new TypeNode(0, 0, type.parts().getLast())) : type;
+    }
+    if (active.contains(name)) return type;
+    replaced = active.isEmpty() ? 1 : replaced + 1;
+    if (replaced > LIMIT) {
+      throw new ParserException(
+          "Type is too large: it contains more than " + LIMIT + " type aliases",
+          type.line(),
+          type.column());
+    }
+    active.add(name);
+    try {
+      return at(type, typed(alias));
+    } finally {
+      active.remove(name);
+    }
+  }
+
+  private static TypeNode at(final TypeNode place, final TypeNode type) {
+    return new TypeNode(
+        place.line(),
+        place.column(),
+        type.name(),
+        type.parts(),
+        type.isQualified(),
+        type.parameters(),
+        type.variable(),
+        type.members());
+  }
+
   @Override
   public ASTNode visitProgram(final ProgramContext context) {
+    collect(context.declarations);
     final var header = context.header();
     final var line = header.getStart().getLine();
     final var column = header.getStart().getCharPositionInLine();
@@ -45,7 +157,7 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
       statements.add(visit(statement));
     }
 
-    return new ProgramNode(line, column, type, name, imports, declarations, statements);
+    return new ProgramNode(line, column, type, name, imports, declarations, statements, named);
   }
 
   @Override
@@ -58,7 +170,8 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
     if (identifiers.size() > 1) {
       final var symbols = new ArrayList<String>();
       for (int i = 1; i < identifiers.size(); i++) {
-        symbols.add(identifiers.get(i).getText());
+        final var symbol = identifiers.get(i).getText();
+        symbols.add(unique.getOrDefault(module + "." + symbol, symbol));
       }
       return new ImportNode(line, column, module, symbols);
     }
@@ -92,19 +205,15 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
     final var name = context.IDENTIFIER().getText();
     final var visible = context.visibility() != null && context.visibility().PUBLIC() != null;
 
-    final var parameters = new ArrayList<String>();
-    if (context.typeParameters() != null) {
-      for (final var id : context.typeParameters().IDENTIFIER()) {
-        parameters.add(id.getText());
-      }
-    }
-
+    enter(context.typeParameters());
     final var fields = new ArrayList<FieldDeclarationNode>();
     for (final var field : context.fieldDeclaration()) {
       fields.add((FieldDeclarationNode) visit(field));
     }
 
-    return new TypeDeclarationNode(line, column, name, parameters, fields, visible);
+    final var types = fields.stream().map(FieldDeclarationNode::type).toList();
+    final var parameters = leave(types);
+    return new TypeDeclarationNode(line, column, unique(name), parameters, fields, visible);
   }
 
   @Override
@@ -178,19 +287,15 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
     final var name = context.IDENTIFIER().getText();
     final var visible = context.visibility() != null && context.visibility().PUBLIC() != null;
 
-    final var parameters = new ArrayList<String>();
-    if (context.typeParameters() != null) {
-      for (final var id : context.typeParameters().IDENTIFIER()) {
-        parameters.add(id.getText());
-      }
-    }
-
+    enter(context.typeParameters());
     final var variants = new ArrayList<EnumVariantNode>();
     for (final var variant : context.enumVariant()) {
       variants.add((EnumVariantNode) visit(variant));
     }
 
-    return new EnumDeclarationNode(line, column, name, parameters, variants, visible);
+    final var types = variants.stream().flatMap(variant -> variant.fields().stream()).toList();
+    final var parameters = leave(types);
+    return new EnumDeclarationNode(line, column, unique(name), parameters, variants, visible);
   }
 
   @Override
@@ -213,7 +318,10 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
     final var column = context.getStart().getCharPositionInLine();
     final var name = context.IDENTIFIER().getText();
     final var visible = context.visibility() != null && context.visibility().PUBLIC() != null;
+    active.add(name);
+    replaced = 1;
     final var target = typed(context.type());
+    active.remove(name);
     return new TypeAliasNode(line, column, name, target, visible);
   }
 
@@ -556,8 +664,7 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
     if (context.equalityExpression() != null) return visit(context.equalityExpression());
     if (context.inExpression() != null) return visit(context.inExpression());
     if (context.rangeExpression() != null) return visit(context.rangeExpression());
-    if (context.shiftExpression() != null) return visit(context.shiftExpression());
-    return visit(context.arithmeticExpression());
+    return visit(context.shiftExpression());
   }
 
   @Override
@@ -569,6 +676,11 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
           line, column, visit(context.left), visit(context.right), visit(context.step));
     }
     return new RangeNode(line, column, visit(context.left), visit(context.right));
+  }
+
+  @Override
+  public ASTNode visitShiftOperand(final SAFEGrammarParser.ShiftOperandContext context) {
+    return visit(context.arithmeticExpression());
   }
 
   @Override
@@ -726,7 +838,7 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
   public ASTNode visitObjectCreation(final ObjectCreationContext context) {
     final var line = context.getStart().getLine();
     final var column = context.getStart().getCharPositionInLine();
-    final var name = context.IDENTIFIER().getText();
+    final var name = expand(new TypeNode(line, column, context.IDENTIFIER().getText())).name();
 
     final var fields = new ArrayList<FieldAssignmentNode>();
     for (final var assignment : context.fieldAssignment()) {
@@ -788,7 +900,7 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
     final var raw = context.getText();
     final var unquoted = strip(raw);
     final var unescaped = unescape(unquoted);
-    return LiteralNode.ofString(line, column, unescaped);
+    return string(line, column, unescaped);
   }
 
   @Override
@@ -806,17 +918,19 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
       return LiteralNode.ofFloat(line, column, Double.parseDouble(text));
     } else if (context.NUM_UINT() != null) {
       final var stripped = text.replaceAll("[uU]$", "");
-      return LiteralNode.ofUint(line, column, integer(stripped));
+      return LiteralNode.ofUint(line, column, integer(stripped, line, column));
     } else {
-      return LiteralNode.ofInt(line, column, integer(text));
+      return LiteralNode.ofInt(line, column, integer(text, line, column));
     }
   }
 
-  private long integer(final String text) {
-    if (text.startsWith("0x") || text.startsWith("0X")) {
-      return Long.parseLong(text.substring(2), 16);
+  private static long integer(final String text, final int line, final int column) {
+    final var hex = text.startsWith("0x") || text.startsWith("0X");
+    try {
+      return hex ? Long.parseLong(text.substring(2), 16) : Long.parseLong(text);
+    } catch (final NumberFormatException exception) {
+      throw new ParserException("The number " + text + " is too large", line, column);
     }
-    return Long.parseLong(text);
   }
 
   @Override
@@ -907,7 +1021,9 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
     final var column = context.getStart().getCharPositionInLine();
     final var members = new ArrayList<TypeNode>();
     for (final var single : singles) {
-      members.add(single(single));
+      final var member = single(single);
+      if (member.isUnion()) members.addAll(member.members());
+      else members.add(member);
     }
     return TypeNode.withMembers(line, column, members);
   }
@@ -938,9 +1054,12 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
 
     final var base = context.baseType();
 
+    final var place = named.size();
     TypeNode node;
     if (base.IDENTIFIER() != null && base.getText().startsWith("?")) {
       node = TypeNode.withVariable(line, column, base.IDENTIFIER().getText());
+    } else if (generics.contains(base.getText()) && context.type().isEmpty()) {
+      node = TypeNode.withVariable(line, column, base.getText());
     } else if (base.qualifiedName() != null) {
       final var qualified = base.qualifiedName();
       final var parts = new ArrayList<String>();
@@ -955,6 +1074,7 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
       } else {
         node = new TypeNode(line, column, parts.getFirst());
       }
+      if (!aliases.containsKey(node.name()) && !imported.containsKey(node.name())) named.add(node);
     } else {
       node = new TypeNode(line, column, base.getText());
     }
@@ -965,10 +1085,23 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
       for (final var type : context.type()) {
         parameters.add(typed(type));
       }
-      node = TypeNode.withParameters(node.line(), node.column(), node.name(), parameters);
+      // The check of the names also needs the number of parameters.
+      if (named.size() > place && named.get(place) == node) {
+        final var parts = node.parts();
+        named.set(
+            place,
+            new TypeNode(
+                line, column, node.name(), parts, parts.size() > 1, parameters, false, List.of()));
+      }
+      // An alias has no parameters, so its name stays and is reported as unknown.
+      final var name = aliases.containsKey(node.name()) ? node.name() : expand(node).name();
+      final var result = TypeNode.withParameters(line, column, name, parameters);
+      // The name of a type of this file is known, but not whether it has so many parameters.
+      if (imported.containsKey(node.name()) && !aliases.containsKey(node.name())) named.add(result);
+      return result;
     }
 
-    return node;
+    return node.isVariable() ? node : expand(node);
   }
 
   private List<String> parts(final QualifiedNameContext context) {
@@ -994,6 +1127,14 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
       return raw.substring(1, raw.length() - 1);
     }
     return raw;
+  }
+
+  /** A string literal, whose escapes must give complete characters. */
+  private static LiteralNode string(final int line, final int column, final String text) {
+    if (!StandardCharsets.UTF_8.newEncoder().canEncode(text)) {
+      throw new ParserException("A string contains an invalid Unicode character", line, column);
+    }
+    return LiteralNode.ofString(line, column, text);
   }
 
   private String unescape(final String text) {
@@ -1079,7 +1220,8 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
           final var hex = text.substring(i + 1, i + 9);
           try {
             final var codepoint = Integer.parseInt(hex, 16);
-            builder.appendCodePoint(codepoint);
+            if (Character.isValidCodePoint(codepoint)) builder.appendCodePoint(codepoint);
+            else builder.append(Character.MIN_SURROGATE); // refused by string()
             return i + 8;
           } catch (NumberFormatException ignored) {
             builder.append('U');
@@ -1112,7 +1254,7 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
           }
         }
         if (!builder.isEmpty()) {
-          parts.add(LiteralNode.ofString(line, column, builder.toString()));
+          parts.add(string(line, column, builder.toString()));
         }
       } else if (template.startsWith("${", i)) {
         // Find matching }, skipping braces inside string literals
@@ -1157,7 +1299,7 @@ public class ASTBuilder extends SAFEGrammarBaseVisitor<ASTNode> {
           }
         }
         if (!builder.isEmpty()) {
-          parts.add(LiteralNode.ofString(line, column, builder.toString()));
+          parts.add(string(line, column, builder.toString()));
         }
       }
     }

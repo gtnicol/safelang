@@ -1,0 +1,5 @@
+program alias_private;
+import io;
+import shapes;
+Hidden names = ["a"];
+io:println(names);

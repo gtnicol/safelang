@@ -11,19 +11,33 @@ public enum Xml {
 
 public enum ParseResult { Ok(Xml), Err(string) }
 enum Parsed { Hit(Xml, int), Miss(string) }
+enum Nodes { Many(list<Xml>, int), Bad(string) }
+
+// An entity that the document declares: its text, or what the text means after expand. That is its nodes, its value in
+// an attribute, and how much it expands to, with a problem for each use that is not possible. Outside is not in the document.
+enum Entity { Value(string), Known(list<Xml>, string, string, string, int, int), Outside }
+enum Declaration { General(string, Entity, int), Parameter(int), Invalid(string) }
+enum Doctype { Found(map<string, Entity>, map<string, map<string, Default>>, int), Wrong(string) }
+
+// What <!ATTLIST declares for an attribute, with true if its type is not CDATA, so that spaces only separate its words.
+// Filled has the values that the attributes of an element have if they are left out, the attributes with such a type,
+// and the length of all values.
+enum Default { Absent(boolean), Given(string, boolean) }
+enum Listed { Attributes(string, map<string, Default>, int), Unlisted(string) }
+enum Filled { Defaults(map<string, string>, list<string>, int) }
+enum Filling { Complete(map<string, Filled>), Impossible(string) }
+
+// How many elements can contain each other. Each one takes four calls, and a program can use 1000.
+const int NESTING = 200;
 
 // ===================== Public API =====================
 
 public ParseResult parse(string s) {
     const int p = skip(s, 0);
     return if (p >= len(s)) then Err("empty input")
-    else if (s[p] != "<" && s[p] != "&") then Err("expected root element")
-    else case root(s, p) of {
-        Miss(e): Err(e);
-        Hit(v, rest): if (skip(s, rest) < len(s))
-            then Err("unexpected content after root element")
-            else Ok(v);
-    };
+    else if (!permitted(s)) then Err("invalid character")
+    else if (s[p] != "<") then Err("expected root element")
+    else document(s, p);
 }
 
 public string format(Xml x) {
@@ -101,37 +115,87 @@ ParseResult fail(string message) {
 
 // ===================== Parser =====================
 
-Parsed root(string s, int pos)
-decreases(len(s) - pos) {
-    return case node(s, pos) of {
-        Miss(e): Miss(e);
-        Hit(v, np): case v of {
-            Element(t, a, c): Hit(v, np);
-            _: if (skip(s, np) >= len(s)) then Miss("no root element found")
-               else root(s, skip(s, np));
+ParseResult document(string s, int start) {
+    const int limit = 1000000 + 10 * len(s);
+    map<string, Entity> entities = {};
+    map<string, Filled> defaults = {};
+    string problem = "";
+    boolean typed = false;
+    int p = start;
+    while (problem == "" && (begins(s, p, "<!") || begins(s, p, "<?"))) bound (len(s)) {
+        p = if (begins(s, p, "<!DOCTYPE") && !typed) then (case doctype(s, p + 9) of {
+            Wrong(e): do { problem = e; p };
+            Found(declared, lists, next): do {
+                typed = true;
+                // Default values can use entities, and entities can contain elements with default values.
+                entities = expand(declared, {}, limit);
+                defaults = case fill(lists, entities, limit) of {
+                    Complete(values): values;
+                    Impossible(e): do { problem = e; defaults };
+                };
+                entities = if (len(defaults) > 0) then expand(declared, defaults, limit) else entities;
+                next
+            };
+        })
+        else case extra(s, p, "expected root element") of {
+            Miss(e): do { problem = e; p };
+            Hit(x, next): next;
+        };
+        p = skip(s, p);
+    }
+    return if (problem != "") then Err(problem)
+    else if (p >= len(s)) then Err("no root element found")
+    else if (s[p] != "<") then Err("expected root element")
+    else if (weigh(substring(s, p, len(s)), entities, defaults) > limit) then Err("the document type expands to too much text")
+    else case opening(s, p + 1, entities, defaults, NESTING - 1) of {
+        Miss(e): Err(e);
+        Hit(v, rest): do {
+            const string wrong = trailer(s, rest);
+            if (wrong != "") then Err(wrong) else Ok(v)
         };
     };
 }
 
-Parsed node(string s, int pos)
+// What is wrong after the root element, or an empty text
+string trailer(string s, int pos) {
+    string problem = "";
+    int p = skip(s, pos);
+    while (problem == "" && p < len(s)) bound (len(s)) {
+        p = case extra(s, p, "unexpected content after root element") of {
+            Miss(e): do { problem = e; p };
+            Hit(x, next): skip(s, next);
+        };
+    }
+    return problem;
+}
+
+// A comment or processing instruction outside the root element
+Parsed extra(string s, int pos, string problem) {
+    return if (begins(s, pos, "<!--")) then comment(s, pos + 4)
+    else if (begins(s, pos, "<?")) then instruction(s, pos + 2, pos == 0)
+    else Miss(problem);
+}
+
+// Everything but references
+Parsed node(string s, int pos, map<string, Entity> entities, map<string, Filled> defaults, int depth)
 decreases(len(s) - pos) {
-    return if (pos >= len(s)) then Miss("unexpected end of input")
-    else if (s[pos] == "&") then reference(s, pos + 1)
-    else if (s[pos] != "<") then raw(s, pos)
-    else if (pos + 8 < len(s) && s[pos + 1] == "!" && s[pos + 2] == "[" && substring(s, pos, pos + 9) == "<![CDATA[") then cdata(s, pos + 9)
-    else if (pos + 3 < len(s) && s[pos + 1] == "!" && s[pos + 2] == "-" && s[pos + 3] == "-") then comment(s, pos + 4)
-    else if (pos + 1 < len(s) && s[pos + 1] == "?") then instruction(s, pos + 2)
-    else opening(s, pos + 1);
+    return if (s[pos] != "<") then raw(s, pos)
+    else if (begins(s, pos, "<![CDATA[")) then cdata(s, pos + 9)
+    else if (begins(s, pos, "<!--")) then comment(s, pos + 4)
+    else if (begins(s, pos, "<?")) then instruction(s, pos + 2, false)
+    else if (depth == 0) then Miss("nested too deeply")
+    else opening(s, pos + 1, entities, defaults, depth - 1);
 }
 
 Parsed comment(string s, int pos) {
     int p = pos;
     boolean found = false;
     while (p + 2 < len(s) && !found) bound (len(s)) {
-        found = s[p] == "-" && s[p + 1] == "-" && s[p + 2] == ">";
+        found = s[p] == "-" && s[p + 1] == "-";
         p = if (found) then p else p + 1;
     }
     return if (!found) then Miss("unterminated comment")
+    else if (s[p + 2] != ">") then Miss("-- is not allowed in a comment")
     else Hit(Comment(substring(s, pos, p)), p + 3);
 }
 
@@ -146,13 +210,10 @@ Parsed cdata(string s, int pos) {
     else Hit(CData(substring(s, pos, p)), p + 3);
 }
 
-Parsed instruction(string s, int pos)
-decreases(len(s) - pos) {
-    int p = pos;
-    while (p < len(s) && letter(s[p])) bound (len(s)) {
-        p = p + 1;
-    }
+Parsed instruction(string s, int pos, boolean first) {
+    int p = word(s, pos);
     const string target = substring(s, pos, p);
+    const boolean valid = p > pos && (p >= len(s) || space(s[p]) || substring(s, p, min(p + 2, len(s))) == "?>");
     p = skip(s, p);
     const int ds = p;
     boolean found = false;
@@ -161,11 +222,21 @@ decreases(len(s) - pos) {
         p = if (found) then p else p + 1;
     }
     return if (!found) then Miss("unterminated processing instruction")
+    else if (!valid) then Miss("invalid target of a processing instruction")
+    else if (lower(target) == "xml" && (target != "xml" || !first)) then Miss("<?xml is allowed only at the start")
+    else if (target == "xml" && !declaration(trim(substring(s, ds, p)))) then Miss("invalid XML declaration")
     else Hit(PI(target, trim(substring(s, ds, p))), p + 2);
 }
 
-Parsed reference(string s, int pos)
-decreases(len(s) - pos) {
+// Whether the text between <?xml and ?> is valid.
+boolean declaration(string s) {
+    const string version = "version\\s*=\\s*(\"1\\.[0-9]+\"|'1\\.[0-9]+')";
+    const string encoding = "\\s+encoding\\s*=\\s*(\"[A-Za-z][-A-Za-z0-9._]*\"|'[A-Za-z][-A-Za-z0-9._]*')";
+    const string standalone = "\\s+standalone\\s*=\\s*(\"(yes|no)\"|'(yes|no)')";
+    return len(s) < 1000 && matches(s, "^" + version + "(" + encoding + ")?(" + standalone + ")?$");
+}
+
+Parsed reference(string s, int pos) {
     return if (pos >= len(s)) then Miss("unterminated entity reference")
     else if (s[pos] == "#") then numeric(s, pos + 1)
     else named(s, pos);
@@ -181,20 +252,16 @@ Parsed numeric(string s, int pos) {
     return if (p >= len(s)) then Miss("unterminated numeric reference")
     else if (p == start) then Miss("empty numeric reference")
     else do {
-        const string digits = substring(s, start, p);
-        const int code = if (hex) then fromhex(digits) else integer(digits);
-        const string ch = charcode(code);
-        if (ch == "") then Miss("invalid character code " + str(code))
-        else Hit(Text(ch), p + 1)
+        const int code = parsecode(substring(s, start, p), if (hex) then 16 else 10);
+        if (code < 0) then Miss("invalid character code " + substring(s, pos, p))
+        else Hit(Text(character(code)), p + 1)
     };
 }
 
 Parsed named(string s, int pos) {
-    int p = pos;
-    while (p < len(s) && s[p] != ";") bound (len(s)) {
-        p = p + 1;
-    }
+    const int p = word(s, pos);
     return if (p >= len(s)) then Miss("unterminated entity reference")
+    else if (p == pos || s[p] != ";") then Miss("invalid entity reference")
     else do {
         const string name = substring(s, pos, p);
         if (name == "amp") then Hit(Text("&"), p + 1)
@@ -206,28 +273,25 @@ Parsed named(string s, int pos) {
     };
 }
 
-Parsed opening(string s, int pos)
+Parsed opening(string s, int pos, map<string, Entity> entities, map<string, Filled> defaults, int depth)
 decreases(len(s) - pos) {
-    int p = pos;
-    while (p < len(s) && letter(s[p])) bound (len(s)) {
-        p = p + 1;
-    }
+    int p = word(s, pos);
     const string name = substring(s, pos, p);
     return if (p == pos) then Miss("expected element name")
-    else properties(s, p, name, {});
+    else properties(s, p, name, entities, defaults, depth);
 }
 
-Parsed properties(string s, int pos, string name, map<string, string> a)
+Parsed properties(string s, int pos, string name, map<string, Entity> entities, map<string, Filled> defaults, int depth)
 decreases(len(s) - pos) {
+    map<string, string> a = {};
     int p = skip(s, pos);
     boolean ok = true;
+    string problem = "invalid attribute in <" + name + ">";
     while (p < len(s) && s[p] != ">" && s[p] != "/" && ok) bound (len(s)) {
         const int ns = p;
-        while (p < len(s) && letter(s[p])) bound (len(s)) {
-            p = p + 1;
-        }
+        p = word(s, p);
         const string key = substring(s, ns, p);
-        ok = if (p == ns) then false else ok;
+        ok = p > ns;
         p = skip(s, p);
         ok = if (ok && p < len(s) && s[p] == "=") then ok else false;
         p = if (ok) then skip(s, p + 1) else p;
@@ -238,33 +302,94 @@ decreases(len(s) - pos) {
         while (ok && p < len(s) && s[p] != quote) bound (len(s)) {
             p = p + 1;
         }
-        const string val = if (ok) then resolve(substring(s, vs, p)) else "";
+        const string source = substring(s, vs, p);
+        problem = if (!ok) then problem
+            else if (contains(a, key)) then "duplicate attribute " + key + " in <" + name + ">"
+            else if (p + 1 < len(s) && !space(s[p + 1]) && s[p + 1] != ">" && s[p + 1] != "/") then "expected a space after attribute " + key + " in <" + name + ">"
+            else "";
+        ok = ok && problem == "";
+        a[key] = if (!ok) then "" else case resolve(source, entities) of {
+            Miss(e): do { ok = false; problem = e; "" };
+            Hit(val, end): text(val);
+        };
+        problem = if (ok) then "invalid attribute in <" + name + ">" else problem;
         p = if (ok && p < len(s)) then p + 1 else p;
-        a[key] = if (ok) then val else "";
         p = skip(s, p);
     }
-    return if (!ok) then Miss("invalid attribute in <" + name + ">")
+    a = if (contains(defaults, name)) then completed(a, defaults[name]) else a;
+    return if (!ok) then Miss(problem)
     else if (p >= len(s)) then Miss("unterminated element <" + name + ">")
     else if (s[p] == "/" && p + 1 < len(s) && s[p + 1] == ">") then Hit(Element(name, a, []), p + 2)
-    else if (s[p] == ">") then body(s, p + 1, name, a, [])
-    else Miss("expected > or /> in <" + name + ">");
-}
-
-Parsed body(string s, int pos, string name, map<string, string> a, list<Xml> nodes)
-decreases(len(s) - pos) {
-    return if (pos >= len(s)) then Miss("unclosed element <" + name + ">")
-    else if (pos + 1 < len(s) && s[pos] == "<" && s[pos + 1] == "/") then closing(s, pos + 2, name, a, nodes)
-    else case node(s, pos) of {
-        Miss(e): Miss(e);
-        Hit(child, np): body(s, np, name, a, append(nodes, child));
+    else if (s[p] != ">") then Miss("expected > or /> in <" + name + ">")
+    else case content(s, p + 1, entities, defaults, depth) of {
+        Bad(e): Miss(e);
+        Many(nodes, end): if (end >= len(s)) then Miss("unclosed element <" + name + ">")
+            else closing(s, end + 2, name, a, nodes);
     };
 }
 
-Parsed closing(string s, int pos, string expected, map<string, string> a, list<Xml> nodes) {
-    int p = pos;
-    while (p < len(s) && letter(s[p])) bound (len(s)) {
-        p = p + 1;
+// The attributes of an element with what the document type declares for them
+map<string, string> completed(map<string, string> a, Filled filled) {
+    map<string, string> result = a;
+    const map<string, string> values = case filled of { Defaults(m, w, amount): m; };
+    const list<string> worded = case filled of { Defaults(m, w, amount): w; };
+    for key in worded {
+        result = if (contains(result, key)) then assign(result, key, words(result[key])) else result;
     }
+    for key in keys(values) {
+        result[key] = if (contains(result, key)) then result[key] else values[key];
+    }
+    return result;
+}
+
+// The words of a text with one space between them
+string words(string s) {
+    list<string> result = [];
+    for part in split(replace(replace(replace(s, "\t", " "), "\n", " "), "\r", " "), " ") {
+        result = if (part == "") then result else append(result, part);
+    }
+    return join(result, " ");
+}
+
+// The nodes up to the next closing tag or the end
+Nodes content(string s, int pos, map<string, Entity> entities, map<string, Filled> defaults, int depth)
+decreases(len(s) - pos) {
+    list<Xml> nodes = [];
+    string problem = "";
+    int p = pos;
+    while (problem == "" && p < len(s) && !begins(s, p, "</")) bound (len(s)) {
+        const Parsed next = if (s[p] == "&") then reference(s, p + 1) else node(s, p, entities, defaults, depth);
+        nodes = case next of {
+            Miss(e): do { problem = e; nodes };
+            Hit(found, end): do {
+                p = end;
+                case found of {
+                    EntityReference(name): if (!contains(entities, name)) then append(nodes, found)
+                        else case entities[name] of {
+                            Known(parts, wrong, v, w, z, levels): do {
+                                problem = if (wrong == "" && levels > depth) then "nested too deeply" else wrong;
+                                joined(nodes, parts)
+                            };
+                            _: append(nodes, found);
+                        };
+                    _: append(nodes, found);
+                }
+            };
+        };
+    }
+    return if (problem != "") then Bad(problem) else Many(nodes, p);
+}
+
+list<Xml> joined(list<Xml> nodes, list<Xml> more) {
+    list<Xml> result = nodes;
+    for part in more {
+        result = append(result, part);
+    }
+    return result;
+}
+
+Parsed closing(string s, int pos, string expected, map<string, string> a, list<Xml> nodes) {
+    int p = word(s, pos);
     const string name = substring(s, pos, p);
     p = skip(s, p);
     return if (name != expected) then Miss("mismatched tag: expected </" + expected + "> got </" + name + ">")
@@ -278,6 +403,7 @@ Parsed raw(string s, int pos) {
         p = p + 1;
     }
     return if (p == pos) then Miss("unexpected character")
+    else if (indexOf(substring(s, pos, p), "]]>") >= 0) then Miss("]]> is not allowed in text")
     else Hit(Text(substring(s, pos, p)), p);
 }
 
@@ -295,7 +421,7 @@ decreases(limit) {
         Element(name, a, nodes): do {
             string r = "<" + name;
             for k in keys(a) {
-                r = r + " " + k + "=\"" + escape(a[k]) + "\"";
+                r = r + " " + k + "=\"" + escaped(a[k]) + "\"";
             }
             if (len(nodes) == 0) then r + "/>"
             else do {
@@ -334,27 +460,403 @@ string escape(string s) {
     return r4;
 }
 
-// Resolve entity references in attribute values
-string resolve(string s) {
+// The text of an attribute. A parser would turn other white space into a space.
+string escaped(string s) {
+    return replace(replace(replace(escape(s), "\t", "&#9;"), "\n", "&#10;"), "\r", "&#13;");
+}
+
+// Resolve the references in the value of an attribute
+Parsed resolve(string s, map<string, Entity> entities) {
     string result = "";
+    string problem = "";
     int p = 0;
-    while (p < len(s)) bound (len(s)) {
-        result = if (s[p] != "&") then result + s[p]
-        else do {
-            const int rel = indexOf(substring(s, p + 1, len(s)), ";");
-            const int end = if (rel >= 0) then p + 1 + rel else -1;
-            const string name = if (end > p + 1) then substring(s, p + 1, end) else "";
-            p = if (end > p) then end else len(s) - 1;
-            if (name == "amp") then result + "&"
-            else if (name == "lt") then result + "<"
-            else if (name == "gt") then result + ">"
-            else if (name == "quot") then result + "\""
-            else if (name == "apos") then result + "'"
-            else if (len(name) > 1 && substring(name, 0, 2) == "#x") then result + charcode(fromhex(substring(name, 2, len(name))))
-            else if (len(name) > 0 && substring(name, 0, 1) == "#") then result + charcode(integer(substring(name, 1, len(name))))
-            else result + "&" + name + ";"
+    while (p < len(s) && problem == "") bound (len(s)) {
+        result = result + (if (s[p] == "<") then (do { problem = "< is not allowed in an attribute"; "" })
+        else if (s[p] != "&") then (do {
+            // A line end is one space, whether it has one or two characters.
+            p = p + (if (begins(s, p, "\r\n")) then 2 else 1);
+            if (space(s[p - 1])) then " " else s[p - 1]
+        })
+        else case reference(s, p + 1) of {
+            Miss(e): do { problem = e; "" };
+            Hit(found, next): do {
+                p = next;
+                case found of {
+                    EntityReference(name): if (!contains(entities, name)) then "&" + name + ";"
+                        else case entities[name] of {
+                            Known(n, w, value, wrong, z, levels): do { problem = wrong; value };
+                            _: do { problem = "external entity " + name + " in an attribute"; "" };
+                        };
+                    _: text(found);
+                }
+            };
+        });
+    }
+    return if (problem != "") then Miss(problem) else Hit(Text(result), p);
+}
+
+// ===================== Document type =====================
+
+// Reads a document type after <!DOCTYPE. Only declarations of entities and attributes count. Nothing outside the document is ever read.
+Doctype doctype(string s, int pos) {
+    const int start = skip(s, pos);
+    const int end = word(s, start);
+    const int id = external(s, end);
+    const int p = if (id < 0) then len(s) else skip(s, id);
+    return if (start == pos || end == start) then Wrong("expected a name after <!DOCTYPE")
+    else if (begins(s, p, ">")) then Found({}, {}, p + 1)
+    else if (begins(s, p, "[")) then subset(s, p + 1)
+    else Wrong("invalid <!DOCTYPE");
+}
+
+// The declarations between [ and ]>
+Doctype subset(string s, int pos) {
+    map<string, Entity> entities = {};
+    map<string, map<string, Default>> lists = {};
+    string problem = "";
+    // A parameter entity can declare anything, so declarations after one that is not read do not count.
+    boolean known = true;
+    int p = skip(s, pos);
+    while (problem == "" && p < len(s) && s[p] != "]") bound (len(s)) {
+        p = if (begins(s, p, "%")) then (do {
+            const int end = word(s, p + 1);
+            known = false;
+            problem = if (end > p + 1 && begins(s, end, ";")) then "" else "invalid parameter entity reference";
+            end + 1
+        })
+        else if (begins(s, p, "<!ENTITY")) then (case entity(s, p + 8) of {
+            Invalid(e): do { problem = e; p };
+            Parameter(next): next;
+            General(name, value, next): do {
+                // The first declaration counts, and the predefined entities cannot change.
+                entities = if (!known || contains(entities, name) || name in ["amp", "lt", "gt", "quot", "apos"]) then entities
+                    else put(entities, name, value);
+                next
+            };
+        })
+        else if (begins(s, p, "<!ATTLIST")) then (case attlist(s, p + 9) of {
+            Unlisted(e): do { problem = e; p };
+            Attributes(name, attributes, next): do {
+                lists = if (known) then added(lists, name, attributes) else lists;
+                next
+            };
+        })
+        else if (begins(s, p, "<!ELEMENT") || begins(s, p, "<!NOTATION")) then (do {
+            const int end = ending(s, p);
+            problem = if (end < len(s)) then "" else "unterminated declaration in <!DOCTYPE";
+            end + 1
+        })
+        else case extra(s, p, "invalid declaration in <!DOCTYPE") of {
+            Miss(e): do { problem = e; p };
+            Hit(x, next): next;
         };
+        p = if (p < len(s)) then skip(s, p) else p;
+    }
+    const int close = if (p < len(s)) then skip(s, p + 1) else p;
+    return if (problem != "") then Wrong(problem)
+    else if (!begins(s, close, ">")) then Wrong("unterminated <!DOCTYPE")
+    else Found(entities, lists, close + 1);
+}
+
+map<string, Entity> put(map<string, Entity> entities, string name, Entity value) {
+    map<string, Entity> result = entities;
+    result[name] = value;
+    return result;
+}
+
+// The first declaration of an attribute counts.
+map<string, map<string, Default>> added(map<string, map<string, Default>> lists, string name, map<string, Default> attributes) {
+    map<string, map<string, Default>> result = lists;
+    map<string, Default> all = if (contains(lists, name)) then lists[name] else {};
+    for key in keys(attributes) {
+        all[key] = if (contains(all, key)) then all[key] else attributes[key];
+    }
+    result[name] = all;
+    return result;
+}
+
+// Reads a declaration after <!ATTLIST
+Listed attlist(string s, int pos) {
+    const int start = skip(s, pos);
+    const int end = word(s, start);
+    map<string, Default> result = {};
+    boolean valid = start > pos && end > start;
+    int p = end;
+    while (valid && !begins(s, skip(s, p), ">")) bound (len(s)) {
+        const int name = skip(s, p);
+        const int ended = word(s, name);
+        const int kind = skip(s, ended);
+        const int typed = attribute(s, kind);
+        const int value = if (typed < 0) then len(s) else skip(s, typed);
+        valid = name > p && ended > name && kind > ended && typed > kind && value > typed && value < len(s);
+        const string key = substring(s, name, ended);
+        const boolean absent = begins(s, value, "#REQUIRED") || begins(s, value, "#IMPLIED");
+        const int fixed = if (begins(s, value, "#FIXED")) then value + 6 else -1;
+        const int quote = if (fixed < 0) then value else skip(s, fixed);
+        valid = valid && (absent || quote > fixed && (begins(s, quote, "\"") || begins(s, quote, "'")));
+        const int close = if (valid && !absent) then until(s, quote + 1, s[quote]) else 0;
+        valid = valid && close < len(s) && (absent || until(s, quote + 1, "<") > close);
+        const boolean worded = substring(s, kind, max(kind, typed)) != "CDATA";
+        const Default found = if (valid && !absent) then Given(substring(s, quote + 1, close), worded) else Absent(worded);
+        result[key] = if (contains(result, key)) then result[key] else found;
+        p = if (!valid) then p else if (!absent) then close + 1 else if (begins(s, value, "#REQUIRED")) then value + 9 else value + 8;
+    }
+    return if (!valid) then Unlisted("invalid attribute declaration")
+    else Attributes(substring(s, start, end), result, skip(s, p) + 1);
+}
+
+// Where the type of an attribute ends, or -1
+int attribute(string s, int pos) {
+    const int end = word(s, pos);
+    const string name = substring(s, pos, end);
+    const int group = skip(s, end);
+    return if (begins(s, pos, "(")) then choice(s, pos)
+    else if (name == "NOTATION" && group > end && begins(s, group, "(")) then choice(s, group)
+    else if (name in ["CDATA", "ID", "IDREF", "IDREFS", "ENTITY", "ENTITIES", "NMTOKEN", "NMTOKENS"]) then end
+    else -1;
+}
+
+// Where a choice such as (a|b) ends, or -1
+int choice(string s, int pos) {
+    int p = pos;
+    boolean open = true;
+    while (open) bound (len(s)) {
+        const int start = skip(s, p + 1);
+        int end = start;
+        while (end < len(s) && letter(s[end])) bound (len(s)) {
+            end = end + 1;
+        }
+        p = if (end > start) then skip(s, end) else len(s);
+        open = begins(s, p, "|");
+    }
+    return if (begins(s, p, ")")) then p + 1 else -1;
+}
+
+// The default values of the attributes of each element
+Filling fill(map<string, map<string, Default>> lists, map<string, Entity> entities, int limit) {
+    map<string, Filled> result = {};
+    string problem = "";
+    int total = 0;
+    for name in keys(lists) {
+        map<string, string> values = {};
+        list<string> worded = [];
+        int amount = 0;
+        for key in keys(lists[name]) {
+            const Default value = lists[name][key];
+            const string source = case value of { Given(v, w): v; Absent(w): ""; };
+            const boolean spaced = case value of { Given(v, w): w; Absent(w): w; };
+            const int size = len(key) + weigh(source, entities, {});
+            total = total + size;
+            worded = if (spaced) then append(worded, key) else worded;
+            problem = if (problem == "" && total > limit) then "the document type expands to too much text" else problem;
+            values = if (problem != "") then values else case value of {
+                Absent(w): values;
+                Given(v, w): case resolve(v, entities) of {
+                    Miss(e): do { problem = "attribute " + key + " of <" + name + ">: " + e; values };
+                    Hit(found, end): do { amount = amount + size; assign(values, key, if (w) then words(text(found)) else text(found)) };
+                };
+            };
+        }
+        result[name] = Defaults(values, worded, amount);
+    }
+    return if (problem != "") then Impossible(problem) else Complete(result);
+}
+
+map<string, string> assign(map<string, string> values, string key, string value) {
+    map<string, string> result = values;
+    result[key] = value;
+    return result;
+}
+
+// Reads a declaration after <!ENTITY
+Declaration entity(string s, int pos) {
+    const int first = skip(s, pos);
+    const boolean parameter = begins(s, first, "%");
+    const int start = if (parameter) then skip(s, first + 1) else first;
+    const int end = word(s, start);
+    const int p = skip(s, end);
+    const boolean valid = first > pos && end > start && p > end && (!parameter || start > first + 1);
+    const boolean inside = begins(s, p, "\"") || begins(s, p, "'");
+    const int id = if (!valid) then -1 else if (inside) then until(s, p + 1, s[p]) + 1 else external(s, end);
+    const int close = if (id < 0 || id > len(s)) then len(s) else skip(s, if (inside || parameter) then id else notation(s, id));
+    return if (!valid || id == end || !begins(s, close, ">")) then Invalid("invalid entity declaration")
+    else if (!inside) then (if (parameter) then Parameter(close + 1) else General(substring(s, start, end), Outside, close + 1))
+    else case literal(substring(s, p + 1, id - 1)) of {
+        Miss(e): Invalid(e);
+        Hit(value, size): if (parameter) then Parameter(close + 1)
+            else General(substring(s, start, end), Value(text(value)), close + 1);
+    };
+}
+
+// The value of an entity: character references count now, others when the entity is used.
+Parsed literal(string s) {
+    string result = "";
+    string problem = "";
+    int p = 0;
+    while (p < len(s) && problem == "") bound (len(s)) {
+        result = result + (if (s[p] == "%") then (do { problem = "% is not allowed in the value of an entity"; "" })
+        else if (s[p] != "&") then (do { p = p + 1; s[p - 1] })
+        else case reference(s, p + 1) of {
+            Miss(e): do { problem = e; "" };
+            Hit(found, next): do {
+                const string source = substring(s, p, next);
+                p = next;
+                if (begins(source, 0, "&#")) then text(found) else source
+            };
+        });
+    }
+    return if (problem != "") then Miss(problem) else Hit(Text(result), p);
+}
+
+// Where SYSTEM "..." or PUBLIC "..." "..." ends, the position if there is none, or -1 if it is invalid
+int external(string s, int pos) {
+    const int p = skip(s, pos);
+    return if (p > pos && begins(s, p, "SYSTEM")) then quoted(s, p + 6)
+    else if (p > pos && begins(s, p, "PUBLIC")) then quoted(s, quoted(s, p + 6))
+    else pos;
+}
+
+// Where a text in quotes after a space ends, or -1
+int quoted(string s, int pos) {
+    return if (pos < 0) then -1
+    else do {
+        const int p = skip(s, pos);
+        const int end = if (p > pos && (begins(s, p, "\"") || begins(s, p, "'"))) then until(s, p + 1, s[p]) else len(s);
+        if (end < len(s)) then end + 1 else -1
+    };
+}
+
+// Where NDATA and a name end, or the position
+int notation(string s, int pos) {
+    const int p = skip(s, pos);
+    const int start = if (p > pos && begins(s, p, "NDATA")) then skip(s, p + 5) else pos;
+    return if (start > p + 5) then word(s, start) else pos;
+}
+
+// Where the declaration at a position has its >, which can also be in quotes or not exist
+int ending(string s, int pos) {
+    int p = pos;
+    while (p < len(s) && s[p] != ">") bound (len(s)) {
+        p = if (s[p] == "\"" || s[p] == "'") then until(s, p + 1, s[p]) + 1 else p + 1;
+    }
+    return min(p, len(s));
+}
+
+// Finds out what each entity means. One that refers to others comes after them.
+map<string, Entity> expand(map<string, Entity> entities, map<string, Filled> defaults, int limit) {
+    map<string, Entity> result = {};
+    int total = 0;
+    boolean more = true;
+    int round = 0;
+    while (more && round < 100) bound (100) {
+        more = false;
+        round = round + 1;
+        for name in keys(entities) {
+            const string value = case entities[name] of { Value(v): v; _: ""; };
+            const boolean ready = !contains(result, name) && independent(value, entities, result);
+            const int amount = if (ready) then weigh(value, result, defaults) else 0;
+            const boolean fits = total + amount <= limit;
+            total = if (fits) then total + amount else total;
+            result = if (!ready) then result
+                else put(result, name, case entities[name] of {
+                    Value(v): if (fits) then meaning(name, v, amount, result, defaults) else useless("entity " + name + " is too large");
+                    _: Outside;
+                });
+            more = more || ready;
+        }
+    }
+    for name in keys(entities) {
+        result = if (contains(result, name)) then result else put(result, name, useless("entity " + name + " refers to itself"));
+    }
+    return result;
+}
+
+Entity useless(string problem) {
+    return Known([], problem, "", problem, 0, 0);
+}
+
+Entity meaning(string name, string value, int amount, map<string, Entity> entities, map<string, Filled> defaults) {
+    const string start = "entity " + name + ": ";
+    const Nodes nodes = content(value, 0, entities, defaults, NESTING);
+    const Parsed plain = resolve(value, entities);
+    return Known(
+        case nodes of { Many(parts, end): parts; Bad(e): []; },
+        case nodes of { Many(parts, end): if (end < len(value)) then start + "unexpected closing tag" else ""; Bad(e): start + e; },
+        case plain of { Hit(v, end): text(v); Miss(e): ""; },
+        case plain of { Hit(v, end): ""; Miss(e): start + e; },
+        amount,
+        case nodes of { Many(parts, end): height(parts, NESTING); Bad(e): 0; });
+}
+
+// How many elements contain each other in some nodes, which is at most the limit
+int height(list<Xml> nodes, int limit)
+decreases(limit) {
+    int result = 0;
+    for node in nodes {
+        const int inner = case node of { Element(t, a, c): if (limit > 0) then 1 + height(c, limit - 1) else 0; _: 0; };
+        result = if (inner > result) then inner else result;
+    }
+    return result;
+}
+
+// A text without its comments, CDATA sections and processing instructions, which refer to nothing
+string plain(string s) {
+    string result = "";
+    int start = 0;
+    int p = if ("<!" in s || "<?" in s) then 0 else len(s);
+    while (p < len(s)) bound (len(s)) {
+        const string end = if (s[p] != "<") then ""
+            else if (begins(s, p, "<!--")) then "-->"
+            else if (begins(s, p, "<![CDATA[")) then "]]>"
+            else if (begins(s, p, "<?")) then "?>"
+            else "";
+        result = if (end != "") then result + substring(s, start, p) else result;
+        p = if (end == "") then p + 1 else after(s, p + (if (end == "-->") then 4 else 2), end);
+        start = if (end != "") then p else start;
+    }
+    return result + substring(s, start, len(s));
+}
+
+// The position behind the next occurrence of a text, or the end
+int after(string s, int pos, string part) {
+    int p = pos;
+    while (p < len(s) && !begins(s, p, part)) bound (len(s)) {
         p = p + 1;
+    }
+    return if (p < len(s)) then p + len(part) else len(s);
+}
+
+// The names after each & of a text, up to a semicolon
+list<string> names(string s) {
+    const list<string> parts = split(plain(s), "&");
+    list<string> result = [];
+    for i in 1..len(parts) - 1 {
+        result = append(result, substring(parts[i], 0, until(parts[i], 0, ";")));
+    }
+    return result;
+}
+
+// Whether all entities that a text refers to are known, if they are declared
+boolean independent(string s, map<string, Entity> entities, map<string, Entity> known) {
+    boolean result = true;
+    for name in names(s) {
+        result = result && (!contains(entities, name) || contains(known, name));
+    }
+    return result;
+}
+
+// The length of a text with its entities and default values
+int weigh(string s, map<string, Entity> entities, map<string, Filled> defaults) {
+    int result = len(s);
+    for name in names(s) {
+        result = result + (if (!contains(entities, name)) then 0 else case entities[name] of {
+            Known(n, w, v, x, amount, levels): amount;
+            _: 0;
+        });
+    }
+    for part in (if (len(defaults) > 0) then split(s, "<") else []) {
+        const string name = substring(part, 0, word(part, 0));
+        result = result + (if (!contains(defaults, name)) then 0 else case defaults[name] of { Defaults(m, w, amount): amount; });
     }
     return result;
 }
@@ -369,39 +871,72 @@ int skip(string s, int pos) {
     return p;
 }
 
+// Whether a text is at a position
+boolean begins(string s, int pos, string part) {
+    return pos + len(part) <= len(s) && substring(s, pos, pos + len(part)) == part;
+}
+
+// Where a character comes next, or the end
+int until(string s, int pos, string c) {
+    int p = pos;
+    while (p < len(s) && s[p] != c) bound (len(s)) {
+        p = p + 1;
+    }
+    return p;
+}
+
+// Whether XML permits all characters. In parts, because a regular expression stops the program if a text is very long.
+boolean permitted(string s) {
+    boolean result = true;
+    int p = 0;
+    while (p < len(s) && result) bound (len(s)) {
+        const int end = min(p + 100000, len(s));
+        result = !matches(substring(s, p, end), "[^\\t\\n\\r\\x{20}-\\x{D7FF}\\x{E000}-\\x{FFFD}\\x{10000}-\\x{10FFFF}]");
+        p = end;
+    }
+    return result;
+}
+
+// Where the name at a position ends, or the position if there is none.
+int word(string s, int pos) {
+    int p = pos;
+    while (p < len(s) && letter(s[p]) && (p > pos || !matches(s[p], "[-.0-9\\x{B7}\\x{300}-\\x{36F}\\x{203F}\\x{2040}]"))) bound (len(s)) {
+        p = p + 1;
+    }
+    return p;
+}
+
+// Whether a name can contain the character.
 boolean letter(string c) {
-    return indexOf("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.:!", c) >= 0;
+    return indexOf("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.:", c) >= 0
+        || matches(c, "[\\x{B7}\\x{C0}-\\x{D6}\\x{D8}-\\x{F6}\\x{F8}-\\x{37D}\\x{37F}-\\x{1FFF}\\x{200C}\\x{200D}\\x{203F}\\x{2040}\\x{2070}-\\x{218F}\\x{2C00}-\\x{2FEF}\\x{3001}-\\x{D7FF}\\x{F900}-\\x{FDCF}\\x{FDF0}-\\x{FFFD}\\x{10000}-\\x{EFFFF}]");
 }
 
 boolean space(string c) {
     return c == " " || c == "\n" || c == "\r" || c == "\t";
 }
 
-string charcode(int code) {
-    return if (code == 9) then "\t"
-    else if (code == 10) then "\n"
-    else if (code == 13) then "\r"
-    else if (code >= 32 && code <= 126) then substring(" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~", code - 32, code - 31)
-    else "";
-}
-
-int fromhex(string s) {
-    int result = 0;
+// The code that digits represent, or -1 if XML does not permit such a character.
+int parsecode(string digits, int base) {
+    int code = 0;
     int p = 0;
-    while (p < len(s)) bound (len(s)) {
-        result = result * 16 + hexdigit(s[p]);
+    while (p < len(digits) && code >= 0) bound (len(digits)) {
+        const int place = indexOf("0123456789abcdefABCDEF", digits[p]);
+        const int digit = if (place > 15) then place - 6 else place;
+        code = if (digit < 0 || digit >= base || code > 1114111) then -1 else code * base + digit;
         p = p + 1;
     }
-    return result;
+    return if (code == 9 || code == 10 || code == 13 || code >= 32 && code <= 55295
+        || code >= 57344 && code <= 65533 || code >= 65536 && code <= 1114111) then code else -1;
 }
 
-int hexdigit(string c) {
-    return case c of {
-        "0": 0; "1": 1; "2": 2; "3": 3; "4": 4;
-        "5": 5; "6": 6; "7": 7; "8": 8; "9": 9;
-        "a": 10; "A": 10; "b": 11; "B": 11;
-        "c": 12; "C": 12; "d": 13; "D": 13;
-        "e": 14; "E": 14; "f": 15; "F": 15;
-        _: 0;
-    };
+// The character with a code, which has one to four bytes in UTF-8.
+string character(int code) {
+    const int fourth = 128 + code % 64;
+    const int third = (128 + code / 64 % 64) * 256;
+    const int second = (128 + code / 4096 % 64) * 65536;
+    return if (code < 128) then bdecode(bpack(code, 1))
+    else if (code < 2048) then bdecode(bpack((192 + code / 64) * 256 + fourth, 2))
+    else if (code < 65536) then bdecode(bslice(bpack((224 + code / 4096) * 65536 + third + fourth, 4), 1, 4))
+    else bdecode(bpack((240 + code / 262144) * 16777216 + second + third + fourth, 4));
 }

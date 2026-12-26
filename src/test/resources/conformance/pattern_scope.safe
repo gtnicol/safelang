@@ -1,0 +1,13 @@
+program test;
+import io;
+enum Box { Items(int), Pair(string, int), Empty }
+string a = "x";
+int n = case Items(4) of { Items(a): a + 1; Pair(b, a): a; Empty: 0; };
+list<int> l = [case Items(4) of { Items(a): a; default: 0; }];
+string t = case Pair("p", 2) of { Items(a): "i"; Pair(a, n): a + "q"; Empty: "e"; };
+io:println(n);
+io:println(l);
+io:println(t);
+io:println(case Items(7) of { Items(a): a * 2; Pair(b, a): a; Empty: 0; });
+io:println(do { int a = 5; a + 1 });
+io:println(a);

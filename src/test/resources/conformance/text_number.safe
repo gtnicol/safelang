@@ -1,0 +1,12 @@
+program test;
+import io;
+string add(string a, int b) { return a + b + a; }
+int n = 1;
+uint u = 2u;
+float f = 1.5;
+string s = "x";
+io:println("n is " + n);
+io:println(n + s);
+io:println(s + f);
+io:println(u + s + n);
+io:println(add("p", 3));

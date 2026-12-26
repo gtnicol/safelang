@@ -1,0 +1,28 @@
+program module_constant;
+import io;
+import functional;
+import settings;
+
+const int K = 1;
+
+int x(int n) { return settings.SPOT.x + n; }
+
+int hides(int n) { const int K = 100; return settings:plus(n) + K; }
+
+io:println("start");
+io:println(settings:K + settings:K + K);
+io:println(settings.K);
+io:println(settings:read(1));
+io:println(settings:plus(1));
+io:println(hides(1));
+io:println(x(1));
+io:println(settings.SPOT.x);
+io:println(settings.SPOT.name + settings.SPOT.name);
+io:println(functional:map(["a"], settings:shout));
+io:println(functional:map([3, 2], settings:down));
+io:println(functional:map([[1, 2]], settings:own));
+fn(int) -> int given = settings:give();
+io:println(given(3));
+fn(int) -> int twice = settings:TWICE;
+io:println(twice(3));
+for action in [settings:down, settings:TWICE] { io:println(action(4)); }

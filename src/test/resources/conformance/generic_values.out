@@ -1,0 +1,60 @@
+1
+7
+-2.5
+text
+true
+Point { x: 1, name: one }
+Color.Custom(3, teal)
+Color.Red
+Chain.Link(a, Chain.Link(b, Chain.End))
+[1, 2]
+[a, b]
+{k: [1.5]}
+#{3, 1}
+(1, two, 3.5)
+8
+42
+ab
+3.0
+true
+1.5
+y
+[2, 3]
+Point { x: 2, name: p }
+<1> 1
+<2.0> 2.0
+<s> s
+<false> false
+<[Point { x: 1, name: z }]> [Point { x: 1, name: z }]
+<Color.Green> Color.Green
+<(1, (in, 2.5))> (1, (in, 2.5))
+true
+true
+false
+true
+false
+true
+false
+true
+true
+true
+true
+true
+false
+true
+42
+2.5
+abab
+50
+50
+2.5
+a
+[1, 2]
+Option.Some(Point { x: 5, name: five })
+default
+[a]
+true
+true
+true
+false
+true

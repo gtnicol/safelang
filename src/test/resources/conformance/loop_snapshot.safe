@@ -1,0 +1,13 @@
+program loop_snapshot;
+import io;
+
+void go() {
+  list<int> a = [1, 2, 3];
+  for x in a {
+    a[2] = 9;
+    io:println(x);
+  }
+  io:println(a[2]);
+}
+
+go();

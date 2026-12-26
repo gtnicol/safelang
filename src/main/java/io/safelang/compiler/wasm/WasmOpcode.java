@@ -114,6 +114,8 @@ public final class WasmOpcode {
   public static final int I64_SHL = 0x86;
   public static final int I64_SHR_S = 0x87;
   public static final int I64_SHR_U = 0x88;
+  public static final int I64_ROTL = 0x89;
+  public static final int I64_ROTR = 0x8A;
   // === Numeric — f64 arithmetic ===
   public static final int F64_ABS = 0x99;
   public static final int F64_NEG = 0x9A;

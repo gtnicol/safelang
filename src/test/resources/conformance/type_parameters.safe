@@ -1,0 +1,18 @@
+program p; import io; import std;
+type Box<U> { U value; int n; }
+enum Opt<T> { None, Has(T) }
+int f(Opt<int> x) { return case x of { Has(v): v + 1; None: 0; }; }
+Box<int> b = Box { value: 5, n: 1 };
+io:println(b.value + 1); io:println(b);
+int k = b.value; io:println(k);
+b.value = 7; io:println(b.value);
+Opt<int> o = Has(1);
+io:println(f(o)); io:println(f(None));
+Opt<list<int>> l = Has([1, 2]); io:println(l);
+Box<list<int>> bl = Box { value: [1, 2], n: 2 };
+io:println(std:len(bl.value)); io:println(bl.value[1]);
+bl.value[0] = 9; io:println(bl);
+list<Box<int>> bs = [b, Box { value: 8, n: 0 }];
+for x in bs { io:println(x.value); }
+map<string, Opt<int>> m = {"a": Has(3)}; io:println(m["a"]);
+Box<Box<int>> bb = Box { value: b, n: 3 }; io:println(bb.value.value); io:println(bb);

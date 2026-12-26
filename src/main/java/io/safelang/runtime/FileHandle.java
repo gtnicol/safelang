@@ -17,6 +17,7 @@ public class FileHandle {
   private boolean open;
   private String content;
   private StringBuilder buffer;
+  private long size;
 
   public FileHandle(final int id, final String path, final String mode) {
     this.id = id;
@@ -49,6 +50,16 @@ public class FileHandle {
 
   public StringBuilder buffer() {
     return buffer;
+  }
+
+  /** The size in UTF-8 of what {@link #append} added to the buffer. */
+  public long size() {
+    return size;
+  }
+
+  public void append(final String text) {
+    buffer.append(text);
+    size += Size.bytes(text);
   }
 
   public void setContent(final String content) {

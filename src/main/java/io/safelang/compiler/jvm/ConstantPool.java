@@ -149,6 +149,9 @@ final class ConstantPool {
     if (existing != null) {
       return existing;
     }
+    if (next + slots > 0xffff) {
+      throw new JvmCompileException("Program too large for the JVM backend: too many constants");
+    }
     final var index = next;
     try {
       emit.run();

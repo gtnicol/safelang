@@ -1,0 +1,37 @@
+program alias_types;
+import io;
+import collections;
+import sorting;
+type Count = int;
+type Comparator = fn(int, int) -> boolean;
+type Total = Count;
+type Text = string;
+type Names = list<Text>;
+type Rows = map<Text, Names>;
+type Later = Hue;
+type Pick = fn(Count) -> Total;
+type Pairs = list<(Count, Text)>;
+enum Hue { Red, Mix(Count, Real) }
+type Real = float;
+type Box { Names items; Total size; Later hue; }
+Real half(Real value) { return value / 2.0; }
+Total next(Count value) { return value + 1; }
+Count apply(Pick pick, Count n) { return pick(n) * 2; }
+Names more(Names names, Text name) { return collections:append(names, name); }
+Count sum(list<Count> all) { Count t = 0; for x in all { t = t + x; } return t; }
+Total c = next(1);
+io:println(c + 1);
+io:println(half(3.0));
+io:println(apply(fn(x) -> x + 1, 4));
+io:println(more(["a"], "b"));
+Rows rows = {"r": ["x"]};
+rows["s"] = ["y", "z"];
+io:println(rows);
+Box b = Box { items: ["i"], size: 3, hue: Mix(1, 0.5) };
+b.size = b.size + 1;
+io:println(b);
+io:println(sum([1, 2, 3]));
+Pairs pairs = [(1, "one")];
+for q in pairs { io:println(`${q[0] + 1} ${q[1]}`); }
+Comparator order = fn(a, b) -> a > b;
+io:println(order(2, 1));

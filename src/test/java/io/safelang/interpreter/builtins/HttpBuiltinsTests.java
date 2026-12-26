@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.sun.net.httpserver.HttpServer;
 import io.safelang.runtime.BuiltinExecutors;
 import io.safelang.runtime.HostCallback;
+import io.safelang.runtime.Limits;
 import io.safelang.runtime.SAFEValue;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -37,14 +38,8 @@ class HttpBuiltinsTests {
   private HttpServer probe;
   private int probePort;
 
-  private long savedClientTimeout;
-  private long savedClientMax;
-  private int savedBody;
-  private int savedHeaders;
-  private int savedHeaderBytes;
-  private int savedLine;
-  private int savedReadTimeout;
   private int savedAcceptPoll;
+  private Limits limits = Limits.defaults();
 
   @BeforeEach
   void setup() throws Exception {
@@ -56,13 +51,6 @@ class HttpBuiltinsTests {
         io.safelang.runtime.HostPolicy.trusted().toBuilder()
             .netAllow(java.util.List.of("127.0.0.1"))
             .build());
-    savedClientTimeout = HttpBuiltins.CLIENT_TIMEOUT;
-    savedClientMax = HttpBuiltins.CLIENT_MAX_RESPONSE;
-    savedBody = HttpBuiltins.SERVER_MAX_BODY;
-    savedHeaders = HttpBuiltins.SERVER_MAX_HEADERS;
-    savedHeaderBytes = HttpBuiltins.SERVER_MAX_HEADER_BYTES;
-    savedLine = HttpBuiltins.SERVER_MAX_LINE;
-    savedReadTimeout = HttpBuiltins.SERVER_READ_TIMEOUT;
     savedAcceptPoll = HttpBuiltins.SERVER_ACCEPT_POLL;
 
     probe = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -95,13 +83,6 @@ class HttpBuiltinsTests {
       probe.stop(0);
     }
     HostCallback.clear();
-    HttpBuiltins.CLIENT_TIMEOUT = savedClientTimeout;
-    HttpBuiltins.CLIENT_MAX_RESPONSE = savedClientMax;
-    HttpBuiltins.SERVER_MAX_BODY = savedBody;
-    HttpBuiltins.SERVER_MAX_HEADERS = savedHeaders;
-    HttpBuiltins.SERVER_MAX_HEADER_BYTES = savedHeaderBytes;
-    HttpBuiltins.SERVER_MAX_LINE = savedLine;
-    HttpBuiltins.SERVER_READ_TIMEOUT = savedReadTimeout;
     HttpBuiltins.SERVER_ACCEPT_POLL = savedAcceptPoll;
   }
 
@@ -145,11 +126,14 @@ class HttpBuiltinsTests {
 
   @Test
   void testResponseCapReturnsErr() {
-    HttpBuiltins.CLIENT_MAX_RESPONSE = 1024;
+    limits = Limits.parse("httpResponse=1024");
     final var result =
-        executors
-            .get("http_get")
-            .execute(List.of(SAFEValue.ofString("http://127.0.0.1:" + probePort + "/big")));
+        limits.run(
+            () ->
+                executors
+                    .get("http_get")
+                    .execute(
+                        List.of(SAFEValue.ofString("http://127.0.0.1:" + probePort + "/big"))));
     assertEquals("Err", result.variant());
     assertTrue(result.data().get(0).asString().contains("exceeds"));
   }
@@ -181,7 +165,7 @@ class HttpBuiltinsTests {
 
   @Test
   void testOversizedBodyGets413() throws Exception {
-    HttpBuiltins.SERVER_MAX_BODY = 1024;
+    limits = Limits.parse("serverBody=1024");
     final var port = startServer(okHandlerStopAfter(1));
     final var status = rawRequest(port, "POST /x HTTP/1.1\r\nContent-Length: 100000\r\n\r\n");
     serverThread.join(5000);
@@ -191,7 +175,7 @@ class HttpBuiltinsTests {
 
   @Test
   void testHeaderFloodGets431() throws Exception {
-    HttpBuiltins.SERVER_MAX_HEADERS = 5;
+    limits = Limits.parse("serverHeaders=5");
     final var port = startServer(okHandlerStopAfter(1));
     final var request = new StringBuilder("GET /x HTTP/1.1\r\n");
     for (var i = 0; i < 20; i++) {
@@ -251,7 +235,7 @@ class HttpBuiltinsTests {
 
   @Test
   void testSlowlorisIsDroppedAndServerStaysResponsive() throws Exception {
-    HttpBuiltins.SERVER_READ_TIMEOUT = 500;
+    limits = Limits.parse("serverTimeout=1");
     final var port = startServer(okHandlerStopAfter(1));
     // Send a request line but never the terminating blank line — the server must time out, drop the
     // connection, and return (count reaches the stop threshold), not hang.
@@ -291,15 +275,15 @@ class HttpBuiltinsTests {
             () -> {
               HostCallback.set(applier);
               try {
-                executors
-                    .get("http_serve")
-                    .execute(
-                        List.of(
-                            SAFEValue.ofInt(port),
-                            SAFEValue.ofString("handler"),
-                            SAFEValue.ofString("stop"),
-                            SAFEValue.ofString(""),
-                            SAFEValue.ofString("")));
+                limits.run(
+                    () ->
+                        executors
+                            .get("http_serve")
+                            .execute(
+                                List.of(
+                                    SAFEValue.ofInt(port),
+                                    SAFEValue.ofString("handler"),
+                                    SAFEValue.ofString("stop"))));
               } catch (final Throwable thrown) {
                 failure.set(thrown);
               }

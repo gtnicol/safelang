@@ -7,15 +7,17 @@ import io.safelang.analyzer.SemanticException;
 import io.safelang.bytecode.*;
 import io.safelang.compiler.bytecode.*;
 import io.safelang.parser.SAFEParser;
+import io.safelang.runtime.HostPolicy;
 import java.io.*;
 import java.nio.file.*;
+import java.util.List;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 
-/** Tests for all 7 language extensions (A1-A7). */
+/** Tests for all 7 language extensions. */
 class LanguageExtensionTests {
 
-  // ========== A1: Bitwise Operators ==========
+  // ========== Bitwise Operators ==========
 
   private static final String[] STDLIB_MODULES = {
     "io", "std", "math", "strings", "file", "collections",
@@ -53,7 +55,7 @@ class LanguageExtensionTests {
     final var capture = new ByteArrayOutputStream();
     System.setOut(new PrintStream(capture));
     try {
-      final var vm = new BytecodeVM(module);
+      final var vm = new BytecodeVM(module, List.of(), HostPolicy.trusted());
       vm.execute();
     } finally {
       System.setOut(saved);
@@ -121,7 +123,7 @@ class LanguageExtensionTests {
                 """));
   }
 
-  // ========== A2: Range Step ==========
+  // ========== Range Step ==========
 
   @Test
   void shiftRight() {
@@ -190,7 +192,7 @@ class LanguageExtensionTests {
                 """));
   }
 
-  // ========== A3: Selective Imports ==========
+  // ========== Selective Imports ==========
 
   @Test
   void rangeStepThree() {
@@ -289,7 +291,7 @@ class LanguageExtensionTests {
     assertEquals("10", interpret("main"));
   }
 
-  // ========== A4: Guard Conditions in Case ==========
+  // ========== Guard Conditions in Case ==========
 
   @Test
   void selectiveImportEnum() throws IOException {
@@ -376,7 +378,7 @@ class LanguageExtensionTests {
                 """));
   }
 
-  // ========== A5: Exhaustiveness Checking ==========
+  // ========== Exhaustiveness Checking ==========
 
   @Test
   void guardWithWildcard() {
@@ -421,7 +423,7 @@ class LanguageExtensionTests {
                 """));
   }
 
-  // ========== A6: Tuple Destructuring ==========
+  // ========== Tuple Destructuring ==========
 
   @Test
   void exhaustiveCase() {
@@ -473,7 +475,7 @@ class LanguageExtensionTests {
                 """));
   }
 
-  // ========== A7: Tail Call Optimization ==========
+  // ========== Tail Call Optimization ==========
 
   @Test
   void tupleDestructureFromFunction() {
@@ -516,13 +518,13 @@ class LanguageExtensionTests {
                 program test;
                 import io;
                 int sum(int n, int acc) {
-                    return if (n == 0) then acc else sum(n - 1, acc + n);
+                    return if (n <= 0) then acc else sum(n - 1, acc + n);
                 }
                 io:println(sum(100, 0));
                 """));
   }
 
-  // ========== A8: Constrained While Loop ==========
+  // ========== Constrained While Loop ==========
 
   @Test
   void tailRecursiveCountdown() {
@@ -707,7 +709,7 @@ class LanguageExtensionTests {
                 """));
   }
 
-  // ========== A9: Iterable User Types (Convention) ==========
+  // ========== Iterable User Types (Convention) ==========
 
   @Test
   void whileBytecodeParity() {

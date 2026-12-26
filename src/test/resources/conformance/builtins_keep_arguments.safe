@@ -1,0 +1,19 @@
+program builtins_keep_arguments;
+import io;
+import collections;
+import binary;
+
+void go() {
+  list<int> a = [3, 1, 2];
+  list<int> sorted = collections:sort(a);
+  list<int> reversed = collections:reverse(a);
+  io:println(a);
+  io:println(sorted);
+  io:println(reversed);
+  bytes b = binary:alloc(2);
+  bytes c = binary:put(b, 0, 7);
+  io:println(binary:get(b, 0));
+  io:println(binary:get(c, 0));
+}
+
+go();

@@ -21,10 +21,14 @@ import java.util.Map;
  */
 final class MethodEmitter {
 
+  // Class files hold less than 65536 bytes of code and at most 65535 local slots per method.
+  private static final int LIMIT = 65535;
+
   private final ByteArrayOutputStream code = new ByteArrayOutputStream();
   private final Map<Integer, Integer> targets = new HashMap<>();
   private final List<Fixup> fixups = new ArrayList<>();
   private int labels;
+  private Guard guard;
   private int stack;
   private int maxStack;
   private int maxLocals;
@@ -132,8 +136,7 @@ final class MethodEmitter {
     if (slot <= 3) {
       op(0x2a + slot); // aload_<n>
     } else {
-      op(0x19); // aload
-      code.write(slot);
+      local(0x19, slot); // aload
     }
     push(1);
   }
@@ -142,8 +145,7 @@ final class MethodEmitter {
     if (slot <= 3) {
       op(0x4b + slot); // astore_<n>
     } else {
-      op(0x3a); // astore
-      code.write(slot);
+      local(0x3a, slot); // astore
     }
     push(-1);
   }
@@ -162,8 +164,7 @@ final class MethodEmitter {
     if (slot <= 3) {
       op(0x1e + slot); // lload_<n>
     } else {
-      op(0x16); // lload
-      code.write(slot);
+      local(0x16, slot); // lload
     }
     push(2);
   }
@@ -172,8 +173,7 @@ final class MethodEmitter {
     if (slot <= 3) {
       op(0x3f + slot); // lstore_<n>
     } else {
-      op(0x37); // lstore
-      code.write(slot);
+      local(0x37, slot); // lstore
     }
     push(-2);
   }
@@ -196,8 +196,7 @@ final class MethodEmitter {
     if (slot <= 3) {
       op(0x1a + slot); // iload_<n>
     } else {
-      op(0x15); // iload
-      code.write(slot);
+      local(0x15, slot); // iload
     }
     push(1);
   }
@@ -206,8 +205,7 @@ final class MethodEmitter {
     if (slot <= 3) {
       op(0x3b + slot); // istore_<n>
     } else {
-      op(0x36); // istore
-      code.write(slot);
+      local(0x36, slot); // istore
     }
     push(-1);
   }
@@ -293,9 +291,33 @@ final class MethodEmitter {
     return maxLocals;
   }
 
+  /**
+   * Start the code that runs when anything between {@code start} and here throws. The exception is
+   * on the stack.
+   */
+  void handle(final int start) {
+    guard = new Guard(targets.get(start), code.size());
+    stack = 0;
+    push(1);
+  }
+
+  /** The code that a handler protects, or null. */
+  Guard guard() {
+    return guard;
+  }
+
+  void rethrow() {
+    op(0xbf); // athrow
+    push(-1);
+  }
+
   /** Resolve fixups and return the final code array. */
   byte[] code() {
     final var output = code.toByteArray();
+    if (output.length > LIMIT) {
+      throw new JvmCompileException(
+          "Function too large for the JVM backend: " + output.length + " bytes of code");
+    }
     for (final var fixup : fixups) {
       final var target = targets.get(fixup.label);
       if (target == null) {
@@ -303,10 +325,29 @@ final class MethodEmitter {
       }
       final var origin = fixup.position - 1; // branch opcode precedes the operand
       final var offset = target - origin;
+      if (offset < Short.MIN_VALUE || offset > Short.MAX_VALUE) {
+        throw new JvmCompileException(
+            "Function too large for the JVM backend: branch spans " + offset + " bytes");
+      }
       output[fixup.position] = (byte) ((offset >> 8) & 0xff);
       output[fixup.position + 1] = (byte) (offset & 0xff);
     }
     return output;
+  }
+
+  /** Emit a local-variable instruction, using the {@code wide} form for slots above 255. */
+  private void local(final int opcode, final int slot) {
+    if (slot > LIMIT) {
+      throw new JvmCompileException("Function too large for the JVM backend: too many variables");
+    }
+    if (slot > 0xff) {
+      op(0xc4); // wide
+      op(opcode);
+      u2(slot);
+    } else {
+      op(opcode);
+      code.write(slot);
+    }
   }
 
   private void op(final int opcode) {
@@ -329,4 +370,7 @@ final class MethodEmitter {
   }
 
   private record Fixup(int position, int label) {}
+
+  /** The bytes from {@code start} to {@code end}, where the handler starts. */
+  record Guard(int start, int end) {}
 }

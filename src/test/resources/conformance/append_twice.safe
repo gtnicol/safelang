@@ -1,0 +1,14 @@
+program append_twice;
+import io;
+import collections;
+
+void go() {
+  list<int> a = [1];
+  a = collections:append(a, 2);
+  list<int> b = collections:append(a, 3);
+  list<int> c = collections:append(a, 4);
+  io:println(b);
+  io:println(c);
+}
+
+go();

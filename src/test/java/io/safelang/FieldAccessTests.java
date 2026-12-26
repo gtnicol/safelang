@@ -8,8 +8,10 @@ import io.safelang.bytecode.BytecodeVM;
 import io.safelang.compiler.bytecode.BytecodeCompiler;
 import io.safelang.interpreter.Interpreter;
 import io.safelang.parser.SAFEParser;
+import io.safelang.runtime.HostPolicy;
 import java.io.*;
 import java.nio.file.Path;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /** Tests for FieldAccessNode — chained field access including after index access. */
@@ -55,7 +57,7 @@ class FieldAccessTests {
     final var capture = new ByteArrayOutputStream();
     System.setOut(new PrintStream(capture));
     try {
-      final var interpreter = new Interpreter();
+      final var interpreter = new Interpreter(List.of(), HostPolicy.trusted());
       interpreter.setRegistry(registry);
       interpreter.interpret(program);
     } finally {
@@ -73,7 +75,7 @@ class FieldAccessTests {
     final var capture = new ByteArrayOutputStream();
     System.setOut(new PrintStream(capture));
     try {
-      final var vm = new BytecodeVM(module);
+      final var vm = new BytecodeVM(module, List.of(), HostPolicy.trusted());
       vm.execute();
     } finally {
       System.setOut(saved);

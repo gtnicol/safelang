@@ -7,6 +7,7 @@ import io.safelang.runtime.BuiltinRegistry;
 import io.safelang.runtime.SAFEValue;
 import java.util.*;
 import java.util.LinkedHashMap;
+import java.util.stream.Collectors;
 
 /**
  * Compiles a SAFE AST into bytecode. Implements the ASTVisitor interface to walk the AST and emit
@@ -24,11 +25,13 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
   private ConstantPool pool;
   private Map<String, Integer> indices; // function name -> index in module
   private Map<String, FunctionDeclarationNode> declarations; // function name -> declaration
-  private Map<String, int[]> metadata; // function name -> [index, arity, locals]
+  private Map<String, int[]> metadata; // function name -> [index, arity]
+  private int extent; // slots needed by module initializers, which run in the main frame
+  private Set<String> hiding; // names of the functions that the program declares
   private Map<String, Integer> names; // global var name -> constant pool name index
+  private Set<String> fixed; // names of the constants that the program declares
   private ModuleRegistry registry;
   private int counter;
-  private int returnSlot = -1;
 
   public BytecodeCompiler() {}
 
@@ -62,27 +65,45 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
     if (registry == null || !registry.has(prefix)) {
       return null;
     }
-    for (final var enumeration : registry.enums(prefix).values()) {
-      if (!enumeration.isPublic()) {
-        continue;
-      }
-      for (final var variant : enumeration.variants()) {
-        if (variant.name().equals(name)) {
-          return enumeration.name();
-        }
-      }
-    }
-    return null;
+    final var owner = registry.variant(prefix, name);
+    return owner != null && (owner.isPublic() || prefix.equals(module())) ? owner.name() : null;
   }
 
   private String function() {
     return frames.peek().function;
   }
 
+  /**
+   * Declare a variable or constant of the program. A variable that hides a system value gets a name
+   * of its own, because functions still read the system value.
+   */
+  private int declare(final String name, final boolean constant) {
+    final var hides = BuiltinRegistry.variables().containsKey(name) && !fixed.contains(name);
+    final var label = hides ? name + "$" : name;
+    final var index = pool.addName(label);
+    names.put(name, index);
+    module.add(new BytecodeModule.GlobalVarInfo(label, index, constant));
+    return index;
+  }
+
+  /** The index of the name under which the VM keeps the global variable {@code name}. */
+  private int global(final String name) {
+    final var index = names.get(name);
+    return index != null ? index : pool.addName(name);
+  }
+
   private int allocate(final String name) {
+    final var slot = reserve();
+    slots().put(name, slot);
+    return slot;
+  }
+
+  /** Reserve an unnamed slot, recording the high-water mark that sizes the runtime frame. */
+  private int reserve() {
     final var frame = frames.peek();
-    frame.slots.put(name, frame.next);
-    return frame.next++;
+    final var slot = frame.next++;
+    frame.owner.extent = Math.max(frame.owner.extent, frame.next);
+    return slot;
   }
 
   private void enterReturnTracking() {
@@ -109,6 +130,19 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
   private BytecodeCaseCompiler caseCompiler() {
     return new BytecodeCaseCompiler(
         new BytecodeCaseContext() {
+          @Override
+          public boolean isPartial(final CaseExpressionNode node) {
+            return registry != null && registry.isPartial(node);
+          }
+
+          @Override
+          public EnumInfo owner(final EnumPatternNode pattern) {
+            final var owner = registry != null ? registry.owner(pattern) : null;
+            return owner != null
+                ? module.enumeration(module.enumeration(owner.name()))
+                : module.variant(pattern.variant());
+          }
+
           @Override
           public BytecodeChunk chunk() {
             return BytecodeCompiler.this.chunk();
@@ -140,13 +174,18 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
     return new BytecodeLambdaCompiler(
         new BytecodeLambdaContext() {
           @Override
+          public boolean closure(final FunctionCallNode call) {
+            return registry != null && registry.isClosure(call);
+          }
+
+          @Override
           public Map<String, Integer> slots() {
             return BytecodeCompiler.this.slots();
           }
 
           @Override
-          public int count(final List<ASTNode> body) {
-            return BytecodeCompiler.this.count(body);
+          public int locals() {
+            return frame().owner.extent;
           }
 
           @Override
@@ -157,6 +196,11 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
           @Override
           public int add(final String name) {
             return pool.addName(name);
+          }
+
+          @Override
+          public int global(final String name) {
+            return BytecodeCompiler.this.global(name);
           }
 
           @Override
@@ -171,7 +215,7 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
 
           @Override
           public void push() {
-            frames.push(new Frame(new BytecodeChunk(), true, module(), function()));
+            frames.push(new Frame(new BytecodeChunk(function()), true, module(), function()));
           }
 
           @Override
@@ -230,7 +274,7 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
 
           @Override
           public void push(final String module) {
-            frames.push(new Frame(new BytecodeChunk(), false, module, null));
+            frames.push(new Frame(new BytecodeChunk(null), false, module, null));
           }
 
           @Override
@@ -271,9 +315,10 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
           @Override
           public void append(final String module) {
             if (!chunks.containsKey(module)) {
-              chunks.put(module, new BytecodeChunk());
+              chunks.put(module, new BytecodeChunk(null));
             }
             chunks.get(module).append(chunk().bytes());
+            extent = Math.max(extent, frame().owner.extent);
           }
         });
   }
@@ -288,11 +333,23 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
     this.pool = module.pool();
     this.chunks = new LinkedHashMap<>();
     this.counter = 0;
+    this.extent = 1;
     this.frames.clear();
     indices = new HashMap<>();
     declarations = new HashMap<>();
     metadata = new HashMap<>();
     names = new HashMap<>();
+    hiding =
+        program.declarations().stream()
+            .filter(FunctionDeclarationNode.class::isInstance)
+            .map(declaration -> ((FunctionDeclarationNode) declaration).name())
+            .collect(Collectors.toSet());
+
+    fixed =
+        program.declarations().stream()
+            .filter(VariableDeclarationNode.class::isInstance)
+            .map(declaration -> ((VariableDeclarationNode) declaration).name())
+            .collect(Collectors.toSet());
 
     // Phase 0: Merge imported module declarations with name-mangling
     importCompiler().compile(program);
@@ -315,7 +372,7 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
     }
 
     // Phase 3: Compile top-level statements (main bytecode)
-    frames.push(new Frame(new BytecodeChunk(), false, null, null));
+    frames.push(new Frame(new BytecodeChunk(null), false, null, null));
 
     // Prepend module init chunks (global variable initializations)
     for (final var block : chunks.values()) {
@@ -335,7 +392,7 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
 
     chunk().emitOpcode(OpCode.HALT);
     module.setMain(chunk().bytes());
-    module.setLocals(Math.max(frame().next, 1));
+    module.setLocals(Math.max(frame().owner.extent, extent));
     frames.pop();
 
     return module;
@@ -374,104 +431,7 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
     indices.put(node.name(), position);
     declarations.put(node.name(), node);
 
-    final var arity = node.parameters().size();
-    var locals = arity + count(node.body());
-    if (node.hasEnsures()) {
-      locals++; // 'result' slot used by ensures contract
-    }
-    metadata.put(node.name(), new int[] {index, arity, locals});
-  }
-
-  private int count(final List<ASTNode> statements) {
-    int total = 0;
-    for (final var statement : statements) {
-      switch (statement) {
-        case VariableDeclarationNode variable -> {
-          total++;
-          total += count(variable.initializer());
-        }
-        case DestructureNode destructure -> total += destructure.names().size();
-        case ForStatementNode forStatement -> {
-          total++; // loop variable
-          total++; // iterator slot
-          total += count(forStatement.body());
-        }
-        case WhileStatementNode whileStatement -> {
-          total++; // counter slot
-          total += count(whileStatement.body());
-        }
-        case ReturnNode returnNode -> {
-          if (returnNode.hasExpression()) {
-            total += count(returnNode.expression());
-          }
-        }
-        case ExpressionStatementNode expression -> total += count(expression.expression());
-        case AssignmentNode assignment -> total += count(assignment.value());
-        case IndexAssignmentNode indexAssignment -> total += count(indexAssignment.value());
-        default -> {}
-      }
-    }
-    return total;
-  }
-
-  private int count(final ASTNode node) {
-    if (node == null) return 0;
-    return switch (node) {
-      case CaseExpressionNode caseNode -> {
-        int total = 0;
-        for (final var branch : caseNode.branches()) {
-          if (branch.pattern() instanceof EnumPatternNode enumPattern) {
-            if (enumPattern.hasBindings()) {
-              total += enumPattern.bindings().size();
-            }
-          }
-          total += count(branch.result());
-          if (branch.hasGuard()) total += count(branch.guard());
-        }
-        if (caseNode.hasFallback()) {
-          total += count(caseNode.fallback());
-        }
-        yield total;
-      }
-      case DoExpressionNode block -> {
-        int total = 0;
-        for (final var statement : block.statements()) {
-          if (statement instanceof VariableDeclarationNode variable) {
-            total++;
-            total += count(variable.initializer());
-          } else if (statement instanceof ForStatementNode forLoop) {
-            total += 2; // iterator + loop variable slots
-            total += count(forLoop.iterable());
-            total += count(forLoop.body());
-          } else if (statement instanceof WhileStatementNode whileLoop) {
-            total += 1; // counter slot
-            total += count(whileLoop.condition());
-            total += count(whileLoop.body());
-          } else if (statement instanceof DestructureNode destructure) {
-            total += destructure.names().size();
-          } else if (statement instanceof ExpressionStatementNode expression) {
-            total += count(expression.expression());
-          }
-        }
-        total += count(block.expression());
-        yield total;
-      }
-      case IfExpressionNode ifNode -> {
-        int total = count(ifNode.then());
-        if (ifNode.hasOtherwise()) total += count(ifNode.otherwise());
-        yield total;
-      }
-      case BinaryExpressionNode binary -> count(binary.left()) + count(binary.right());
-      case UnaryExpressionNode unary -> count(unary.operand());
-      case FunctionCallNode call -> {
-        int total = 0;
-        for (final var arg : call.arguments()) {
-          total += count(arg);
-        }
-        yield total;
-      }
-      default -> 0;
-    };
+    metadata.put(node.name(), new int[] {index, node.parameters().size()});
   }
 
   private void compile(final FunctionDeclarationNode node) {
@@ -486,13 +446,7 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
     indices.put(mangled, position);
     declarations.put(mangled, node);
 
-    final var arity = node.parameters().size();
-    var locals = arity + count(node.body());
-    if (node.hasEnsures()) {
-      locals++; // 'result' slot used by ensures contract
-    }
-
-    metadata.put(mangled, new int[] {index, arity, locals});
+    metadata.put(mangled, new int[] {index, node.parameters().size()});
   }
 
   private void compile(final FunctionDeclarationNode node, final String mangled, final String mod) {
@@ -501,10 +455,11 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
     functions.compile(node, mangled, mod, position, meta);
   }
 
+  /** Fills in missing arguments. A default value sees only the parameters before its own. */
   private void defaults(final FunctionDeclarationNode node) {
-    for (final var param : node.parameters()) {
+    for (int slot = 0; slot < node.parameters().size(); slot++) {
+      final var param = node.parameters().get(slot);
       if (param.hasDefault()) {
-        final var slot = slots().get(param.name());
         chunk().emitOpShort(OpCode.LOAD_LOCAL, slot);
         chunk().emitOpcode(OpCode.PUSH_VOID);
         chunk().emitOpcode(OpCode.CMP_EQ);
@@ -512,8 +467,9 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
         param.initial().accept(this);
         chunk().emitOpShort(OpCode.STORE_LOCAL, slot);
         final var end = chunk().size();
-        chunk().patch(skip, (end - (skip + 2)) & 0xFFFF);
+        chunk().patch(skip, end);
       }
+      slots().put(param.name(), slot);
     }
   }
 
@@ -560,6 +516,7 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
     return statements.doExpression(node);
   }
 
+  /** Start a block. Its variables are local, also in the main code. */
   private void scope() {
     final var current = frames.peek();
     frames.push(
@@ -567,7 +524,8 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
             current.chunk,
             new HashMap<>(current.slots),
             current.next,
-            current.scoped,
+            current.owner,
+            true,
             current.module,
             current.function));
   }
@@ -627,32 +585,11 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
   public Void visitReturn(final ReturnNode node) {
     markReturnEncountered();
     if (node.hasExpression()) {
-      // Detect self-tail-recursion: return f(args) where f is the current function
-      if (function() != null && node.expression() instanceof FunctionCallNode call) {
-        final var target = call.name();
-        // Skip TCO if the call target is actually a builtin (module wrappers call builtins, not
-        // themselves)
-        final var builtin = module() != null && BuiltinRegistry.isBuiltin(target);
-        // Check direct name match or module-mangled match for intra-module calls
-        final var mangled = (module() != null) ? module() + "$" + target : target;
-        if (!builtin && (target.equals(function()) || mangled.equals(function()))) {
-          final var index = indices.get(function());
-          if (index != null) {
-            // Compile all arguments
-            for (final var arg : call.arguments()) {
-              arg.accept(this);
-            }
-            chunk().emitOpcode(OpCode.TAIL_CALL);
-            chunk().emitShort(pool.addName(function()));
-            chunk().emitByte(call.arguments().size());
-            return null;
-          }
-        }
-      }
       node.expression().accept(this);
-      if (returnSlot >= 0) {
-        chunk().emitOpShort(OpCode.STORE_LOCAL, returnSlot);
-        chunk().emitOpShort(OpCode.LOAD_LOCAL, returnSlot);
+      final var slot = frame().owner.result;
+      if (slot >= 0) {
+        chunk().emitOpShort(OpCode.STORE_LOCAL, slot);
+        chunk().emitOpShort(OpCode.LOAD_LOCAL, slot);
       }
     } else {
       chunk().emitOpcode(OpCode.PUSH_VOID);
@@ -797,7 +734,10 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
     final boolean scoped;
     final String module;
     final String function;
+    final Frame owner; // the frame whose runtime locals this one shares
     int next;
+    int extent; // high-water mark of next, maintained on the owner
+    int result = -1; // slot holding the returned value, set on the owner of a named function
 
     Frame(
         final BytecodeChunk chunk,
@@ -810,18 +750,21 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
       this.scoped = scoped;
       this.module = module;
       this.function = function;
+      this.owner = this;
     }
 
     Frame(
         final BytecodeChunk chunk,
         final Map<String, Integer> slots,
         final int next,
+        final Frame owner,
         final boolean scoped,
         final String module,
         final String function) {
       this.chunk = chunk;
       this.slots = slots;
       this.next = next;
+      this.owner = owner;
       this.scoped = scoped;
       this.module = module;
       this.function = function;
@@ -837,31 +780,30 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
         final int position,
         final int[] meta) {
       enterReturnTracking();
-      frames.push(new Frame(new BytecodeChunk(), true, moduleName, name));
+      frames.push(new Frame(new BytecodeChunk(name), true, moduleName, name));
       try {
         for (final var param : node.parameters()) {
           allocate(param.name());
         }
-        returnSlot = allocate("__return_value");
+        frame().result = allocate("__return_value");
 
-        defaults(node);
         for (final var statement : node.body()) {
           statement.accept(BytecodeCompiler.this);
         }
         final var returned = hasReturnStatements();
         if (!returned) {
           chunk().emitOpcode(OpCode.PUSH_VOID);
-        } else if (returnSlot >= 0) {
-          chunk().emitOpShort(OpCode.LOAD_LOCAL, returnSlot);
+        } else {
+          chunk().emitOpShort(OpCode.LOAD_LOCAL, frame().result);
         }
         chunk().emitOpcode(OpCode.RETURN);
 
         final var body = chunk().bytes();
-        final byte[] requires = contractBytes(node.requires(), moduleName, name, false);
-        final byte[] ensures = contractBytes(node.ensures(), moduleName, name, true);
-        final byte[] decreases = contractBytes(node.decreases(), moduleName, name, false);
+        final byte[] requires = requires(node, moduleName, name);
+        final byte[] ensures = contractBytes(node, node.ensures(), moduleName, name);
+        final byte[] decreases = contractBytes(node, node.decreases(), moduleName, name);
 
-        final var locals = meta[2] + 1;
+        final var locals = frame().owner.extent;
         final var info =
             new FunctionDefinition(
                 name, meta[0], meta[1], locals, body, requires, ensures, decreases);
@@ -869,27 +811,50 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
       } finally {
         frames.pop();
         exitReturnTracking();
-        returnSlot = -1;
       }
     }
 
+    /** The check of the arguments, which first fills in the default ones. */
+    private byte[] requires(
+        final FunctionDeclarationNode node, final String moduleName, final String name) {
+      if (node.parameters().stream().noneMatch(ParameterNode::hasDefault)) {
+        return contractBytes(node, node.requires(), moduleName, name);
+      }
+      final var chunk = new BytecodeChunk(name);
+      frames.push(
+          new Frame(chunk, new HashMap<>(), frame().next, frame().owner, true, moduleName, name));
+      try {
+        defaults(node);
+        if (node.hasRequires()) {
+          node.requires().accept(BytecodeCompiler.this);
+        } else {
+          chunk.emitOpcode(OpCode.PUSH_TRUE);
+        }
+      } finally {
+        frames.pop();
+      }
+      return chunk.bytes();
+    }
+
+    /** The code of a clause, which sees the parameters but not the variables of the body. */
     private byte[] contractBytes(
-        final ASTNode contract, final String moduleName, final String name, final boolean ensure) {
+        final FunctionDeclarationNode node,
+        final ASTNode contract,
+        final String moduleName,
+        final String name) {
       if (contract == null) {
         return null;
       }
-      final var chunk = new BytecodeChunk();
+      final var chunk = new BytecodeChunk(name);
       frames.push(
-          new Frame(
-              chunk,
-              ensure ? new HashMap<>(slots()) : slots(),
-              frame().next,
-              true,
-              moduleName,
-              name));
+          new Frame(chunk, new HashMap<>(), frame().next, frame().owner, true, moduleName, name));
       try {
-        if (ensure) {
-          allocate("result");
+        for (int slot = 0; slot < node.parameters().size(); slot++) {
+          slots().put(node.parameters().get(slot).name(), slot);
+        }
+        if (contract == node.ensures()) {
+          // The VM stores the returned value in the slot after the parameters.
+          slots().put("result", frame().owner.result);
         }
         contract.accept(BytecodeCompiler.this);
       } finally {
@@ -925,10 +890,7 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
         final var slot = allocate(name);
         chunk().emitOpShort(OpCode.STORE_LOCAL, slot);
       } else {
-        final var index = pool.addName(name);
-        names.put(name, index);
-        module.add(new BytecodeModule.GlobalVarInfo(name, index, node.isConstant()));
-        chunk().emitOpShort(OpCode.STORE_GLOBAL, index);
+        chunk().emitOpShort(OpCode.STORE_GLOBAL, declare(name, node.isConstant()));
       }
       return null;
     }
@@ -945,10 +907,7 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
           final var slot = allocate(bindings.get(i));
           chunk().emitOpShort(OpCode.STORE_LOCAL, slot);
         } else {
-          final var index = pool.addName(bindings.get(i));
-          names.put(bindings.get(i), index);
-          module.add(new BytecodeModule.GlobalVarInfo(bindings.get(i), index, node.isConstant()));
-          chunk().emitOpShort(OpCode.STORE_GLOBAL, index);
+          chunk().emitOpShort(OpCode.STORE_GLOBAL, declare(bindings.get(i), node.isConstant()));
         }
       }
       chunk().emitOpcode(OpCode.POP);
@@ -958,38 +917,47 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
     Void assignment(final AssignmentNode node) {
       final var parts = node.parts();
       if (parts.size() == 1) {
-        final var name = parts.get(0);
         node.value().accept(BytecodeCompiler.this);
-        final var slot = slots().get(name);
-        if (slot != null) {
-          chunk().emitOpShort(OpCode.STORE_LOCAL, slot);
-        } else {
-          final var index = pool.addName(name);
-          chunk().emitOpShort(OpCode.STORE_GLOBAL, index);
-        }
+        store(parts.getFirst());
       } else {
-        final var name = parts.get(0);
-        final var slot = slots().get(name);
-        if (slot != null) {
-          chunk().emitOpShort(OpCode.LOAD_LOCAL, slot);
-        } else {
-          final var index = pool.addName(name);
-          chunk().emitOpShort(OpCode.LOAD_GLOBAL, index);
-        }
-        for (int i = 1; i < parts.size() - 1; i++) {
-          chunk().emitOpShort(OpCode.GET_FIELD, pool.addName(parts.get(i)));
-        }
-        node.value().accept(BytecodeCompiler.this);
-        chunk().emitOpShort(OpCode.SET_FIELD, pool.addName(parts.get(parts.size() - 1)));
-        chunk().emitOpcode(OpCode.POP);
+        write(parts, List.of(), node.value());
       }
       return null;
     }
 
+    /** Writes to a field or element below the variable {@code parts.getFirst()}. */
+    void write(final List<String> parts, final List<ASTNode> indices, final ASTNode value) {
+      for (final var field : parts.subList(1, parts.size())) {
+        chunk().emitOpShort(OpCode.CONST_STR, pool.addString(field));
+      }
+      for (final var index : indices) index.accept(BytecodeCompiler.this);
+      value.accept(BytecodeCompiler.this);
+      // The root is read last, because evaluating the value may write to it.
+      final var name = parts.getFirst();
+      final var slot = slots().get(name);
+      if (slot != null) {
+        chunk().emitOpShort(OpCode.LOAD_LOCAL, slot);
+      } else {
+        chunk().emitOpShort(OpCode.LOAD_GLOBAL, global(name));
+      }
+      chunk().emitOpcode(OpCode.SET_PATH);
+      chunk().emitByte(parts.size() - 1 + indices.size());
+      store(name);
+    }
+
+    private void store(final String name) {
+      final var slot = slots().get(name);
+      if (slot != null) {
+        chunk().emitOpShort(OpCode.STORE_LOCAL, slot);
+      } else {
+        chunk().emitOpShort(OpCode.STORE_GLOBAL, global(name));
+      }
+    }
+
     Void forStatement(final ForStatementNode node) {
       node.iterable().accept(BytecodeCompiler.this);
-      final var saved = new HashSet<>(slots().keySet());
-      final var iterator = frame().next++;
+      scope();
+      final var iterator = reserve();
       final var slot = allocate(node.variable());
       chunk().emitOpShort(OpCode.ITER_INIT, iterator);
       final var start = chunk().position();
@@ -1000,54 +968,32 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
       for (final var statement : node.body()) {
         statement.accept(BytecodeCompiler.this);
       }
-      final var jump = start - (chunk().position() + 3);
-      chunk().emitOpShort(OpCode.JUMP, jump & 0xFFFF);
-      final var offset = chunk().position() - (start + 5);
-      chunk().patch(patch, offset & 0xFFFF);
-      slots().keySet().retainAll(saved);
+      chunk().patch(chunk().emitJumpPlaceholder(OpCode.JUMP), start);
+      chunk().patch(patch, chunk().position());
+      frames.pop();
       return null;
     }
 
     Void whileStatement(final WhileStatementNode node) {
-      final var saved = new HashSet<>(slots().keySet());
       node.bound().accept(BytecodeCompiler.this);
-      chunk().emitOpcode(OpCode.DUP);
-      chunk().emitOpShort(OpCode.CONST_INT, pool.addInt(0L));
-      chunk().emitOpcode(OpCode.CMP_GE);
-      chunk().emitOpShort(OpCode.ASSERT, pool.addString("While loop bound must be non-negative"));
-      chunk().emitOpcode(OpCode.DUP);
-      chunk().emitOpShort(OpCode.CONST_INT, pool.addInt(SAFEValue.MAX_WHILE_BOUND));
-      chunk().emitOpcode(OpCode.CMP_LE);
-      chunk()
-          .emitOpShort(
-              OpCode.ASSERT,
-              pool.addString(
-                  "While loop bound exceeds the maximum of " + SAFEValue.MAX_WHILE_BOUND));
-      final var counter = frame().next++;
-      chunk().emitOpShort(OpCode.STORE_LOCAL, counter);
+      scope();
+      final var counter = reserve();
+      final var round = reserve();
+      chunk().emitOpShort(OpCode.ITER_INIT, counter);
       final var start = chunk().position();
-      chunk().emitOpShort(OpCode.LOAD_LOCAL, counter);
-      chunk().emitOpShort(OpCode.CONST_INT, pool.addInt(0L));
-      chunk().emitOpcode(OpCode.CMP_LE);
-      final var patch1 = chunk().position() + 1;
-      chunk().emitOpShort(OpCode.JUMP_TRUE, 0);
+      chunk().emitOpcode(OpCode.ITER_NEXT);
+      chunk().emitShort(round);
+      final var end = chunk().position();
+      chunk().emitShort(0);
       node.condition().accept(BytecodeCompiler.this);
-      final var patch2 = chunk().position() + 1;
-      chunk().emitOpShort(OpCode.JUMP_FALSE, 0);
+      final var exit = chunk().emitJumpPlaceholder(OpCode.JUMP_FALSE);
       for (final var statement : node.body()) {
         statement.accept(BytecodeCompiler.this);
       }
-      chunk().emitOpShort(OpCode.LOAD_LOCAL, counter);
-      chunk().emitOpShort(OpCode.CONST_INT, pool.addInt(1L));
-      chunk().emitOpcode(OpCode.SUB);
-      chunk().emitOpShort(OpCode.STORE_LOCAL, counter);
-      final var jump = start - (chunk().position() + 3);
-      chunk().emitOpShort(OpCode.JUMP, jump & 0xFFFF);
-      final var offset1 = chunk().position() - (patch1 + 2);
-      chunk().patch(patch1, offset1 & 0xFFFF);
-      final var offset2 = chunk().position() - (patch2 + 2);
-      chunk().patch(patch2, offset2 & 0xFFFF);
-      slots().keySet().retainAll(saved);
+      chunk().patch(chunk().emitJumpPlaceholder(OpCode.JUMP), start);
+      chunk().patch(end, chunk().position());
+      chunk().patch(exit, chunk().position());
+      frames.pop();
       return null;
     }
   }
@@ -1133,15 +1079,8 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
 
     @Override
     public Void visitIndexAssignment(final IndexAssignmentNode node) {
-      node.container().accept(BytecodeCompiler.this);
-      final var indices = node.indices();
-      for (int i = 0; i < indices.size() - 1; i++) {
-        indices.get(i).accept(BytecodeCompiler.this);
-        chunk().emitOpcode(OpCode.GET_INDEX);
-      }
-      indices.get(indices.size() - 1).accept(BytecodeCompiler.this);
-      node.value().accept(BytecodeCompiler.this);
-      chunk().emitOpcode(OpCode.SET_INDEX);
+      statements.write(
+          ((VariableReferenceNode) node.container()).parts(), node.indices(), node.value());
       return null;
     }
 
@@ -1184,7 +1123,7 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
         chunk().emitOpcode(OpCode.POP);
         node.right().accept(BytecodeCompiler.this);
         final var end = chunk().position();
-        chunk().patch(jump, (end - (jump + 2)) & 0xFFFF);
+        chunk().patch(jump, end);
         return null;
       }
 
@@ -1195,7 +1134,7 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
         chunk().emitOpcode(OpCode.POP);
         node.right().accept(BytecodeCompiler.this);
         final var end = chunk().position();
-        chunk().patch(jump, (end - (jump + 2)) & 0xFFFF);
+        chunk().patch(jump, end);
         return null;
       }
 
@@ -1253,14 +1192,14 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
       node.then().accept(BytecodeCompiler.this);
       final var skip = chunk().emitJumpPlaceholder(OpCode.JUMP);
       final var start = chunk().position();
-      chunk().patch(branch, (start - (branch + 2)) & 0xFFFF);
+      chunk().patch(branch, start);
       if (node.hasOtherwise()) {
         node.otherwise().accept(BytecodeCompiler.this);
       } else {
         chunk().emitOpcode(OpCode.PUSH_VOID);
       }
       final var end = chunk().position();
-      chunk().patch(skip, (end - (skip + 2)) & 0xFFFF);
+      chunk().patch(skip, end);
       return null;
     }
 
@@ -1274,6 +1213,7 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
     public Void visitFunctionCall(final FunctionCallNode node) {
       final var name = node.name();
       final var args = node.arguments();
+      if (constructed(node, name, args)) return null;
 
       if (node.hasPrefix()) {
         final var prefix = node.prefix();
@@ -1302,7 +1242,7 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
               for (final var arg : args) {
                 arg.accept(BytecodeCompiler.this);
               }
-              final var builtinIndex = pool.addName(name);
+              final var builtinIndex = builtin(name);
               chunk().emitOpcode(OpCode.CALL);
               chunk().emitShort(builtinIndex);
               chunk().emitByte(args.size());
@@ -1337,6 +1277,10 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
         throw new BytecodeException("Undefined function: " + prefix + "." + name);
       }
 
+      if (registry != null && registry.isClosure(node)) {
+        return closure(node);
+      }
+
       if (BuiltinRegistry.isBuiltin(name)) {
         if (module() == null) {
           final var found = indices.get(name);
@@ -1352,7 +1296,7 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
           for (final var arg : args) {
             arg.accept(BytecodeCompiler.this);
           }
-          final var index = pool.addName(name);
+          final var index = builtin(name);
           chunk().emitOpcode(OpCode.CALL);
           chunk().emitShort(index);
           chunk().emitByte(args.size());
@@ -1360,7 +1304,9 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
         }
       }
 
-      final var info = module.variant(name);
+      final var own = module() != null ? qualifiedVariantEnum(module(), name) : null;
+      final var info =
+          own != null ? module.enumeration(module.enumeration(own)) : module.variant(name);
       if (info != null) {
         final var type = module.enumeration(info.name());
         final var tag = info.getVariantIndex(name);
@@ -1381,26 +1327,9 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
         match = indices.get(resolved);
       }
       if (match == null) {
-        final var slot = slots().get(name);
-        if (slot != null) {
-          chunk().emitOpShort(OpCode.LOAD_LOCAL, slot);
-          for (final var arg : args) {
-            arg.accept(BytecodeCompiler.this);
-          }
-          chunk().emitOpcode(OpCode.CALL_VALUE);
-          chunk().emitByte(args.size());
-          return null;
-        }
-        final var global = names.get(name);
-        if (global != null) {
-          final var index = pool.addName(name);
-          chunk().emitOpShort(OpCode.LOAD_GLOBAL, index);
-          for (final var arg : args) {
-            arg.accept(BytecodeCompiler.this);
-          }
-          chunk().emitOpcode(OpCode.CALL_VALUE);
-          chunk().emitByte(args.size());
-          return null;
+        // Calls in a module that was not analyzed are not recorded.
+        if (slots().containsKey(name) || names.containsKey(name)) {
+          return closure(node);
         }
         throw new BytecodeException("Undefined function: " + name);
       }
@@ -1429,13 +1358,63 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
       return null;
     }
 
+    /** The name to call a builtin by, also when the program has a function of that name. */
+    private int builtin(final String name) {
+      return pool.addName(hiding.contains(name) ? "$" + name : name);
+    }
+
+    /** Call the function held by a variable. */
+    private Void closure(final FunctionCallNode node) {
+      visitVariableReference(node.reference());
+      for (final var argument : node.arguments()) {
+        argument.accept(BytecodeCompiler.this);
+      }
+      chunk().emitOpcode(OpCode.CALL_VALUE);
+      chunk().emitByte(node.arguments().size());
+      return null;
+    }
+
+    /** Emit the value of an enum that {@code node} creates, or return false if it creates none. */
+    private boolean constructed(
+        final ASTNode node, final String name, final List<ASTNode> arguments) {
+      final var owner = registry != null ? registry.owner(node) : null;
+      if (owner == null) return false;
+      final var type = module.enumeration(owner.name());
+      for (final var argument : arguments) argument.accept(BytecodeCompiler.this);
+      chunk().emitOpcode(OpCode.NEW_ENUM);
+      chunk().emitShort(type);
+      chunk().emitShort(module.enumeration(type).getVariantIndex(name));
+      chunk().emitByte(arguments.size());
+      return true;
+    }
+
+    /** Emit the value {@code name} of an enum of the module, or return false if it has none. */
+    private boolean constructed(final String prefix, final String name) {
+      final var owner = qualifiedVariantEnum(prefix, name);
+      if (owner == null) return false;
+      final var type = module.enumeration(owner);
+      chunk().emitOpcode(OpCode.NEW_ENUM);
+      chunk().emitShort(type);
+      chunk().emitShort(module.enumeration(type).getVariantIndex(name));
+      chunk().emitByte(0);
+      return true;
+    }
+
     @Override
     public Void visitVariableReference(final VariableReferenceNode node) {
       final var parts = node.parts();
       final var first = parts.get(0);
+      if (constructed(node, first, List.of())) return null;
 
       if (node.hasPrefix() && registry != null && registry.has(node.prefix())) {
         final var mangled = node.prefix() + "$" + parts.get(0);
+        if (!names.containsKey(mangled) && indices.containsKey(mangled)) {
+          chunk().emitOpcode(OpCode.CLOSURE);
+          chunk().emitShort(indices.get(mangled));
+          chunk().emitByte(0);
+          return null;
+        }
+        if (!names.containsKey(mangled) && constructed(node.prefix(), first)) return null;
         final var index = pool.addName(mangled);
         chunk().emitOpShort(OpCode.LOAD_GLOBAL, index);
         for (int i = 1; i < parts.size(); i++) {
@@ -1444,7 +1423,8 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
         return null;
       }
 
-      if (parts.size() >= 2 && registry != null && registry.has(first)) {
+      // A variable hides a module of the same name.
+      if (registry != null && registry.isQualified(node)) {
         final var mangled = first + "$" + parts.get(1);
         final var index = pool.addName(mangled);
         chunk().emitOpShort(OpCode.LOAD_GLOBAL, index);
@@ -1472,9 +1452,10 @@ public class BytecodeCompiler implements ASTVisitor<Void> {
         String resolved = first;
         if (module() != null && names.containsKey(module() + "$" + first)) {
           resolved = module() + "$" + first;
+        } else if (module() != null && parts.size() == 1 && constructed(module(), first)) {
+          return null;
         }
-        final var index = pool.addName(resolved);
-        chunk().emitOpShort(OpCode.LOAD_GLOBAL, index);
+        chunk().emitOpShort(OpCode.LOAD_GLOBAL, global(resolved));
       }
 
       for (int i = 1; i < parts.size(); i++) {

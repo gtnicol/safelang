@@ -16,7 +16,6 @@ const int SPACE = 4072;
 
 // Defaults and bounds
 const int BUCKETS = 128;
-const int MAXCHAIN = 64;
 const int MAGIC = 221;
 
 // Create a new DBM store
@@ -65,14 +64,21 @@ public void close(DBM store) {
 public bytes get(DBM store, string key) {
     bytes encoded = bencode(key);
     int number = slot(encoded, store.buckets) + 1;
-    return search(store.handle, number, encoded);
+    return search(store, number, encoded);
 }
 
-// Check if a key exists
+// Check if a key exists. Its value can be empty.
 public boolean has(DBM store, string key) {
     bytes encoded = bencode(key);
     int number = slot(encoded, store.buckets) + 1;
-    return len(search(store.handle, number, encoded)) > 0;
+    int current = number;
+    boolean found = false;
+    while (current > 0 && !found) bound (store.pages) {
+        Page p = page:load(store.handle, current);
+        found = present(p, page:readint(p, 8), encoded);
+        current = page:readint(p, 16);
+    }
+    return found;
 }
 
 // Put a key-value pair (insert or update).
@@ -82,6 +88,7 @@ public boolean has(DBM store, string key) {
 // three (search + erase + insert).
 public DBM put(DBM store, string key, bytes value) {
     bytes encoded = bencode(key);
+    assert 16 + len(encoded) + len(value) <= SPACE, "dbm: a key with its value can have at most " + str(SPACE - 16) + " bytes";
     int number = slot(encoded, store.buckets) + 1;
     DBM current = erase(store, number, encoded);
     return insert(current, number, encoded, value);
@@ -103,12 +110,12 @@ int slot(bytes encoded, int buckets) {
 }
 
 // Search the overflow chain for a key
-bytes search(int handle, int number, bytes encoded) {
+bytes search(DBM store, int number, bytes encoded) {
     int current = number;
     bytes result = balloc(0);
     boolean done = false;
-    while (current > 0 && !done) bound (MAXCHAIN) {
-        Page p = page:load(handle, current);
+    while (current > 0 && !done) bound (store.pages) {
+        Page p = page:load(store.handle, current);
         int entries = page:readint(p, 8);
         bytes found = scan(p, entries, encoded);
         done = len(found) > 0;
@@ -154,7 +161,7 @@ DBM insert(DBM store, int number, bytes encoded, bytes value) {
     int current = number;
     int target = number;
     boolean found = false;
-    while (current > 0 && !found) bound (MAXCHAIN) {
+    while (current > 0 && !found) bound (store.pages) {
         Page p = page:load(store.handle, current);
         int entries = page:readint(p, 8);
         int fill = used(p, entries);
@@ -204,7 +211,7 @@ DBM addpage(DBM store, int last, bytes encoded, bytes value) {
 DBM erase(DBM store, int number, bytes encoded) {
     int current = number;
     boolean done = false;
-    while (current > 0 && !done) bound (MAXCHAIN) {
+    while (current > 0 && !done) bound (store.pages) {
         Page p = page:load(store.handle, current);
         int entries = page:readint(p, 8);
         done = present(p, entries, encoded);

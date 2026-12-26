@@ -4,231 +4,194 @@ import static io.safelang.compiler.wasm.WasmOpcode.*;
 
 import io.safelang.ast.ASTNode;
 import io.safelang.ast.CaseBranchNode;
+import io.safelang.ast.CaseExpressionNode;
 import io.safelang.ast.EnumPatternNode;
 import io.safelang.ast.LiteralNode;
 import io.safelang.ast.VariableReferenceNode;
+import io.safelang.ast.Writes;
 import java.util.List;
-import java.util.function.BiFunction;
+import java.util.Set;
+import java.util.function.Function;
 
+/** Emits case expressions. */
 final class WasmCaseCompiler {
 
-  private final WasmRuntimeContext runtime;
+  private final WasmCompilationState state;
   private final TypeRegistry types;
+  private final WasmTypeResolver resolver;
   private final WasmCaseContext context;
-  private final BiFunction<SymbolKey, String, TypeRegistry.Variant> lookup;
-  private final int equality;
 
   WasmCaseCompiler(
-      final WasmRuntimeContext runtime,
+      final WasmCompilationState state,
       final TypeRegistry types,
-      final WasmCaseContext context,
-      final BiFunction<SymbolKey, String, TypeRegistry.Variant> lookup,
-      final int equality) {
-    this.runtime = runtime;
+      final WasmTypeResolver resolver,
+      final WasmCaseContext context) {
+    this.state = state;
     this.types = types;
+    this.resolver = resolver;
     this.context = context;
-    this.lookup = lookup;
-    this.equality = equality;
   }
 
   /**
-   * Compile a case expression's branches and return the nominal type of the resulting value, or
-   * {@code null} if no branch produced a nominal type.
+   * Compile {@code branches} of {@code node} and return the nominal type of the result, or null if
+   * it has none. {@code subject} is the local with the value, and {@code result} emits the value of
+   * an arm.
    */
   SymbolKey compile(
       final WasmFunction function,
+      final CaseExpressionNode node,
       final List<CaseBranchNode> branches,
       final int subject,
       final SymbolKey type,
-      final ASTNode fallback) {
-    return compileBranches(function, branches, 0, subject, type, fallback);
-  }
-
-  private SymbolKey compileBranches(
-      final WasmFunction function,
-      final List<CaseBranchNode> branches,
-      final int index,
-      final int subject,
-      final SymbolKey type,
-      final ASTNode fallback) {
-    if (index >= branches.size()) {
-      if (fallback != null) {
-        return context.compile(fallback);
-      }
-      function.emitCall(runtime.tagVoid);
+      final Function<ASTNode, SymbolKey> result) {
+    if (branches.isEmpty()) {
+      if (node.hasFallback()) return result.apply(node.fallback());
+      context.unmatched(node);
       return null;
     }
-
-    final var branch = branches.get(index);
+    final var branch = branches.getFirst();
+    final var rest = branches.subList(1, branches.size());
     final var pattern = branch.pattern();
-
-    if (pattern == null) {
-      if (branch.hasGuard()) {
-        context.compile(branch.guard());
-        function.emitCall(runtime.untagInt);
-        function.emit(I32_WRAP_I64);
-        function.emitIf(TYPE_I64);
-        final var taken = context.compile(branch.result());
-        function.emit(ELSE);
-        compileBranches(function, branches, index + 1, subject, type, fallback);
-        function.emit(END);
-        return taken;
-      }
-      return context.compile(branch.result());
+    final var match = variant(pattern, type);
+    if (match == null && !isGeneral(pattern)) {
+      return compile(function, node, rest, subject, type, result);
     }
 
-    if (pattern instanceof EnumPatternNode enumeration) {
-      final var match = lookup.apply(type, enumeration.variant());
-      if (match != null) {
-        function.emitLocalGet(subject);
-        function.emitCall(runtime.untagPointer);
-        final var pointer = function.addLocal(TYPE_I32);
-        function.emitLocalSet(pointer);
-
-        emitEnumCondition(function, pointer, match);
-
-        if (branch.hasGuard()) {
-          function.emitIf(TYPE_I32);
-          context.push();
-          for (var field = 0; field < enumeration.bindings().size(); field++) {
-            final var name = enumeration.bindings().get(field);
-            final var local =
-                context.allocate(name, types.variantFieldType(match.owner(), match.index(), field));
-            function.emitLocalGet(pointer);
-            function.emitLoad(I64_LOAD, 3, 12 + field * 8);
-            function.emitLocalSet(local);
-          }
-          context.compile(branch.guard());
-          function.emitCall(runtime.untagInt);
-          function.emit(I32_WRAP_I64);
-          context.pop();
-          function.emit(ELSE);
-          function.emitI32Const(0);
-          function.emit(END);
-        }
-
-        function.emitIf(TYPE_I64);
-        context.push();
-        for (var field = 0; field < enumeration.bindings().size(); field++) {
-          final var name = enumeration.bindings().get(field);
-          final var local =
-              context.allocate(name, types.variantFieldType(match.owner(), match.index(), field));
-          function.emitLocalGet(pointer);
-          function.emitLoad(I64_LOAD, 3, 12 + field * 8);
-          function.emitLocalSet(local);
-        }
-        final var taken = context.compile(branch.result());
-        context.pop();
-        function.emit(ELSE);
-        compileBranches(function, branches, index + 1, subject, type, fallback);
-        function.emit(END);
-        return taken;
-      }
-    } else if (pattern instanceof LiteralNode literal) {
-      function.emitLocalGet(subject);
-      context.compile(literal);
-      function.emitCall(equality);
-      function.emitCall(runtime.untagInt);
-      function.emit(I32_WRAP_I64);
-      if (branch.hasGuard()) {
-        function.emitIf(TYPE_I32);
-        context.compile(branch.guard());
-        function.emitCall(runtime.untagInt);
-        function.emit(I32_WRAP_I64);
+    // The variables exist twice, because the guard runs before the arm is chosen.
+    final var tested = test(function, pattern, match, subject);
+    if (branch.hasGuard()) {
+      if (tested) function.emitIf(TYPE_I32);
+      context.push();
+      bind(function, pattern, match, subject, type, Writes.of(branch.guard()));
+      context.test(branch.guard());
+      context.pop();
+      if (tested) {
         function.emit(ELSE);
         function.emitI32Const(0);
         function.emit(END);
       }
-      function.emitIf(TYPE_I64);
-      final var taken = context.compile(branch.result());
-      function.emit(ELSE);
-      compileBranches(function, branches, index + 1, subject, type, fallback);
-      function.emit(END);
-      return taken;
-    } else if (pattern instanceof VariableReferenceNode reference
-        && reference.parts().size() == 1
-        && reference.parts().getFirst().equals("_")) {
-      if (branch.hasGuard()) {
-        context.compile(branch.guard());
-        function.emitCall(runtime.untagInt);
-        function.emit(I32_WRAP_I64);
-        function.emitIf(TYPE_I64);
-        final var taken = context.compile(branch.result());
-        function.emit(ELSE);
-        compileBranches(function, branches, index + 1, subject, type, fallback);
-        function.emit(END);
-        return taken;
-      }
-      return context.compile(branch.result());
-    } else if (pattern instanceof VariableReferenceNode reference
-        && reference.parts().size() == 1) {
-      final var name = reference.parts().getFirst();
-      final var match = lookup.apply(type, name);
-      if (match != null && match.arity() == 0) {
-        function.emitLocalGet(subject);
-        function.emitCall(runtime.untagPointer);
-        final var pointer = function.addLocal(TYPE_I32);
-        function.emitLocalSet(pointer);
-
-        emitEnumCondition(function, pointer, match);
-
-        if (branch.hasGuard()) {
-          function.emitIf(TYPE_I32);
-          context.compile(branch.guard());
-          function.emitCall(runtime.untagInt);
-          function.emit(I32_WRAP_I64);
-          function.emit(ELSE);
-          function.emitI32Const(0);
-          function.emit(END);
-        }
-
-        function.emitIf(TYPE_I64);
-        final var taken = context.compile(branch.result());
-        function.emit(ELSE);
-        compileBranches(function, branches, index + 1, subject, type, fallback);
-        function.emit(END);
-        return taken;
-      }
-
-      if (branch.hasGuard()) {
-        context.push();
-        final var local = context.allocate(name, type);
-        function.emitLocalGet(subject);
-        function.emitLocalSet(local);
-        context.compile(branch.guard());
-        function.emitCall(runtime.untagInt);
-        function.emit(I32_WRAP_I64);
-        function.emitIf(TYPE_I64);
-        final var taken = context.compile(branch.result());
-        context.pop();
-        function.emit(ELSE);
-        compileBranches(function, branches, index + 1, subject, type, fallback);
-        function.emit(END);
-        return taken;
-      }
-
-      context.push();
-      final var local = context.allocate(name, type);
-      function.emitLocalGet(subject);
-      function.emitLocalSet(local);
-      final var taken = context.compile(branch.result());
-      context.pop();
-      return taken;
     }
-
-    return compileBranches(function, branches, index + 1, subject, type, fallback);
+    final var conditional = tested || branch.hasGuard();
+    if (conditional) function.emitIf(TYPE_I64);
+    context.push();
+    bind(function, pattern, match, subject, type, Writes.of(branch.result()));
+    final var taken = result.apply(branch.result());
+    context.pop();
+    if (conditional) {
+      function.emit(ELSE);
+      compile(function, node, rest, subject, type, result);
+      function.emit(END);
+    }
+    return taken;
   }
 
-  private void emitEnumCondition(
-      final WasmFunction function, final int pointer, final TypeRegistry.Variant match) {
-    function.emitLocalGet(pointer);
-    function.emitLoad(I32_LOAD, 2, 0);
-    function.emitI32Const(match.type());
-    function.emit(I32_EQ);
-    function.emitLocalGet(pointer);
-    function.emitLoad(I32_LOAD, 2, 4);
-    function.emitI32Const(match.index());
-    function.emit(I32_EQ);
-    function.emit(I32_AND);
+  /** True for a pattern that says what it matches without knowing any enum. */
+  private static boolean isGeneral(final ASTNode pattern) {
+    return pattern == null
+        || pattern instanceof LiteralNode
+        || pattern instanceof VariableReferenceNode reference && reference.parts().size() == 1;
+  }
+
+  /** The variant that {@code pattern} names, or null if it is another pattern. */
+  private TypeRegistry.Variant variant(final ASTNode pattern, final SymbolKey type) {
+    if (pattern instanceof EnumPatternNode enumeration) {
+      final var known = context.variant(enumeration);
+      if (known != null) return known;
+      return resolver.patternVariant(type, enumeration.variant());
+    }
+    final var name = name(pattern);
+    if (name == null) return null;
+    final var match = resolver.patternVariant(type, name);
+    return match != null && match.arity() == 0 ? match : null;
+  }
+
+  /** The single name that {@code pattern} is, or null for other patterns and for {@code _}. */
+  private static String name(final ASTNode pattern) {
+    return pattern instanceof VariableReferenceNode reference
+            && reference.parts().size() == 1
+            && !reference.parts().getFirst().equals("_")
+        ? reference.parts().getFirst()
+        : null;
+  }
+
+  /** Leave 1 or 0 for whether the subject has the pattern, or nothing if every value has it. */
+  private boolean test(
+      final WasmFunction function,
+      final ASTNode pattern,
+      final TypeRegistry.Variant match,
+      final int subject) {
+    if (match != null) {
+      final var pointer = pointer(function, subject);
+      function.emitLocalGet(pointer);
+      function.emitLoad(I32_LOAD, 2, 0);
+      function.emitI32Const(match.type());
+      function.emit(I32_EQ);
+      function.emitLocalGet(pointer);
+      function.emitLoad(I32_LOAD, 2, 4);
+      function.emitI32Const(match.index());
+      function.emit(I32_EQ);
+      function.emit(I32_AND);
+      return true;
+    }
+    if (!(pattern instanceof LiteralNode literal)) return false;
+    final var value = context.literal(literal);
+    final var tag = value & WasmRuntime.TAG_MASK;
+    if (tag == WasmRuntime.TAG_INT || tag == WasmRuntime.TAG_BOOL) {
+      function.emitLocalGet(subject);
+      function.emitI64Const(value);
+      function.emit(I64_EQ);
+      return true;
+    }
+    function.emitI32Const('=');
+    function.emitLocalGet(subject);
+    function.emitI64Const(value);
+    function.emitCall(state.host("safe_operate"));
+    function.emitI64Const(WasmRuntime.TRUE);
+    function.emit(I64_EQ);
+    return true;
+  }
+
+  /** The address of the enum value in {@code subject}, which can also have another value. */
+  private static int pointer(final WasmFunction function, final int subject) {
+    final var pointer = function.addLocal(TYPE_I32);
+    function.emitLocalGet(subject);
+    WasmEmit.pointer(function);
+    function.emitI32Const(WasmRuntime.NONE);
+    function.emitLocalGet(subject);
+    function.emitI64Const(WasmRuntime.TAG_MASK);
+    function.emit(I64_AND);
+    function.emitI64Const(WasmRuntime.TAG_ENUM);
+    function.emit(I64_EQ);
+    function.emit(SELECT);
+    function.emitLocalSet(pointer);
+    return pointer;
+  }
+
+  /** Give the variables of {@code pattern} their values. */
+  private void bind(
+      final WasmFunction function,
+      final ASTNode pattern,
+      final TypeRegistry.Variant match,
+      final int subject,
+      final SymbolKey type,
+      final Set<String> writes) {
+    if (pattern instanceof EnumPatternNode enumeration) {
+      final var owner = match.owner();
+      final var fields = types.enumeration(owner).variants().get(match.index()).fields();
+      for (var i = 0; i < enumeration.bindings().size(); i++) {
+        function.emitLocalGet(subject);
+        WasmEmit.pointer(function);
+        function.emitLoad(I64_LOAD, 2, WasmRuntime.VARIANT_FIELDS + i * 8);
+        final var name = enumeration.bindings().get(i);
+        context.bind(
+            name,
+            types.variantFieldType(owner, match.index(), i),
+            new WasmTyped(owner.module(), fields.get(i)),
+            writes.contains(name));
+      }
+    } else if (match == null && name(pattern) != null) {
+      function.emitLocalGet(subject);
+      context.bind(name(pattern), type, null, writes.contains(name(pattern)));
+    }
   }
 }

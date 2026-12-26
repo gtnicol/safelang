@@ -1,9 +1,7 @@
 package io.safelang.compiler.c;
 
 import io.safelang.ast.ASTNode;
-import io.safelang.ast.EnumDeclarationNode;
-import java.util.Map;
-import java.util.Set;
+import java.util.List;
 
 /**
  * Context exposed to {@link CIndexCompiler} so it can compile container and index expressions,
@@ -38,18 +36,18 @@ interface CIndexContext {
   /** Runtime function prefix for map access ({@code safe_map_*_get_}). */
   String getter(String key);
 
-  boolean isPointerType(String type);
-
-  /** True if {@code type} is a user-defined struct (stored heap-boxed in list elements). */
-  boolean isStruct(String type);
-
   /** Is the SAFE type a heap-allocated, refcounted value carrying a SAFEHeader? */
   boolean isHeapRc(String type);
 
-  /** Local variable type map for the current frame. */
-  Map<String, String> variables();
+  /** The type of a variable, or of the field that a dotted path leads to, or null. */
+  String path(List<String> parts);
 
-  Map<String, EnumDeclarationNode> enumerations();
+  /** The C variable or field that {@code parts} name. */
+  String place(List<String> parts);
 
-  Set<String> recursive();
+  /** See {@link COwnershipContext#isConverted}. */
+  boolean isConverted(ASTNode node);
+
+  /** Convert an owned value between types that differ in their type variables. */
+  String convert(String code, String from, String to);
 }

@@ -191,22 +191,25 @@ class FunctionTests {
     assertEquals("9\n25\n0", output);
   }
 
-  // ======================== Early return (Finding #4) ========================
+  // ======================== Early return ========================
 
   @Test
   void earlyReturnWithTrailingCode() {
-    final var output =
-        TestHelper.run(
-            """
-                program test;
-                import io;
-                int early(int x) {
-                    return x * 2;
-                    int dead = 0;
-                }
-                io:println(early(21));
-                """);
-    assertEquals("42", output);
+    final var error =
+        assertThrows(
+            SAFEException.class,
+            () ->
+                TestHelper.run(
+                    """
+                    program test;
+                    import io;
+                    int early(int x) {
+                        return x * 2;
+                        int dead = 0;
+                    }
+                    io:println(early(21));
+                    """));
+    assertTrue(error.getMessage().contains("Unreachable code after return in function 'early'"));
   }
 
   @Test

@@ -55,6 +55,8 @@ public final class CBuildDriver {
     final var command = new ArrayList<String>();
     command.add(compiler);
     command.add("-O2");
+    // Fused operations round once where the other targets round twice.
+    command.add("-ffp-contract=off");
     command.add("-o");
     command.add(binary.toString());
     command.add(source.toString());

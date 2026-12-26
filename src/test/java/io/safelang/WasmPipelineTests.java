@@ -4,14 +4,17 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.safelang.compiler.wasm.WasmPipeline;
 import io.safelang.parser.SAFEParser;
+import io.safelang.runtime.Capabilities;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /** End-to-end tests for the per-module WASM compilation pipeline. */
 class WasmPipelineTests {
@@ -59,7 +62,7 @@ class WasmPipelineTests {
       }
     }
 
-    final var pipeline = new WasmPipeline(registry);
+    final var pipeline = new WasmPipeline(registry, Capabilities.all());
     return WasmPipeline.run(pipeline.compile(program), options);
   }
 
@@ -81,8 +84,35 @@ class WasmPipelineTests {
     }
 
     final var program = SAFEParser.parse(main);
-    final var pipeline = new WasmPipeline(registry);
+    final var pipeline = new WasmPipeline(registry, Capabilities.all());
     return pipeline.execute(program);
+  }
+
+  /** Programs in one directory have the same modules, but each uses other parts of them. */
+  @Test
+  void testProgramsInOneDirectory(@TempDir final Path directory) throws Exception {
+    final var sources =
+        Map.of(
+            "first", "program first; import io; import strings; io:println(strings:upper(\"a\"));",
+            "second",
+                "program second; import io; import strings; io:println(strings:lower(\"B\"));",
+            "strings",
+                "program names; import io; import strings; io:println(strings:trim(\" c \"));");
+    final var commands = new HashMap<String, String>();
+    for (final var name : List.of("first", "second", "strings")) {
+      final var file = directory.resolve(name + ".safe").toString();
+      final var result =
+          SafeRuntime.wasm(sources.get(name), file, false, List.of(), Capabilities.all());
+      commands.put(name, result.runInstruction().orElseThrow());
+    }
+    for (final var entry : Map.of("first", "A", "second", "b", "strings", "c").entrySet()) {
+      final var process =
+          new ProcessBuilder("sh", "-c", commands.get(entry.getKey()))
+              .redirectErrorStream(true)
+              .start();
+      final var output = new String(process.getInputStream().readAllBytes());
+      assertEquals(entry.getValue(), output.strip());
+    }
   }
 
   // === Basic Tests ===
@@ -199,7 +229,7 @@ class WasmPipelineTests {
     }
   }
 
-  // === Phase 3: Module-qualified resolution ===
+  // === Module-qualified resolution ===
 
   @Nested
   class ModuleResolution {
@@ -491,7 +521,7 @@ class WasmPipelineTests {
     }
   }
 
-  // === Phase 4: Enums, structs, pattern matching ===
+  // === Enums, structs, pattern matching ===
 
   @Nested
   class EnumsAndStructs {
@@ -638,7 +668,7 @@ class WasmPipelineTests {
 
     @Test
     void multipleStructsFieldIndependence() throws Exception {
-      // Issue 5 repro: two structs share a field name at different offsets
+      // Two structs share a field name at different offsets
       assertEquals(
           "20\n10",
           execute(
@@ -655,7 +685,7 @@ class WasmPipelineTests {
     }
   }
 
-  // === Phase 5: Control flow & advanced features ===
+  // === Control flow & advanced features ===
 
   @Nested
   class ControlFlow {
@@ -1112,7 +1142,7 @@ class WasmPipelineTests {
   }
 
   /**
-   * Tests for lambda capture analysis (Phase 1C). Each test exercises a node type that the previous
+   * Tests for lambda capture analysis. Each test exercises a node type that the previous
    * hand-written walker missed (range, tuple, set, map, object creation, return, case guards,
    * nested lambdas, shadowing).
    */

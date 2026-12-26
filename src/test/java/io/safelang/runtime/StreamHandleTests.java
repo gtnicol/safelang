@@ -4,7 +4,6 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -14,24 +13,14 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class StreamHandleTests {
 
-  private long savedCap;
-
-  @AfterEach
-  void teardown() {
-    if (savedCap != 0) {
-      StreamHandle.MAX_READ = savedCap;
-    }
-  }
-
   @Test
   void testReadLineRejectsOverlongLine(@TempDir final Path dir) throws Exception {
-    savedCap = StreamHandle.MAX_READ;
-    StreamHandle.MAX_READ = 16; // tight cap for the test
+    final var limits = Limits.parse("file=16");
     final var file = dir.resolve("huge.txt");
     Files.writeString(file, "a".repeat(1000)); // one newline-less line, far over the cap
     final var handle = new StreamHandle(0, file.toString(), "r");
     try {
-      final var error = assertThrows(java.io.IOException.class, handle::readLine);
+      final var error = limits.run(() -> assertThrows(java.io.IOException.class, handle::readLine));
       assertTrue(error.getMessage().contains("exceeds"));
     } finally {
       handle.close();

@@ -339,6 +339,7 @@ expressionStatement
 //   &&      (logical and)
 //   == !=   (equality)
 //   < <= > >= in  (relational)
+//   << >>   (shift)
 //   + -     (additive)
 //   * / %   (multiplicative)
 //   ! -     (unary)
@@ -472,33 +473,35 @@ bitwiseAndExpression
 // --- Relational / equality -------------------------------------------------
 
 valueExpression
-    : arithmeticExpression
+    : shiftExpression
     | rangeExpression
-    | shiftExpression
     | comparisonExpression
     | equalityExpression
     | inExpression
     ;
 
 rangeExpression
-    : left=arithmeticExpression '..' right=arithmeticExpression (STEP step=arithmeticExpression)?
-    ;
-
-shiftExpression
-    : left=arithmeticExpression '<' '<' right=arithmeticExpression     #shiftLeft
-    | left=arithmeticExpression '>' '>' right=arithmeticExpression     #shiftRight
+    : left=shiftExpression '..' right=shiftExpression (STEP step=shiftExpression)?
     ;
 
 comparisonExpression
-    : left=arithmeticExpression op=('<'|'<='|'>'|'>=') right=arithmeticExpression
+    : left=shiftExpression op=('<'|'<='|'>'|'>=') right=shiftExpression
     ;
 
 equalityExpression
-    : left=arithmeticExpression op=('=='|'!=') right=arithmeticExpression
+    : left=shiftExpression op=('=='|'!=') right=shiftExpression
     ;
 
 inExpression
-    : left=arithmeticExpression IN right=arithmeticExpression
+    : left=shiftExpression IN right=shiftExpression
+    ;
+
+// --- Shifts ----------------------------------------------------------------
+
+shiftExpression
+    : arithmeticExpression                                         #shiftOperand
+    | left=shiftExpression '<' '<' right=arithmeticExpression      #shiftLeft
+    | left=shiftExpression '>' '>' right=arithmeticExpression      #shiftRight
     ;
 
 // --- Arithmetic ------------------------------------------------------------

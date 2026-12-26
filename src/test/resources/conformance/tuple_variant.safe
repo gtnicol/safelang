@@ -1,0 +1,13 @@
+program test;
+import io;
+enum Color { Red, Mix(int) }
+(int, Color) make() { return (1, Red); }
+(int, Color) a = (1, Mix(2));
+(Color, Color) b = (Red, Mix(3));
+(int, Color) c = (1, Red);
+list<(int, Color)> d = [(1, Red)];
+io:println(a);
+io:println(b);
+io:println(c);
+io:println(d);
+io:println(make());

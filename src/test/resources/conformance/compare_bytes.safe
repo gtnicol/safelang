@@ -1,0 +1,13 @@
+program test;
+import io;
+import binary;
+bytes a = binary:encode("ab");
+bytes b = binary:encode("b");
+bytes c = binary:encode("ab");
+io:println(a < b);
+io:println(b < a);
+io:println(a <= c);
+io:println(a >= b);
+io:println(a == c);
+io:println(a != b);
+io:println(binary:encode("a") < a);

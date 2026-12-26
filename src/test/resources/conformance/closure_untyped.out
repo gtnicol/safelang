@@ -1,0 +1,1 @@
+rejected: Cannot call 'twice': the type of this variable is unknown and a function has the same name. Declare the type of the variable (at line 5, column 30)

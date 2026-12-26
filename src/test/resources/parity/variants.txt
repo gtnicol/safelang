@@ -1,0 +1,12 @@
+import file; import result; ## io:println(result:failed(Ok(5))); io:println(Ok(5)); io:println(result:message(Err("m")));
+import file; import result; ## io:println(result:unwrap(Ok("x"), "y")); io:println(result:unwrap(Err("x"), "y")); io:println(result:failed(Err("x")));
+import file; import result; Result f(int n) { return if (n > 0) then Ok("a") else Err("no"); } ## io:println(f(1)); io:println(f(0)); io:println(result:unwrap(f(1), "z")); io:println(result:message(f(0)));
+import file; import result; Result f(string s) { return case s of { "a": Ok(s); "b": do { int n = 1; Ok("n") }; _: Err(s); }; } ## io:println(result:unwrap(f("a"), "")); io:println(result:unwrap(f("b"), "")); io:println(result:failed(f("c")));
+import file; import result; ## list<Result> l = [Ok("a"), Err("x")]; for r in l { io:println(result:failed(r)); } l = collections:append(l, Ok("c")); io:println(std:len(l)); io:println(result:unwrap(l[2], ""));
+import file; import result; ## map<string, Result> m = {"a": Ok("b")}; m["c"] = Err("d"); io:println(result:unwrap(m["a"], "")); io:println(result:message(m["c"]));
+import file; import result; type Box { Result inner; } ## Box b = Box { inner: Ok("v") }; io:println(result:unwrap(b.inner, "")); b.inner = Err("w"); io:println(result:message(b.inner));
+import file; import result; ## Result r = Ok("a"); io:println(r == Ok("a")); io:println(Ok("a") == r); r = Err("b"); io:println(r != Ok("a")); io:println(result:message(r));
+import file; import result; ## (Result, int) t = (Ok("a"), 1); io:println(result:unwrap(t[0], "")); fn(int) -> Result f = fn(n) -> Ok("s"); io:println(result:unwrap(f(1), ""));
+import file; import result; Result pass(Result r = Ok("d")) { return r; } ## io:println(result:unwrap(pass(), "")); io:println(result:unwrap(pass(Ok("e")), "")); io:println(result:unwrap(pass(pass(Err("e"))), "f"));
+enum A { Leaf, Node(A) } ## fn(A) -> boolean f = fn(x) -> x == Node(Leaf); io:println(f(Node(Leaf))); io:println(tree:count(tree:insert(Empty, 5)));
+import json; enum R { Zero(string), One(int), Miss, Hit(string) } string f(R r) { return case r of { Zero(s): "zero " + s; One(n): `one ${n}`; Hit(s): "hit " + s; Miss: "miss"; }; } ## for r in [Zero("a"), One(1), Miss, Hit("b")] { io:println(f(r)); io:println(r); } io:println(json:parse("[1]")); io:println(json:parse("["));

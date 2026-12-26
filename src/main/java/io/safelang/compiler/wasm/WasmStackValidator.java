@@ -151,7 +151,9 @@ final class WasmStackValidator {
               WasmOpcode.I64_XOR,
               WasmOpcode.I64_SHL,
               WasmOpcode.I64_SHR_S,
-              WasmOpcode.I64_SHR_U ->
+              WasmOpcode.I64_SHR_U,
+              WasmOpcode.I64_ROTL,
+              WasmOpcode.I64_ROTR ->
           binary(WasmOpcode.TYPE_I64, WasmOpcode.TYPE_I64);
       case WasmOpcode.F64_ABS,
               WasmOpcode.F64_NEG,

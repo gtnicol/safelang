@@ -16,6 +16,12 @@ public final class BuiltinRegistry {
   private static final Map<Integer, Builtin> BY_ID = new LinkedHashMap<>();
   private static final Map<String, SAFEValue> SYSTEM_VARIABLES = new LinkedHashMap<>();
 
+  // Host-dependent globals (see Host) require ENVIRONMENT; every other system
+  // variable (VERSION, MAX_LIST_SIZE, MAX_TUPLE_SIZE) is a deterministic constant and stays
+  // ungated.
+  private static final Set<String> ENVIRONMENT_VARIABLES =
+      Set.of("OS", "ARCH", "OS_VERSION", "PLATFORM");
+
   static {
     final var T = variable("T");
     final var K = variable("K");
@@ -504,6 +510,12 @@ public final class BuiltinRegistry {
         113,
         "http_serve",
         "http",
+        List.of(param("port", type("int")), param("handler", type("?")), param("stop", type("?"))),
+        type("void"));
+    nondeterministic(
+        121,
+        "http_serve_tls",
+        "http",
         List.of(
             param("port", type("int")),
             param("handler", type("?")),
@@ -521,13 +533,12 @@ public final class BuiltinRegistry {
         type("RunResult"));
 
     // System variables
-    variable("MAX_LIST_SIZE", SAFEValue.ofInt(SAFEValue.MAX_LIST_SIZE));
+    variable("MAX_LIST_SIZE", SAFEValue.ofInt(Limits.defaults().list()));
     variable("MAX_TUPLE_SIZE", SAFEValue.ofInt(SAFEValue.MAX_TUPLE_SIZE));
     variable("VERSION", SAFEValue.ofString("1.0"));
-    variable("PLATFORM", SAFEValue.ofString(System.getProperty("os.name")));
-    variable("OS", SAFEValue.ofString(System.getProperty("os.name")));
-    variable("ARCH", SAFEValue.ofString(System.getProperty("os.arch")));
-    variable("OS_VERSION", SAFEValue.ofString(System.getProperty("os.version")));
+    for (final var name : ENVIRONMENT_VARIABLES) {
+      variable(name, SAFEValue.ofString(Host.CURRENT.value(name)));
+    }
   }
 
   private BuiltinRegistry() {}
@@ -594,11 +605,37 @@ public final class BuiltinRegistry {
     return Collections.unmodifiableMap(SYSTEM_VARIABLES);
   }
 
-  // Host-dependent globals require ENVIRONMENT (they read System.getProperty); every other system
-  // variable (VERSION, MAX_LIST_SIZE, MAX_TUPLE_SIZE) is a deterministic constant and stays
-  // ungated.
-  private static final Set<String> ENVIRONMENT_VARIABLES =
-      Set.of("OS", "ARCH", "OS_VERSION", "PLATFORM");
+  /** System variables visible under {@code capabilities}, omitting those it does not permit. */
+  public static Map<String, SAFEValue> variables(final Capabilities capabilities) {
+    final var result = new LinkedHashMap<String, SAFEValue>();
+    variables()
+        .forEach(
+            (name, value) -> {
+              final var required = variableCapability(name);
+              if (required == null || capabilities.granted(required)) {
+                result.put(name, value);
+              }
+            });
+    return result;
+  }
+
+  /** The system variables that a program with this policy has. */
+  public static Map<String, SAFEValue> variables(final HostPolicy policy) {
+    final var result = new LinkedHashMap<>(variables(policy.capabilities()));
+    result.put("MAX_LIST_SIZE", SAFEValue.ofInt(policy.limits().list()));
+    return result;
+  }
+
+  /** True for a system variable whose value depends on the host, which strict mode rejects. */
+  public static boolean isHost(final String name) {
+    return ENVIRONMENT_VARIABLES.contains(name);
+  }
+
+  /** True when a builtin of this name takes {@code count} arguments. */
+  public static boolean accepts(final String name, final int count) {
+    final var id = id(name);
+    return id >= 0 && count >= minimum(id) && count <= arity(id);
+  }
 
   /** Capability a system variable requires, or {@code null} for an ungated constant. */
   public static Capability variableCapability(final String name) {
@@ -648,23 +685,25 @@ public final class BuiltinRegistry {
   }
 
   /**
-   * The host-access {@link Capability} this builtin requires, or {@code null} if it needs none.
+   * The host-access {@link Capability}s this builtin requires, or an empty list if it needs none.
    * Only {@code NONDETERMINISTIC} builtins can require a capability; of those, the {@code module}
    * picks the category. {@code time}/{@code rand}/{@code exit} are non-deterministic but touch no
    * host resource, so they require no capability (they are governed by {@code --strict} instead).
    */
-  public static Capability capability(final String name) {
+  public static List<Capability> capabilities(final String name) {
     final var builtin = BY_NAME.get(name);
     if (builtin == null || builtin.purity() != Builtin.Purity.NONDETERMINISTIC) {
-      return null;
+      return List.of();
     }
+    // It reads the files of the certificate and the key.
+    if ("http_serve_tls".equals(name)) return List.of(Capability.NETWORK, Capability.FILESYSTEM);
     return switch (builtin.module()) {
-      case "file", "binary" -> Capability.FILESYSTEM;
-      case "http" -> Capability.NETWORK;
-      case "system" -> Capability.PROCESS;
-      case "env" -> Capability.ENVIRONMENT;
-      case "io" -> Capability.STDIN; // only `input` is NONDETERMINISTIC here
-      default -> null; // std (time/exit), math (rand) — determinism, not host access
+      case "file", "binary" -> List.of(Capability.FILESYSTEM);
+      case "http" -> List.of(Capability.NETWORK);
+      case "system" -> List.of(Capability.PROCESS);
+      case "env" -> List.of(Capability.ENVIRONMENT);
+      case "io" -> List.of(Capability.STDIN); // only `input` is NONDETERMINISTIC here
+      default -> List.of(); // std (time/exit), math (rand) — determinism, not host access
     };
   }
 

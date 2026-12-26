@@ -1,0 +1,133 @@
+program write_list;
+import io;
+
+// Each line prints the original, which stays 1, and the written copy.
+
+type Holder { list<int> value; }
+enum Box { Full(list<int>), Empty }
+
+list<int> same(list<int> v) { return v; }
+
+int poke(list<int> v) {
+  v[0] = 9;
+  return v[0];
+}
+
+void initialized() {
+  list<int> a = [1, 2];
+  list<int> b = a;
+  b[0] = 9;
+  io:println(`initialized ${a[0]} ${b[0]}`);
+}
+
+void assigned() {
+  list<int> a = [1, 2];
+  list<int> b = [1, 2];
+  b = a;
+  b[0] = 9;
+  io:println(`assigned ${a[0]} ${b[0]}`);
+}
+
+void argument() {
+  list<int> a = [1, 2];
+  int r = poke(a);
+  io:println(`argument ${a[0]} ${r}`);
+}
+
+void returned() {
+  list<int> a = [1, 2];
+  list<int> b = same(a);
+  b[0] = 9;
+  io:println(`returned ${a[0]} ${b[0]}`);
+}
+
+void captured() {
+  list<int> a = [1, 2];
+  fn() -> int f = fn() -> a[0];
+  a[0] = 9;
+  int before = f();
+  io:println(`captured ${before} ${a[0]}`);
+}
+
+void pattern() {
+  list<int> a = [1, 2];
+  Box box = Full(a);
+  int r = case box of { Full(v): poke(v); Empty: 0; };
+  int kept = case box of { Full(v): v[0]; Empty: 0; };
+  io:println(`pattern ${kept} ${r}`);
+}
+
+void variant() {
+  list<int> a = [1, 2];
+  Box box = Full(a);
+  a[0] = 9;
+  int kept = case box of { Full(v): v[0]; Empty: 0; };
+  io:println(`variant ${kept} ${a[0]}`);
+}
+
+void loop() {
+  list<int> a = [1, 2];
+  list<list<int>> all = [a];
+  int r = 0;
+  for b in all {
+    b[0] = 9;
+    r = b[0];
+  }
+  list<int> kept = all[0];
+  io:println(`loop ${kept[0]} ${r}`);
+}
+
+void stored() {
+  list<int> a = [1, 2];
+  list<list<int>> all = [a];
+  a[0] = 9;
+  list<int> kept = all[0];
+  io:println(`stored ${kept[0]} ${a[0]}`);
+}
+
+void read() {
+  list<int> a = [1, 2];
+  list<list<int>> all = [a];
+  list<int> b = all[0];
+  b[0] = 9;
+  list<int> kept = all[0];
+  io:println(`read ${kept[0]} ${b[0]}`);
+}
+
+void entry() {
+  list<int> a = [1, 2];
+  map<string, list<int>> all = {"a": a};
+  a[0] = 9;
+  list<int> kept = all["a"];
+  io:println(`entry ${kept[0]} ${a[0]}`);
+}
+
+void tuple() {
+  list<int> a = [1, 2];
+  (int, list<int>) pair = (0, a);
+  a[0] = 9;
+  list<int> kept = pair[1];
+  io:println(`tuple ${kept[0]} ${a[0]}`);
+}
+
+void holder() {
+  list<int> a = [1, 2];
+  Holder holder = Holder { value: a };
+  a[0] = 9;
+  list<int> kept = holder.value;
+  io:println(`holder ${kept[0]} ${a[0]}`);
+}
+
+initialized();
+assigned();
+argument();
+returned();
+captured();
+pattern();
+variant();
+loop();
+stored();
+read();
+entry();
+tuple();
+holder();

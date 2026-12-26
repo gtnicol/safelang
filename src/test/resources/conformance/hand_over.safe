@@ -1,0 +1,46 @@
+program hand_over;
+import io;
+import std;
+import collections;
+
+// A variable that a call replaces may be handed to the callee. Nothing else that holds the value
+// may see the callee's writes.
+
+type Store { map<string, int> table; list<int> log; }
+
+list<int> bump(list<int> l) { l[0] = l[0] + 1; return l; }
+
+Store put(Store s, string key, int value) {
+  s.table[key] = value;
+  s.log = collections:append(s.log, value);
+  return s;
+}
+
+void go() {
+  list<int> a = [1];
+  list<int> kept = a;
+  a = bump(a);
+  a = bump(a);
+  io:println(`list ${a[0]} ${kept[0]}`);
+
+  Store s = Store { table: {"k": 1}, log: [1] };
+  Store old = s;
+  s = put(s, "k", 2);
+  s = put(s, "j", 3);
+  int size1 = std:len(s.log);
+  int size2 = std:len(old.log);
+  io:println(`struct ${s.table["k"]} ${old.table["k"]} ${size1} ${size2}`);
+
+  list<int> grown = [1];
+  list<int> first = grown;
+  for i in 2..5 { grown = if (i % 2 == 0) then collections:append(grown, i) else grown; }
+  io:println(grown);
+  io:println(first);
+
+  fn() -> int count = fn() -> std:len(grown);
+  grown = collections:append(grown, 6);
+  int size3 = std:len(grown);
+  io:println(`closure ${count()} ${size3}`);
+}
+
+go();

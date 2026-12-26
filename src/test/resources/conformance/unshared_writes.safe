@@ -1,0 +1,14 @@
+program unshared_writes;
+import io;
+import collections;
+
+void go() {
+  list<int> a = collections:append([], 0);
+  for i in 1..999 { a = collections:append(a, 0); }
+  for i in 0..999 { a[i] = i; }
+  int sum = 0;
+  for x in a { sum = sum + x; }
+  io:println(sum);
+}
+
+go();

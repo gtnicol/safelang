@@ -23,6 +23,15 @@ final class WasmTypeResolver {
     return types.nominal(module, type);
   }
 
+  /** The struct or enum called {@code type}, or null if there is none or more than one. */
+  SymbolKey unambiguous(final TypeNode type) {
+    try {
+      return nominalType(type);
+    } catch (final CompilerException ambiguous) {
+      return null;
+    }
+  }
+
   SymbolKey functionReturnType(final FunctionDeclarationNode declaration, final String module) {
     return declaration != null ? types.nominal(module, declaration.returns()) : null;
   }

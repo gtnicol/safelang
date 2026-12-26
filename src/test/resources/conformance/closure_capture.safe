@@ -1,0 +1,11 @@
+program closure_capture;
+import io;
+int twice(int x) { return x * 2; }
+int once(fn(int) -> int twice, int x) { fn(int) -> int outer = fn(int y) -> twice(y); return outer(x); }
+int nested(fn(int) -> int twice, int x) {
+  fn(int) -> fn(int) -> int outer = fn(int z) -> fn(int y) -> twice(y);
+  fn(int) -> int inner = outer(1);
+  return inner(x);
+}
+io:println(once(fn(int y) -> y + 1, 10));
+io:println(nested(fn(int y) -> y + 1, 10));

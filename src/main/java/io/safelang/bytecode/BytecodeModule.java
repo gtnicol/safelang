@@ -10,7 +10,14 @@ import java.util.*;
 public class BytecodeModule {
 
   public static final byte[] MAGIC = {0x53, 0x41, 0x46, 0x45}; // "SAFE"
-  public static final int VERSION = 2;
+  public static final int VERSION = 6;
+
+  /** The most local slots of a function or of the main code. */
+  public static final int MAX_LOCALS = 4096;
+
+  /** The most bytes of a file. */
+  public static final int MAX_BYTES = 64 * 1024 * 1024;
+
   private final List<TypeDefinition> types;
   private final List<EnumInfo> enums;
   private final List<FunctionDefinition> functions;
@@ -21,7 +28,7 @@ public class BytecodeModule {
 
   // Cache: variant name → owning enum. Lazily built on first lookup to keep
   // construction O(1); invalidated whenever the enum list changes via add().
-  private Map<String, EnumInfo> variantOwners;
+  private volatile Map<String, EnumInfo> variantOwners;
 
   public BytecodeModule() {
     this.pool = new ConstantPool();
@@ -90,15 +97,17 @@ public class BytecodeModule {
    * whenever a new enum is added.
    */
   public EnumInfo variant(final String variant) {
-    if (variantOwners == null) {
-      variantOwners = new HashMap<>();
+    var index = variantOwners;
+    if (index == null) {
+      index = new HashMap<>();
       for (final var enumeration : enums) {
         for (final var info : enumeration.variants()) {
-          variantOwners.putIfAbsent(info.name(), enumeration);
+          index.putIfAbsent(info.name(), enumeration);
         }
       }
+      variantOwners = index; // complete, because another thread can read it
     }
-    return variantOwners.get(variant);
+    return index.get(variant);
   }
 
   // Functions

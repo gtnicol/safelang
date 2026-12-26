@@ -1,15 +1,23 @@
 package io.safelang.compiler.jvm;
 
 import io.safelang.SAFEException;
+import io.safelang.ast.CaseExpressionNode;
 import io.safelang.interpreter.BinaryDispatcher;
+import io.safelang.interpreter.ExitException;
 import io.safelang.interpreter.builtins.BuiltinRegistration;
 import io.safelang.runtime.BinaryFileHandle;
 import io.safelang.runtime.BuiltinExecutors;
+import io.safelang.runtime.BuiltinRegistry;
 import io.safelang.runtime.Closure;
 import io.safelang.runtime.FileHandle;
+import io.safelang.runtime.HostPolicy;
+import io.safelang.runtime.Limits;
 import io.safelang.runtime.Measures;
 import io.safelang.runtime.RangeSemantics;
 import io.safelang.runtime.SAFEValue;
+import io.safelang.runtime.Text;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.io.Writer;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -23,8 +31,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.Scanner;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 /**
  * Static runtime facade invoked from generated JVM bytecode. It exists so generated code references
@@ -55,16 +63,19 @@ public final class JvmRuntime {
   private final Map<Integer, io.safelang.runtime.StreamHandle> streams = new HashMap<>();
   private final Map<String, Deque<Long>> measures = new HashMap<>();
   private final Map<String, Method> methods = new HashMap<>();
+  private final Map<String, SAFEValue> constants = new HashMap<>();
   private Class<?> program;
 
   // Bound recursion so deep user recursion traps with a SAFEException instead of a raw
-  // StackOverflowError, matching the interpreter, bytecode VM, and C runtime (all 1000).
-  private static final int MAX_DEPTH = 1000;
+  // StackOverflowError, matching the interpreter, bytecode VM, and C runtime (Limits.depth).
   private int depth;
+  private Limits limits;
+  private Map<String, SAFEValue> variables = Map.of();
 
   private JvmRuntime() {
+    limits = Limits.current(); // reports a wrong environment
     final var random = new Random[] {new Random()};
-    final var scanner = new Scanner(System.in, StandardCharsets.UTF_8);
+    final var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
     final var counter = new AtomicInteger(0);
     // Capability gating happened at compile time (JvmCodeGenerator.builtin), so the jar only
     // contains
@@ -76,32 +87,35 @@ public final class JvmRuntime {
     BuiltinRegistration.registerAll(
         executors,
         OUTPUT::get,
-        scanner,
+        input,
         random,
         handles,
         binaries,
         streams,
         counter,
         arguments,
-        policyFromEnv());
+        policy(System.getenv()));
   }
 
-  /** Build the host policy from the deployment environment (see the constructor comment). */
-  private static io.safelang.runtime.HostPolicy policyFromEnv() {
+  /**
+   * Build the host policy from the deployment environment (see the constructor comment). A list
+   * that is set but empty permits nothing.
+   */
+  static io.safelang.runtime.HostPolicy policy(final java.util.Map<String, String> environment) {
     final var builder = io.safelang.runtime.HostPolicy.trusted().toBuilder();
-    final var root = System.getenv("SAFE_FS_ROOT");
+    final var root = environment.get("SAFE_FS_ROOT");
     if (root != null && !root.isBlank()) {
       builder.fsRoot(java.nio.file.Path.of(root));
     }
-    final var net = System.getenv("SAFE_NET_ALLOW");
-    if (net != null && !net.isBlank()) {
+    final var net = environment.get("SAFE_NET_ALLOW");
+    if (net != null) {
       builder.netAllow(java.util.List.of(net.split(",")));
     }
-    final var exec = System.getenv("SAFE_EXEC_ALLOW");
-    if (exec != null && !exec.isBlank()) {
+    final var exec = environment.get("SAFE_EXEC_ALLOW");
+    if (exec != null) {
       builder.execAllow(java.util.List.of(exec.split(",")));
     }
-    final var bind = System.getenv("SAFE_SERVE_BIND");
+    final var bind = environment.get("SAFE_SERVE_BIND");
     if (bind != null && !bind.isBlank()) {
       builder.serveBind(bind);
     }
@@ -176,27 +190,8 @@ public final class JvmRuntime {
     return SAFEValue.ofEnum(type, variant, Arrays.asList(data));
   }
 
-  /** Index into a list, tuple, map, or string, matching {@code Interpreter.visitIndexAccess}. */
   public static SAFEValue index(final SAFEValue container, final SAFEValue key) {
-    return switch (container) {
-      case SAFEValue.ListValue list -> list.element((int) key.asInt());
-      case SAFEValue.TupleValue(List<SAFEValue> elements) -> {
-        final var position = (int) key.asInt();
-        if (position < 0 || position >= elements.size()) {
-          throw new SAFEException("Tuple index out of bounds: " + position);
-        }
-        yield elements.get(position);
-      }
-      case SAFEValue.MapValue map -> map.entry(key);
-      case SAFEValue.StringValue(String text) -> {
-        final var position = (int) key.asInt();
-        if (position < 0 || position >= text.length()) {
-          throw new SAFEException("String index out of bounds: " + position);
-        }
-        yield SAFEValue.ofString(String.valueOf(text.charAt(position)));
-      }
-      default -> throw new SAFEException("Cannot index into " + container.type());
-    };
+    return SAFEValue.index(container, key);
   }
 
   public static SAFEValue field(final SAFEValue object, final String name) {
@@ -211,7 +206,7 @@ public final class JvmRuntime {
   }
 
   public static SAFEValue interpolate(final SAFEValue[] parts) {
-    final var builder = new StringBuilder();
+    final var builder = new Text();
     for (final var part : parts) {
       builder.append(part.asString());
     }
@@ -223,6 +218,10 @@ public final class JvmRuntime {
       throw new SAFEException(message.isVoid() ? "Assertion failed" : message.asString());
     }
     return SAFEValue.ofVoid();
+  }
+
+  public static SAFEValue unmatched() {
+    throw new SAFEException(CaseExpressionNode.UNMATCHED);
   }
 
   public static boolean equal(final SAFEValue left, final SAFEValue right) {
@@ -284,13 +283,7 @@ public final class JvmRuntime {
     final List<SAFEValue> items =
         switch (iterable) {
           case SAFEValue.ListValue list -> list.asList();
-          case SAFEValue.StringValue(String chars) -> {
-            final var result = new ArrayList<SAFEValue>(chars.length());
-            for (var index = 0; index < chars.length(); index++) {
-              result.add(SAFEValue.ofString(String.valueOf(chars.charAt(index))));
-            }
-            yield result;
-          }
+          case SAFEValue.StringValue text -> text.characters();
           case SAFEValue.SetValue set -> new ArrayList<>(set.asSet());
           case SAFEValue.MapValue map -> new ArrayList<>(map.asMap().keySet());
           default ->
@@ -339,12 +332,35 @@ public final class JvmRuntime {
   public static void program(final Class<?> entry) {
     final var self = CURRENT.get();
     self.program = entry;
+    // If nothing has called main, nothing else could end the program after exit().
+    if (StackWalker.getInstance().walk(Stream::count) == 2) {
+      Thread.currentThread()
+          .setUncaughtExceptionHandler(
+              (thread, error) -> {
+                if (error instanceof ExitException exit) System.exit(exit.code());
+                thread.getThreadGroup().uncaughtException(thread, error);
+              });
+    }
     self.methods.clear();
+    self.constants.clear();
     self.depth = 0;
+    self.limits = Limits.current();
+    self.variables = BuiltinRegistry.variables(HostPolicy.trusted());
     // Let higher-order builtins (e.g. http:serve) call back into SAFE closures via the shared
     // HostCallback bridge; invoke() already resolves a function value to its generated method.
     io.safelang.runtime.HostCallback.set(
-        (function, args) -> invoke(function, args.toArray(new SAFEValue[0])));
+        (function, args) -> {
+          final var depth = self.depth;
+          final var sizes = Measures.sizes(self.measures);
+          try {
+            return invoke(function, args.toArray(new SAFEValue[0]));
+          } catch (final RuntimeException error) {
+            // The caller can go on after an error, so nothing of the calls may remain.
+            self.depth = depth;
+            Measures.restore(self.measures, sizes);
+            throw error;
+          }
+        });
     // Reset the decreases measure stacks so state never leaks between sequential in-process
     // executions on the same thread; a normally-completing run pops every frame, but an
     // exceptional exit (no try/finally is emitted in raw bytecode) would otherwise leave stale
@@ -352,12 +368,36 @@ public final class JvmRuntime {
     self.measures.clear();
   }
 
+  /** Keep the value of a constant, which is calculated once. */
+  public static void keep(final String name, final SAFEValue value) {
+    CURRENT.get().constants.put(name, value);
+  }
+
+  /** True when the constant has a value. */
+  public static boolean known(final String name) {
+    return CURRENT.get().constants.containsKey(name);
+  }
+
+  public static SAFEValue constant(final String name) {
+    final var value = CURRENT.get().constants.get(name);
+    if (value == null) {
+      throw new SAFEException("Undefined variable: " + name);
+    }
+    return value;
+  }
+
+  /** A system variable. The compiler has checked the permission for it. */
+  public static SAFEValue variable(final String name) {
+    return CURRENT.get().variables.get(name);
+  }
+
   /** Increment the recursion counter on entry to a generated function; trap past the limit. */
   public static void enter(final String name) {
     final var self = CURRENT.get();
-    if (++self.depth > MAX_DEPTH) {
+    final var deepest = self.limits.depth();
+    if (++self.depth > deepest) {
       self.depth--;
-      throw new SAFEException("Maximum call depth exceeded (" + MAX_DEPTH + ") in: " + name);
+      throw new SAFEException("Maximum call depth exceeded (" + deepest + ") in: " + name);
     }
   }
 
@@ -400,28 +440,21 @@ public final class JvmRuntime {
         });
   }
 
-  public static void store(
-      final SAFEValue container, final SAFEValue[] indices, final SAFEValue value) {
-    var current = container;
-    for (var step = 0; step < indices.length - 1; step++) {
-      final var key = indices[step];
-      current =
-          switch (current) {
-            case SAFEValue.ListValue list -> list.element((int) key.asInt());
-            case SAFEValue.MapValue map -> map.entry(key);
-            default -> throw new SAFEException("Cannot index into " + current.type());
-          };
-    }
-    final var last = indices[indices.length - 1];
-    switch (current) {
-      case SAFEValue.ListValue list -> list.setElement((int) last.asInt(), value);
-      case SAFEValue.MapValue map -> map.setEntry(last, value);
-      default -> throw new SAFEException("Cannot index into " + current.type());
-    }
+  /** Returns {@code root} with the part at {@code path} replaced by {@code value}. */
+  public static SAFEValue write(
+      final SAFEValue[] path, final SAFEValue value, final SAFEValue root) {
+    return SAFEValue.write(root, Arrays.asList(path), value);
   }
 
   public static long measureOf(final SAFEValue value) {
     return value.asInt();
+  }
+
+  /** Stop the program if an argument is NaN. */
+  public static void reject(final SAFEValue argument, final String name) {
+    if (argument.isFloat() && Double.isNaN(argument.asFloat())) {
+      throw new SAFEException("NaN is not allowed as an argument to function '" + name + "'");
+    }
   }
 
   public static void requires(final SAFEValue condition, final String name) {
@@ -453,6 +486,7 @@ public final class JvmRuntime {
   public static void cleanup() {
     final var self = CURRENT.get();
     io.safelang.runtime.HostCallback.clear();
+    CURRENT.remove();
     BuiltinRegistration.closeHandles(self.handles, self.binaries, self.streams);
   }
 }

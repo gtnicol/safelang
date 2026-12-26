@@ -14,12 +14,18 @@ public enum ParseResult { Ok(Json), Err(string) }
 enum Parsed { Hit(Json, int), Miss(string) }
 public enum Format { JSON, JSONL }
 
+// The characters that a string must not contain without an escape
+const string CONTROLS = "\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u0009\u000a\u000b\u000c\u000d\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f";
+
+// How many arrays and objects can contain each other. Each one takes two calls, and a program can use 1000.
+const int NESTING = 400;
+
 // ===================== Public API =====================
 
 public ParseResult parse(string s) {
     const int p = skip(s, 0);
     return if (p >= len(s)) then Err("empty input")
-    else case value(s, p) of {
+    else case value(s, p, NESTING) of {
         Miss(e): Err(e);
         Hit(v, rest): if (skip(s, rest) < len(s))
             then Err("unexpected content after value")
@@ -112,12 +118,13 @@ ParseResult fail(string message) {
 
 // ===================== Parser =====================
 
-Parsed value(string s, int pos)
+Parsed value(string s, int pos, int depth)
 decreases(len(s) - pos) {
     const int p = skip(s, pos);
     return if (p >= len(s)) then Miss("unexpected end of input")
-    else if (s[p] == "{") then object(s, p + 1)
-    else if (s[p] == "[") then array(s, p + 1)
+    else if (depth == 0 && (s[p] == "{" || s[p] == "[")) then Miss("nested too deeply")
+    else if (s[p] == "{") then object(s, p + 1, depth - 1)
+    else if (s[p] == "[") then array(s, p + 1, depth - 1)
     else if (s[p] == "\"") then quoted(s, p + 1)
     else if (s[p] == "t") then literal(s, p, "true", Bool(true))
     else if (s[p] == "f") then literal(s, p, "false", Bool(false))
@@ -126,76 +133,67 @@ decreases(len(s) - pos) {
     else Miss("unexpected character at position " + str(p));
 }
 
-Parsed object(string s, int start)
+Parsed object(string s, int start, int depth)
 decreases(len(s) - start) {
-    const int p = skip(s, start);
-    return if (p >= len(s)) then Miss("unterminated object")
-    else if (s[p] == "}") then Hit(Object({}), p + 1)
-    else entry(s, p, {});
-}
-
-Parsed entry(string s, int pos, map<string, Json> m)
-decreases(len(s) - pos) {
-    const int p = skip(s, pos);
-    return if (p >= len(s) || s[p] != "\"") then Miss("expected string key")
-    else case quoted(s, p + 1) of {
-        Miss(e): Miss(e);
-        Hit(key, kp): colon(s, kp, key, m);
-    };
-}
-
-Parsed colon(string s, int pos, Json key, map<string, Json> m)
-decreases(len(s) - pos) {
-    const int p = skip(s, pos);
-    return if (p >= len(s) || s[p] != ":") then Miss("expected colon")
-    else case value(s, p + 1) of {
-        Miss(e): Miss(e);
-        Hit(val, vp): comma(s, vp, key, val, m);
-    };
-}
-
-Parsed comma(string s, int pos, Json key, Json val, map<string, Json> m)
-decreases(len(s) - pos) {
-    const string k = case key of { Str(t): t; _: ""; };
-    m[k] = val;
-    const int p = skip(s, pos);
-    return if (p >= len(s)) then Miss("unterminated object")
-    else if (s[p] == ",") then entry(s, p + 1, m)
-    else if (s[p] == "}") then Hit(Object(m), p + 1)
-    else Miss("expected comma or }");
-}
-
-Parsed array(string s, int start)
-decreases(len(s) - start) {
-    const int p = skip(s, start);
-    return if (p >= len(s)) then Miss("unterminated array")
-    else if (s[p] == "]") then Hit(Array([]), p + 1)
-    else element(s, p, []);
-}
-
-Parsed element(string s, int pos, list<Json> items)
-decreases(len(s) - pos) {
-    return case value(s, pos) of {
-        Miss(e): Miss(e);
-        Hit(val, vp): do {
-            const list<Json> next = append(items, val);
-            const int p = skip(s, vp);
-            if (p >= len(s)) then Miss("unterminated array")
-            else if (s[p] == ",") then element(s, p + 1, next)
-            else if (s[p] == "]") then Hit(Array(next), p + 1)
-            else Miss("expected comma or ]")
+    map<string, Json> m = {};
+    int p = skip(s, start);
+    string problem = if (p >= len(s)) then "unterminated object" else "";
+    boolean open = problem == "" && s[p] != "}";
+    while (open && problem == "") bound (len(s)) {
+        const Parsed key = if (p < len(s) && s[p] == "\"") then quoted(s, p + 1) else Miss("expected string key");
+        const int colon = case key of { Hit(k, end): skip(s, end); Miss(e): len(s); };
+        const Parsed item = case key of {
+            Miss(e): key;
+            Hit(k, end): if (colon >= len(s) || s[colon] != ":") then Miss("expected colon") else value(s, colon + 1, depth);
         };
-    };
+        const string name = case key of { Hit(k, end): case k of { Str(v): v; _: ""; }; Miss(e): ""; };
+        // After an error nobody sees the map.
+        m[name] = case item of {
+            Miss(e): do { problem = e; Null };
+            Hit(val, end): do { p = skip(s, end); val };
+        };
+        problem = if (problem != "") then problem
+            else if (p >= len(s)) then "unterminated object"
+            else if (s[p] != "," && s[p] != "}") then "expected comma or }"
+            else "";
+        open = problem == "" && s[p] == ",";
+        p = if (open) then skip(s, p + 1) else p;
+    }
+    return if (problem != "") then Miss(problem) else Hit(Object(m), p + 1);
+}
+
+Parsed array(string s, int start, int depth)
+decreases(len(s) - start) {
+    list<Json> items = [];
+    int p = skip(s, start);
+    string problem = if (p >= len(s)) then "unterminated array" else "";
+    boolean open = problem == "" && s[p] != "]";
+    while (open && problem == "") bound (len(s)) {
+        items = case value(s, p, depth) of {
+            Miss(e): do { problem = e; items };
+            Hit(val, end): do { p = skip(s, end); append(items, val) };
+        };
+        problem = if (problem != "") then problem
+            else if (p >= len(s)) then "unterminated array"
+            else if (s[p] != "," && s[p] != "]") then "expected comma or ]"
+            else "";
+        open = problem == "" && s[p] == ",";
+        p = if (open) then p + 1 else p;
+    }
+    return if (problem != "") then Miss(problem) else Hit(Array(items), p + 1);
 }
 
 Parsed quoted(string s, int start) {
     int p = start;
     string result = "";
     boolean ok = true;
+    string problem = "unterminated string escape";
     while (p < len(s) && s[p] != "\"" && ok) bound (len(s)) {
         const string ch = s[p];
+        const boolean control = indexOf(CONTROLS, ch) >= 0;
         const boolean escaped = ch == "\\";
-        ok = if (escaped && p + 1 >= len(s)) then false else ok;
+        problem = if (control) then "control character in string" else problem;
+        ok = !control && !(escaped && p + 1 >= len(s));
         p = if (escaped && ok) then p + 1 else p;
         const string ec = if (escaped && ok) then s[p] else "";
         result = if (!ok) then result
@@ -206,10 +204,25 @@ Parsed quoted(string s, int start) {
             else if (ec == "\\") then result + "\\"
             else if (ec == "\"") then result + "\""
             else if (ec == "/") then result + "/"
-            else result + "\\" + ec;
+            else if (ec == "b") then result + "\u0008"
+            else if (ec == "f") then result + "\u000c"
+            else if (ec == "u") then (do {
+                const int first = unit(s, p + 1);
+                const boolean high = first >= 55296 && first < 56320;
+                const int second = if (high && p + 6 < len(s) && s[p + 5] == "\\" && s[p + 6] == "u") then unit(s, p + 7) else -1;
+                const boolean pair = second >= 56320 && second < 57344;
+                ok = first >= 0;
+                problem = "invalid \\u escape";
+                p = if (pair) then p + 10 else p + 4;
+                if (!ok) then result
+                else if (pair) then result + character(65536 + (first - 55296) * 1024 + second - 56320)
+                else if (first >= 55296 && first < 57344) then result + "\ufffd"
+                else result + character(first)
+            })
+            else (do { ok = false; problem = "invalid escape"; result });
         p = p + 1;
     }
-    return if (!ok) then Miss("unterminated string escape")
+    return if (!ok) then Miss(problem)
     else if (p >= len(s)) then Miss("unterminated string")
     else Hit(Str(result), p + 1);
 }
@@ -223,23 +236,31 @@ Parsed number(string s, int start) {
         p = p + 1;
     }
     return if (p == d) then Miss("expected digit")
+    else if (s[d] == "0" && p > d + 1) then Miss("number starts with 0")
     else do {
         const boolean dot = p < len(s) && s[p] == ".";
         p = if (dot) then p + 1 else p;
         real = if (dot) then true else false;
+        const int fraction = p;
         while (p < len(s) && digit(s[p])) bound (len(s)) {
             p = p + 1;
         }
+        const boolean empty = dot && p == fraction;
         const boolean exp = p < len(s) && (s[p] == "e" || s[p] == "E");
         p = if (exp) then p + 1 else p;
         real = if (exp) then true else real;
-        p = if (p < len(s) && (s[p] == "+" || s[p] == "-")) then p + 1 else p;
+        p = if (exp && p < len(s) && (s[p] == "+" || s[p] == "-")) then p + 1 else p;
+        const int power = p;
         while (p < len(s) && digit(s[p])) bound (len(s)) {
             p = p + 1;
         }
         const string raw = substring(s, start, p);
         const int digits = if (s[start] == "-") then len(raw) - 1 else len(raw);
-        if (real || digits > 18) then Hit(Float(decimal(raw)), p)
+        if (empty || exp && p == power) then Miss("expected digit")
+        else if (real || digits > 18) then (do {
+            const float result = decimal(raw);
+            if (result - result == 0.0) then Hit(Float(result), p) else Miss("number too large")
+        })
         else Hit(Int(integer(raw)), p)
     };
 }
@@ -290,7 +311,18 @@ string escape(string s) {
     const string r3 = replace(r2, "\n", "\\n");
     const string r4 = replace(r3, "\t", "\\t");
     const string r5 = replace(r4, "\r", "\\r");
-    return r5;
+    // A regular expression stops the program if a text is very long.
+    return if (len(r5) <= 100000 && !matches(r5, "[\\x00-\\x1f]")) then r5 else controls(r5);
+}
+
+string controls(string s) {
+    string result = "";
+    for ch in s {
+        const int code = bget(bencode(ch), 0);
+        result = result + (if (code >= 32) then ch
+            else "\\u00" + str(code / 16) + "0123456789abcdef"[code % 16]);
+    }
+    return result;
 }
 
 // ===================== Helpers =====================
@@ -310,4 +342,26 @@ boolean digit(string c) {
 
 boolean space(string c) {
     return c == " " || c == "\n" || c == "\r" || c == "\t";
+}
+
+// The number that four hexadecimal digits represent, or -1.
+int unit(string s, int pos) {
+    int result = 0;
+    for i in pos..pos + 3 {
+        const int place = if (i < len(s)) then indexOf("0123456789abcdefABCDEF", s[i]) else -1;
+        result = if (result < 0 || place < 0) then -1
+            else result * 16 + (if (place > 15) then place - 6 else place);
+    }
+    return result;
+}
+
+// The character with a code, which has one to four bytes in UTF-8.
+string character(int code) {
+    const int fourth = 128 + code % 64;
+    const int third = (128 + code / 64 % 64) * 256;
+    const int second = (128 + code / 4096 % 64) * 65536;
+    return if (code < 128) then bdecode(bpack(code, 1))
+    else if (code < 2048) then bdecode(bpack((192 + code / 64) * 256 + fourth, 2))
+    else if (code < 65536) then bdecode(bslice(bpack((224 + code / 4096) * 65536 + third + fourth, 4), 1, 4))
+    else bdecode(bpack((240 + code / 262144) * 16777216 + second + third + fourth, 4));
 }

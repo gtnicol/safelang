@@ -1,6 +1,7 @@
 package io.safelang.scripting;
 
 import io.safelang.ModuleRegistry;
+import io.safelang.SAFEException;
 import io.safelang.SafeFrontend;
 import io.safelang.analyzer.SemanticException;
 import io.safelang.ast.ProgramNode;
@@ -10,6 +11,7 @@ import io.safelang.interpreter.Interpreter;
 import io.safelang.interpreter.InterpreterException;
 import io.safelang.parser.ParserException;
 import io.safelang.parser.SAFEParser;
+import io.safelang.runtime.Limits;
 import io.safelang.runtime.SAFEValue;
 import java.io.IOException;
 import java.io.Reader;
@@ -49,6 +51,16 @@ public class SAFEScriptEngine extends AbstractScriptEngine implements Compilable
       }
       case Boolean b -> {
         return SAFEValue.ofBoolean(b);
+      }
+      case byte[] bytes -> {
+        return SAFEValue.ofBytes(bytes.clone());
+      }
+      case Set<?> objects -> {
+        final var items = new LinkedHashSet<SAFEValue>();
+        for (final var item : objects) {
+          items.add(convert(item));
+        }
+        return SAFEValue.ofSet(items);
       }
       case List<?> objects -> {
         final var items = new ArrayList<SAFEValue>();
@@ -135,6 +147,10 @@ public class SAFEScriptEngine extends AbstractScriptEngine implements Compilable
       throw translated;
     } catch (ParserException | SemanticException | InterpreterException exception) {
       throw new ScriptException(exception.getMessage());
+    } catch (final SAFEException exception) {
+      final var translated = new ScriptException(exception.getMessage());
+      translated.initCause(exception);
+      throw translated;
     } catch (final StackOverflowError error) {
       // A runaway script must not crash the embedding host thread with a raw Error.
       throw new ScriptException("SAFE program exceeded the stack limit (possible deep recursion)");
@@ -196,6 +212,10 @@ public class SAFEScriptEngine extends AbstractScriptEngine implements Compilable
       return new SAFECompiledScript(this, result.program(), result.registry());
     } catch (ParserException | SemanticException exception) {
       throw new ScriptException(exception.getMessage());
+    } catch (final SAFEException exception) {
+      final var translated = new ScriptException(exception.getMessage());
+      translated.initCause(exception);
+      throw translated;
     }
   }
 
@@ -223,9 +243,13 @@ public class SAFEScriptEngine extends AbstractScriptEngine implements Compilable
   public static final String ENV_SCRUB = "safe.env.scrub";
   public static final String SERVE_BIND = "safe.serve.bind";
 
+  /** A {@link Limits}, or text for {@link Limits#parse}. */
+  public static final String LIMITS = "safe.limits";
+
   Object execute(
       final ProgramNode program, final ModuleRegistry registry, final ScriptContext context) {
-    final var interpreter = new Interpreter(java.util.List.of(), policy(context));
+    final var policy = policy(context);
+    final var interpreter = new Interpreter(java.util.List.of(), policy);
     interpreter.setRegistry(registry);
 
     final var writer = context.getWriter();
@@ -233,19 +257,21 @@ public class SAFEScriptEngine extends AbstractScriptEngine implements Compilable
       interpreter.setOutput(writer);
     }
 
-    final var names = bindings(context);
-    for (final var name : names) {
+    final var bound = new HashMap<String, SAFEValue>();
+    for (final var name : bindings(context)) {
       // convert(null) returns SAFE void, so null bindings are a legitimate
       // signal from the embedder and must reach the interpreter; silently
       // dropping them would surface as an "undefined variable" error.
-      interpreter.bind(name, convert(lookup(name, context)));
+      final var value = policy.limits().run(() -> convert(lookup(name, context)));
+      bound.put(name, value);
+      interpreter.bind(name, value);
     }
 
     // Don't catch ExitException here — let SAFECompiledScript.eval translate
     // it to a typed ScriptException with the exit code, so embedders can
     // distinguish "program exited" from "program crashed".
     final var result = interpreter.interpret(program);
-    sync(interpreter, names, context);
+    sync(interpreter, bound, context);
     return unconvert(result);
   }
 
@@ -254,6 +280,7 @@ public class SAFEScriptEngine extends AbstractScriptEngine implements Compilable
    * with no {@code safe.capabilities} binding the script gets no host access; the embedder opts in
    * and may further constrain a granted capability via {@code safe.fs.root} / {@code
    * safe.net.allow} / {@code safe.exec.allow} / {@code safe.env.scrub} / {@code safe.serve.bind}.
+   * {@code safe.limits} changes how much the script can use.
    */
   private io.safelang.runtime.HostPolicy policy(final ScriptContext context) {
     final var capabilities =
@@ -277,7 +304,16 @@ public class SAFEScriptEngine extends AbstractScriptEngine implements Compilable
     if (context.getAttribute(SERVE_BIND) instanceof String bind && !bind.isBlank()) {
       builder.serveBind(bind);
     }
-    return builder.build();
+    return builder.limits(limits(context.getAttribute(LIMITS))).build();
+  }
+
+  private static Limits limits(final Object value) {
+    if (value == null || value instanceof Limits) return (Limits) value;
+    try {
+      return Limits.parse(value.toString());
+    } catch (final IllegalArgumentException invalid) {
+      throw new SAFEException(LIMITS + ": " + invalid.getMessage(), invalid);
+    }
   }
 
   private static java.util.List<String> split(final String list) {
@@ -310,6 +346,7 @@ public class SAFEScriptEngine extends AbstractScriptEngine implements Compilable
     if (global != null) {
       names.addAll(global.keySet());
     }
+    names.remove(LIMITS); // for the engine, and no value of the script
     return names;
   }
 
@@ -325,15 +362,23 @@ public class SAFEScriptEngine extends AbstractScriptEngine implements Compilable
     return null;
   }
 
+  /**
+   * Stores the variables that the script has written to, like the engines of other languages.
+   * Values are immutable, so a write always puts another object there. Equal values can still
+   * differ, such as 0.0 and -0.0, or sets with another order.
+   */
   private void sync(
-      final Interpreter interpreter, final Set<String> names, final ScriptContext context) {
+      final Interpreter interpreter,
+      final Map<String, SAFEValue> bound,
+      final ScriptContext context) {
     final var global = interpreter.global();
     final var engine = context.getBindings(ScriptContext.ENGINE_SCOPE);
     if (engine == null) {
       return;
     }
-    for (final var name : names) {
-      if (global.has(name)) {
+    for (final var entry : bound.entrySet()) {
+      final var name = entry.getKey();
+      if (global.has(name) && global.get(name) != entry.getValue()) {
         engine.put(name, unconvert(global.get(name)));
       }
     }

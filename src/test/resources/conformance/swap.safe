@@ -1,0 +1,12 @@
+program swap;
+import io;
+
+void go() {
+  list<list<int>> a = [[1], [2]];
+  list<int> t = a[0];
+  a[0] = a[1];
+  a[1] = t;
+  io:println(a);
+}
+
+go();

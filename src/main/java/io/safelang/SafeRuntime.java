@@ -2,6 +2,7 @@ package io.safelang;
 
 import io.safelang.bytecode.BytecodeReader;
 import io.safelang.bytecode.BytecodeVM;
+import io.safelang.bytecode.StrictChecker;
 import io.safelang.compiler.BytecodeCompilerService;
 import io.safelang.compiler.CompileRequest;
 import io.safelang.compiler.CompilerFrontEnd;
@@ -125,15 +126,13 @@ public final class SafeRuntime {
       final List<String> arguments,
       final boolean strict,
       final Consumer<String> warnings) {
-    // The warning-capture overloads are a build-tooling convenience (inspecting your own program),
-    // so they stay permissive; the primary no-policy overloads deny by default.
     run(
         source,
         filename,
         arguments,
         strict,
         List.of(),
-        io.safelang.runtime.HostPolicy.trusted(),
+        io.safelang.runtime.HostPolicy.sandbox(),
         warnings);
   }
 
@@ -188,7 +187,7 @@ public final class SafeRuntime {
         filename,
         strict,
         List.of(),
-        io.safelang.runtime.Capabilities.all(),
+        io.safelang.runtime.Capabilities.none(),
         warnings);
   }
 
@@ -234,7 +233,7 @@ public final class SafeRuntime {
         filename,
         strict,
         List.of(),
-        io.safelang.runtime.Capabilities.all(),
+        io.safelang.runtime.Capabilities.none(),
         warnings);
   }
 
@@ -280,7 +279,7 @@ public final class SafeRuntime {
         filename,
         strict,
         List.of(),
-        io.safelang.runtime.Capabilities.all(),
+        io.safelang.runtime.Capabilities.none(),
         warnings);
   }
 
@@ -378,8 +377,18 @@ public final class SafeRuntime {
       final String filename,
       final List<String> arguments,
       final io.safelang.runtime.HostPolicy policy) {
+    vm(filename, arguments, false, policy);
+  }
+
+  /** As above. In strict mode, a file that can reach a nondeterministic builtin does not start. */
+  public static void vm(
+      final String filename,
+      final List<String> arguments,
+      final boolean strict,
+      final io.safelang.runtime.HostPolicy policy) {
     try {
       final var module = new BytecodeReader().load(filename);
+      if (strict) StrictChecker.check(module);
       new BytecodeVM(module, arguments, policy).execute();
     } catch (final SAFEException pass) {
       throw pass;

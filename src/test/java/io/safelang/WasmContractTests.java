@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.safelang.compiler.CompilerFrontEnd;
 import io.safelang.compiler.wasm.WasmPipeline;
+import io.safelang.runtime.Capabilities;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
@@ -11,9 +12,9 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 /**
- * Phase 5 regression tests: the WASM backend must enforce {@code requires}, {@code ensures}, and
- * {@code decreases} contracts at runtime, matching the other three backends. Before Phase 5 the
- * WASM backend silently ignored every contract.
+ * Regression tests: the WASM backend must enforce {@code requires}, {@code ensures}, and {@code
+ * decreases} contracts at runtime, matching the other three backends. Before the fix the WASM
+ * backend silently ignored every contract.
  *
  * <p>Each test feeds a small SAFE program through the WASM pipeline, executes it via wasmtime, and
  * asserts that contract violations exit non-zero with the expected diagnostic on stderr. Successful
@@ -37,7 +38,7 @@ class WasmContractTests {
   /** Compile and run a SAFE source through the WASM pipeline; capture stdout. */
   private static String runOk(final String source) throws Exception {
     final var loaded = bootstrap(source);
-    final var pipeline = new WasmPipeline(loaded.registry());
+    final var pipeline = new WasmPipeline(loaded.registry(), Capabilities.all());
     return pipeline.execute(loaded.program());
   }
 
@@ -48,7 +49,7 @@ class WasmContractTests {
    */
   private static String runTrap(final String source) throws Exception {
     final var loaded = bootstrap(source);
-    final var pipeline = new WasmPipeline(loaded.registry());
+    final var pipeline = new WasmPipeline(loaded.registry(), Capabilities.all());
     final var thrown =
         assertThrows(RuntimeException.class, () -> pipeline.execute(loaded.program()));
     return thrown.getMessage();
@@ -67,7 +68,6 @@ class WasmContractTests {
 
     @Test
     void preconditionRejects() throws Exception {
-      // The audit's exact reproducer.
       final var message =
           runTrap(
               """
@@ -207,7 +207,7 @@ class WasmContractTests {
 
     @Test
     void requiresAndEnsuresBothEnforced() throws Exception {
-      // Audit reproducer: both requires and ensures should fire.
+      // Both requires and ensures should fire.
       final var message =
           runTrap(
               """

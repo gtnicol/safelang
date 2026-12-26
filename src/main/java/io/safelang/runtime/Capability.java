@@ -1,5 +1,7 @@
 package io.safelang.runtime;
 
+import java.util.Locale;
+
 /**
  * A host-access capability a SAFE program may require. Capabilities gate the <em>effect</em> a
  * builtin has on the host — reading files, reaching the network, spawning processes, reading the
@@ -18,7 +20,7 @@ public enum Capability {
 
   /** Parse a capability from its lower-case name or a short alias ({@code fs}/{@code net}/…). */
   public static Capability parse(final String token) {
-    return switch (token.trim().toLowerCase()) {
+    return switch (token.trim().toLowerCase(Locale.ROOT)) {
       case "filesystem", "fs", "file" -> FILESYSTEM;
       case "network", "net", "http" -> NETWORK;
       case "process", "proc", "exec", "system" -> PROCESS;

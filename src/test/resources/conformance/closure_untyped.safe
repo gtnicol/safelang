@@ -1,0 +1,5 @@
+program closure_untyped;
+import io;
+int twice(int x) { return x * 2; }
+int apply(fn(fn(int) -> int) -> int outer) { return outer(fn(int y) -> y + 1); }
+io:println(apply(fn(twice) -> twice(10)));

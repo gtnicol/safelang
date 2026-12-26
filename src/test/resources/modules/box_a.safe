@@ -1,0 +1,5 @@
+module box_a;
+
+public type Box<T> { public string v; }
+
+public Box<string> wrap(string s) { return Box { v: s + "a" }; }

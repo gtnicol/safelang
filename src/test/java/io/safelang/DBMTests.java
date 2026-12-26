@@ -5,8 +5,10 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.safelang.analyzer.SemanticAnalyzer;
 import io.safelang.interpreter.Interpreter;
 import io.safelang.parser.SAFEParser;
+import io.safelang.runtime.HostPolicy;
 import java.io.*;
 import java.nio.file.*;
+import java.util.List;
 import org.junit.jupiter.api.*;
 
 class DBMTests {
@@ -61,7 +63,7 @@ class DBMTests {
     }
     final var analyzer = new SemanticAnalyzer(registry);
     analyzer.analyze(program);
-    final var interpreter = new Interpreter();
+    final var interpreter = new Interpreter(List.of(), HostPolicy.trusted());
     interpreter.setRegistry(registry);
 
     final var old = System.out;

@@ -1,0 +1,48 @@
+program return_field;
+import io;
+import collections;
+
+type Box { list<int> l; map<string, list<int>> m; }
+type Outer { Box box; }
+
+list<int> field(Box b) { return b.l; }
+list<int> entry(Box b) { return b.m["k"]; }
+Box nested(Outer o) { return o.box; }
+list<int> either(Box b, boolean flag) { return if (flag) then b.l else b.m["k"]; }
+list<int> element(list<list<int>> rows) { return rows[0]; }
+list<int> found(list<list<int>> rows) {
+  list<int> result = [];
+  for row in rows { result = row; }
+  return result;
+}
+
+void go() {
+  Box b = Box { l: [1], m: {"k": [1]} };
+  list<int> x = field(b);
+  x[0] = 9;
+  x = entry(b);
+  x[0] = 9;
+  x = either(b, true);
+  x[0] = 9;
+  x = either(b, false);
+  x[0] = 9;
+  io:println(`box ${b.l[0]} ${b.m["k"][0]}`);
+  Outer o = Outer { box: b };
+  Box c = nested(o);
+  c.l[0] = 9;
+  c.m["k"][0] = 9;
+  io:println(`outer ${o.box.l[0]} ${o.box.m["k"][0]} ${b.l[0]}`);
+  list<list<int>> rows = [[1], [1]];
+  x = element(rows);
+  x[0] = 9;
+  x = found(rows);
+  x[0] = 9;
+  io:println(rows);
+  list<list<int>> part = collections:slice(rows, 0, 1);
+  part[0][0] = 9;
+  list<list<int>> back = collections:reverse(rows);
+  back[0][0] = 9;
+  io:println(rows);
+}
+
+go();

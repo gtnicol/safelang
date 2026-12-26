@@ -20,13 +20,9 @@ public class BinaryFileHandle {
   private static final int MAX_BLOCK = 16 * 1024; // only cache block-sized reads
   private static final int MAX_BLOCKS = 256; // ~4 MiB ceiling per handle
 
-  // Upper bound on a single read so a guest cannot request an attacker-sized array and OOM the
-  // host. Package-private and non-final so tests can shrink it.
-  static long MAX_READ = 64L * 1024 * 1024; // 64 MiB
-
   /** The single-read byte cap, exposed for the {@code bread} builtin's pre-cast validation. */
   public static long maxRead() {
-    return MAX_READ;
+    return Limits.current().file();
   }
 
   private final int id;
@@ -75,7 +71,7 @@ public class BinaryFileHandle {
   }
 
   public byte[] read(final int count) throws IOException {
-    if (count < 0 || count > MAX_READ) {
+    if (count < 0 || count > maxRead()) {
       throw new IOException("invalid read count " + count);
     }
     final var offset = position;

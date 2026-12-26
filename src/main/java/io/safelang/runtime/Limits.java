@@ -60,7 +60,7 @@ public record Limits(
       new Limits(
           64 * MIB,
           10_000_000,
-          1000,
+          256,
           10_000_000,
           64 * MIB,
           Duration.ofSeconds(30),

@@ -486,7 +486,7 @@ class XmlTests {
         PREAMBLE
             + """
             import strings;
-            for c in [[100, 100], [100, 101], [0, 200], [0, 201]] {
+            for c in [[32, 32], [32, 33], [0, 64], [0, 65]] {
                 const string inner = strings:repeat("<a>", c[1]) + "deep" + strings:repeat("</a>", c[1]);
                 const string outer = strings:repeat("<a>", c[0]) + "&f;" + strings:repeat("</a>", c[0]);
                 const string root = if (c[0] == 0) then inner else outer;
@@ -503,7 +503,7 @@ class XmlTests {
         PREAMBLE
             + """
             import strings;
-            for n in [200, 201, 5000] {
+            for n in [64, 65, 5000] {
                 io:println(case xml:parse(strings:repeat("<a>", n) + strings:repeat("</a>", n)) of { Ok(v): "ok"; Err(e): e; });
             }
             """;

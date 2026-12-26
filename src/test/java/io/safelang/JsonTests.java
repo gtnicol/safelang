@@ -592,7 +592,7 @@ class JsonTests {
         PREAMBLE
             + """
             import strings;
-            for n in [400, 401, 5000] {
+            for n in [64, 65, 5000] {
                 io:println(case json:parse(strings:repeat("[", n) + strings:repeat("]", n)) of { Ok(j): "ok"; Err(e): e; });
             }
             """;

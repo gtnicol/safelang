@@ -348,7 +348,7 @@ cache for each handle.
 |------|--------|---------|-------|
 | `size` | bytes of a string (in UTF-8) or a `bytes` value | 64 MiB | 1024 to 1000000000 |
 | `list` | elements of a list or a range | 10000000 | 1000 to 100000000 |
-| `depth` | calls inside each other, also of lambdas and in default values | 1000 | 1 to 5000 |
+| `depth` | calls inside each other, also of lambdas and in default values | 256 | 1 to 5000 |
 | `steps` | steps of one call that uses a regular expression | 10000000 | 1 to 1000000000 |
 | `file` | bytes of a file that is read at once, or written before the file is closed (Java) | 64 MiB | 1 to 1000000000 |
 | `execTimeout` | seconds for a command | 30 | 1 to 86400 |
@@ -388,7 +388,7 @@ limits.run(() -> call());                    // anything else on this thread, su
 - An `lsm` store reads at most 1024 bytes, one key or one value at once, so it needs a `file` of at least 1024 and of its largest key or value.
   `btree` and `dbm` read whole pages and need a `size` and a `file` of at least 4096.
 - `depth` also needs a large enough stack. The command line and jars provide one. Java code that runs programs itself should do so on a
-  thread with a stack of several megabytes: the normal one can end before 1000 calls, for example on Linux, and the program stops with an error.
+  thread with a stack of several megabytes: the normal one is enough for the default, but not for a much larger `depth`. If it ends, the program stops with an error.
 
 ## File extensions
 

@@ -537,7 +537,7 @@ class LanguageExtensionTests {
                 int countdown(int n) {
                     return if (n <= 0) then 0 else countdown(n - 1);
                 }
-                io:println(countdown(500));
+                io:println(countdown(250));
                 """));
   }
 

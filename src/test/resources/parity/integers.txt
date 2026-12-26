@@ -53,7 +53,7 @@ assert 1 > 2, "wrong";
 while (true) bound (3) { io:println("x"); }
 while (true) bound (0 - 1) { io:println("x"); }
 int f(int n) decreases(n) { return if (n <= 0) then 0 else 1 + f(n - 1); } ## io:println(f(2000));
-int f(int n) { return if (n <= 0) then 0 else 1 + f(n - 1); } ## io:println(f(999)); io:println(f(1000));
+int f(int n) { return if (n <= 0) then 0 else 1 + f(n - 1); } ## io:println(f(255)); io:println(f(256));
 io:println(result:unwrap(result:Ok(3), 0)); io:println(result:unwrap(result:Err("no"), 0));
 io:println(option:Some(1)); io:println(option:None); io:println(result:Err("x"));
 io:println(`a${1}b${2.5}c${true}d${[1]}`); io:println("a" + "b"); io:println("tab\tq\"\\n");

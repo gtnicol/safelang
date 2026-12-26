@@ -360,7 +360,7 @@ before it writes a file. A file that breaks a rule is refused with a message suc
 - **Calls:** the number of arguments fits the function or builtin, and the number of fields fits the variant.
 
 Some errors are found while the program runs: a value of the wrong type, `call_value` with the wrong number of arguments, a global that is read
-before it is set, more than 1,000 calls inside each other, and more than 1,000,000 values on the stack.
+before it is set, more than 256 calls inside each other, and more than 1,000,000 values on the stack.
 
 The checks do not limit the time or memory of a valid program. Nested loops with large bounds can run for a very long time. The checksum finds
 damage, but anyone can calculate it, so it does not show who made a file.

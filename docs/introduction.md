@@ -1104,7 +1104,7 @@ json:load("data.jsonl", JSONL)         // parse JSONL file
 ```
 
 `json:parse` accepts only valid JSON. Integers with more than 18 digits become `Float`, and a number that is too large for a `float` is an error. Arrays and objects
-can be nested 400 levels deep; deeper input is an `Err`.
+can be nested 64 levels deep; deeper input is an `Err`.
 
 ### xml — XML Parsing and Serialization
 
@@ -1147,7 +1147,7 @@ not declared, and are an error in an attribute. A document whose entities expand
 refused. The default values that `<!ATTLIST ...>`
 declares are added to the elements that leave out the attribute, and count for the same limit. White space in an attribute becomes a space, except
 if it is written as a reference such as `&#10;`, which `xml:format` does too. `<!ELEMENT ...>` and `<!NOTATION ...>` are not checked,
-and if the declared type of an attribute is not `CDATA`, spaces only separate the words of its value. Elements can be nested 200 levels deep, also
+and if the declared type of an attribute is not `CDATA`, spaces only separate the words of its value. Elements can be nested 64 levels deep, also
 through entities; a deeper document is an `Err`.
 
 ### csv — CSV Parsing and Formatting

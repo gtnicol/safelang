@@ -49,14 +49,16 @@ decreases(len(items)) {
 
 private list<?T> partition(list<?T> items, fn(?T, ?T) -> boolean compare)
 decreases(len(items)) {
-    ?T pivot = items[0];
+    // The middle divides items that are already sorted evenly.
+    int middle = len(items) / 2;
+    ?T pivot = items[middle];
     list<?T> less = [];
-    list<?T> equal = [pivot];
+    list<?T> equal = [];
     list<?T> greater = [];
-    for i in range(len(items) - 1) {
-        ?T element = items[i + 1];
-        boolean before = compare(element, pivot);
-        boolean after = compare(pivot, element);
+    for i in range(len(items)) {
+        ?T element = items[i];
+        boolean before = i != middle && compare(element, pivot);
+        boolean after = i != middle && compare(pivot, element);
         less = if (before) then append(less, element) else less;
         equal = if (!before && !after) then append(equal, element) else equal;
         greater = if (after) then append(greater, element) else greater;

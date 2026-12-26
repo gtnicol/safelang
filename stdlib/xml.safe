@@ -27,8 +27,8 @@ enum Listed { Attributes(string, map<string, Default>, int), Unlisted(string) }
 enum Filled { Defaults(map<string, string>, list<string>, int) }
 enum Filling { Complete(map<string, Filled>), Impossible(string) }
 
-// How many elements can contain each other. Each one takes four calls, and a program can use 1000.
-const int NESTING = 200;
+// How many elements can contain each other. Each one takes three calls, and a program can use 256.
+const int NESTING = 64;
 
 // ===================== Public API =====================
 
@@ -277,16 +277,10 @@ Parsed opening(string s, int pos, map<string, Entity> entities, map<string, Fill
 decreases(len(s) - pos) {
     int p = word(s, pos);
     const string name = substring(s, pos, p);
-    return if (p == pos) then Miss("expected element name")
-    else properties(s, p, name, entities, defaults, depth);
-}
-
-Parsed properties(string s, int pos, string name, map<string, Entity> entities, map<string, Filled> defaults, int depth)
-decreases(len(s) - pos) {
     map<string, string> a = {};
-    int p = skip(s, pos);
-    boolean ok = true;
-    string problem = "invalid attribute in <" + name + ">";
+    boolean ok = p > pos;
+    string problem = if (ok) then "invalid attribute in <" + name + ">" else "expected element name";
+    p = skip(s, p);
     while (p < len(s) && s[p] != ">" && s[p] != "/" && ok) bound (len(s)) {
         const int ns = p;
         p = word(s, p);

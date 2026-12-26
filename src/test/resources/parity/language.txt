@@ -14,7 +14,7 @@ type P { int x; int y; } ## P p = P { x: 1, y: 2 }; list<P> l = [p, P { x: 3, y:
 type A { int a; int b; int c; int d; int e; int f; int g; int h; int i; int j; int k; int l; int m; int n; int o; int p; string q; list<int> r; } ## A a = A { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10, k: 11, l: 12, m: 13, n: 14, o: 15, p: 16, q: "q" + std:str(1), r: [1, 2] }; io:println(a); a.q = a.q + "x"; a.r[0] = 5; io:println(a.q); io:println(a.r);
 int f(int a, int b, int c, int d, int e, int g, int h, int i, int j, int k) { return a + b * c - d + e * g - h + i * j + k; } ## fn(int, int, int, int, int, int, int, int, int, int) -> int q = fn(int a, int b, int c, int d, int e, int g, int h, int i, int j, int k) -> f(a, b, c, d, e, g, h, i, j, k) + 1; io:println(q(1, 2, 3, 4, 5, 6, 7, 8, 9, 10));
 int f(int n) decreases(n) { return if (n <= 0) then 0 else 1 + f(n - 1); } ## io:println(f(900)); io:println(f(2000));
-int f(int n) { return if (n <= 0) then 0 else 1 + f(n - 1); } ## io:println(f(998)); io:println(f(999)); io:println(f(1000));
+int f(int n) { return if (n <= 0) then 0 else 1 + f(n - 1); } ## io:println(f(254)); io:println(f(255)); io:println(f(256));
 int f(int n) decreases(n) { return if (n > 5) then 0 else f(n + 1); } ## io:println(f(1));
 int f(int n) decreases(0 - n) { return if (n > 5) then 0 else f(n + 1); } ## io:println(f(1));
 float f(float x) { return x; } ## float z = 0.0; io:println(f(z / z));

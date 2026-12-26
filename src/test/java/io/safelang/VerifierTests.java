@@ -480,9 +480,9 @@ class VerifierTests {
 
   @Test
   void testStackLimit() {
-    final var pushes = new String[1100];
+    final var pushes = new String[5000];
     Arrays.fill(pushes, "push_void");
-    final var pops = new String[1100];
+    final var pops = new String[5000];
     Arrays.fill(pops, "pop");
     final var body =
         String.join("\n", pushes)

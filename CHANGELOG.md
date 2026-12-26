@@ -22,6 +22,8 @@ First tagged release. The entries describe what has changed since the source of 
 - **The Java API denies host access** unless it gets a policy. `SAFEValue` has no public setters.
 - **Deployed programs:** `SAFE_NET_ALLOW` and `SAFE_EXEC_ALLOW` that are set but empty permit nothing. Native programs ignore proxy variables
   and need libcurl 7.63 for the HTTP client. Commands get empty input. A TLS server also needs the `filesystem` permission.
+- **At most 256 calls inside each other** by default, instead of 1000. Set `SAFE_LIMITS=depth=1000` for programs that need more. `json` and `xml` accept
+  64 levels of nesting.
 - `base64:ordinal` and `base64:charcode` are gone.
 
 ### Added
@@ -53,7 +55,8 @@ First tagged release. The entries describe what has changed since the source of 
 - C and Wasm: use of freed memory, access outside of lists, and values that changed while an expression still used them.
 - VM: a tail call could avoid the `decreases` check, so a program could run forever. `ensures` could read a wrong value.
 - C: `collections:sort` put numbers in the wrong order. JVM: functions with more than 255 local variables gave wrong results.
-- The interpreter and jars reach the call depth of 1000 on every machine. On Linux, the stack could end before it.
+- On Linux, the stack of the interpreter and of jars could end before the call depth was reached.
+- `sorting:quicksort` no longer recurses once for each element of a sorted list.
 - HTTP server on C: an error in a handler, a malformed request or a client that disconnects no longer ends it.
 - `system:exec` returns when the command ends, and a timeout also stops its children.
 

@@ -87,7 +87,7 @@ class LimitsTests {
   void testDefaults() {
     final var limits = Limits.defaults();
     assertEquals(67108864, limits.size());
-    assertEquals(1000, limits.depth());
+    assertEquals(256, limits.depth());
     assertEquals(Duration.ofSeconds(30), limits.execTimeout());
     assertEquals(limits, Limits.parse(""));
     assertEquals(limits, limits.toBuilder().build());
@@ -219,8 +219,8 @@ class LimitsTests {
   void testDepth(final Target target) throws Exception {
     assertEquals("50", target.run(directory, "depth=50", DEPTH.formatted(50)));
     refused(target, "depth=50", DEPTH.formatted(51), "epth");
-    assertEquals("1000", target.run(directory, "size=2000", DEPTH.formatted(1000)));
-    refused(target, "size=2000", DEPTH.formatted(1001), "epth");
+    assertEquals("256", target.run(directory, "size=2000", DEPTH.formatted(256)));
+    refused(target, "size=2000", DEPTH.formatted(257), "epth");
     if (target == Target.INTERPRETER) return; // see testDeepInterpreter
     assertEquals("1500", target.run(directory, "depth=1500", DEPTH.formatted(1500)));
   }
@@ -280,9 +280,9 @@ class LimitsTests {
         for i in 1..%d { f = wrap(f); }
         io:println(f(0));
         """;
-    final var message = "Maximum call depth exceeded (1000) in: lambda";
-    assertEquals("999", target.run(directory, "", source.formatted(999)));
-    refused(target, "", source.formatted(1000), message);
+    final var message = "Maximum call depth exceeded (256) in: lambda";
+    assertEquals("255", target.run(directory, "", source.formatted(255)));
+    refused(target, "", source.formatted(256), message);
     refused(target, "", source.formatted(200_000), message);
   }
 
@@ -297,7 +297,7 @@ class LimitsTests {
         int f(int n, int m = if (n > 0) then f(n - 1) else 0) decreases(n) { return m + 1; }
         io:println(f(200000));
         """;
-    refused(target, "", source, "Maximum call depth exceeded (1000) in: f");
+    refused(target, "", source, "Maximum call depth exceeded (256) in: f");
   }
 
   /** The interpreter needs a larger stack than most threads have. */
